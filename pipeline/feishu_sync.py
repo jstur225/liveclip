@@ -321,6 +321,78 @@ def cmd_pull(batch_id: str, wait_min: float, poll_sec: float, review_path: str) 
     return 0
 
 
+# ---------------------------------------------------------------------------
+# doc：把选题审阅稿写入飞书文档（docx API，审核台）
+# ---------------------------------------------------------------------------
+def _lines_to_blocks(lines: list) -> list:
+    """审阅稿行 → docx block（heading1 / heading2 / paragraph）。"""
+    blocks = []
+    for ln in lines:
+        if not ln.strip():
+            continue
+        if ln.startswith("# "):
+            blocks.append({"block_type": 2, "heading1": {
+                "elements": [{"text_run": {"content": ln[2:]}}]}})
+        elif ln.startswith("## "):
+            blocks.append({"block_type": 3, "heading2": {
+                "elements": [{"text_run": {"content": ln[3:]}}]}})
+        else:
+            blocks.append({"block_type": 1, "text": {
+                "elements": [{"text_run": {"content": ln}}]}})
+    return blocks
+
+
+def _doc_page_block(doc_id: str) -> str:
+    resp = _api("GET", f"/docx/v1/documents/{doc_id}/blocks")
+    for b in resp.get("items", []):
+        if b.get("block_type") == 34:  # page 根块
+            return b["block_id"]
+    raise FeishuError("未找到文档根块，无法写入。")
+
+
+def cmd_doc(batch_id: str, doc_token: str) -> int:
+    """把 选题审阅稿 写入指定飞书文档（先清空根块再写入）。"""
+    from .topics import build_review_lines
+    from .core.utils import read_json
+    from .config import feishu_configured
+    if not feishu_configured() or not FEISHU_BASE_TOKEN:
+        raise SystemExit("未配置飞书凭据：doc 需要 FEISHU_APP_ID/SECRET。")
+
+    d = job_dir(batch_id)
+    plan = read_json(d / "semantic-plan.json")
+    utterances = read_json(d / "semantic-source.json")["result"]["utterances"]
+    blocks = _lines_to_blocks(build_review_lines(plan, utterances, batch_id))
+    if not blocks:
+        raise SystemExit("审阅稿内容为空。")
+
+    # 1) 标题
+    title = f"选题审阅稿：{batch_id}"
+    try:
+        _api("PATCH", f"/docx/v1/documents/{doc_token}", {"title": title})
+    except FeishuError as ex:
+        print(f"⚠️ 标题更新失败（可忽略）：{ex}")
+
+    # 2) 清空根块
+    page = _doc_page_block(doc_token)
+    children = _api("GET", f"/docx/v1/documents/{doc_token}/blocks/{page}/children?page_size=500")
+    n = len(children.get("items", []))
+    if n:
+        _api("POST", f"/docx/v1/documents/{doc_token}/blocks/{page}/children/batch_delete",
+             {"start_index": 0, "end_index": n})
+
+    # 3) 分块写入（每批 50 块）
+    for i in range(0, len(blocks), 50):
+        _api("POST", f"/docx/v1/documents/{doc_token}/blocks/{page}/children",
+             {"children": blocks[i:i + 50]})
+    print(f"[doc] 已写入 {len(blocks)} 块 → {_doc_url(doc_token)}")
+    print(f"      请打开文档阅读选题（每条含逐句内容全文），回复「选 1,3,5…」完成勾选。")
+    return 0
+
+
+def _doc_url(doc_token: str) -> str:
+    return f"https://feishu.cn/docx/{doc_token}"
+
+
 def cmd_status(batch_id: str) -> int:
     d = job_dir(batch_id)
     rows = read_json(d / "feishu-rows.json").get("rows", [])
@@ -348,6 +420,9 @@ def main() -> int:
     p_pull.add_argument("--review-json", default=None, help="本地勾选文件（跳过飞书）")
     p_status = sub.add_parser("status", help="只读汇总")
     p_status.add_argument("--job", required=True)
+    p_doc = sub.add_parser("doc", help="把选题审阅稿写入飞书文档（审核台）")
+    p_doc.add_argument("--job", required=True)
+    p_doc.add_argument("--doc-token", required=True, help="文档 URL /docx/<token> 或 wiki obj_token")
     args = ap.parse_args()
 
     if args.cmd == "init":
@@ -358,6 +433,8 @@ def main() -> int:
         return cmd_pull(args.job, args.wait, args.poll_interval, args.review_json)
     if args.cmd == "status":
         return cmd_status(args.job)
+    if args.cmd == "doc":
+        return cmd_doc(args.job, args.doc_token)
     return 1
 
 

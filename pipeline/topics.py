@@ -220,15 +220,14 @@ def build_feishu_rows(plan: list, utterances: list, source_path: str) -> list:
     return rows
 
 
-def write_review_doc(plan: list, utterances: list, batch_id: str) -> None:
-    """生成 选题审阅稿.md —— 文档式审核台（按用户定稿格式）。
+def build_review_lines(plan: list, utterances: list, batch_id: str) -> list:
+    """审阅稿内容行（用户定稿格式），md 与飞书文档共用。
 
     每条：D{n}｜主标题：结论 ／ 来源行（集数 范围｜时长 / 字数）／ 逐句时间戳内容全文。
-    人工读这份文档（像读文章，不是表格列），在对话里回复「选 1,3,5…」即可。
     """
     manifest = read_json(job_dir(batch_id) / "manifest.json")
     episode = _episode_tag(manifest.get("sourcePath", ""))
-    lines = [f"# 选题审阅稿：{batch_id}", ""]
+    lines = [f"# 选题审阅稿：{batch_id}"]
     if utterances:
         u0, u1 = utterances[0], utterances[-1]
         lines.append(f"范围：{_clock_sec(u0['start_time'])} - {_clock_sec(u1['end_time'])}（共 {len(utterances)} 句）")
@@ -243,6 +242,12 @@ def write_review_doc(plan: list, utterances: list, batch_id: str) -> None:
             _source_line(episode, u0, u1, text),
             *["    " + ln for ln in _content_lines(utterances, s, e)],
         ]
+    return lines
+
+
+def write_review_doc(plan: list, utterances: list, batch_id: str) -> None:
+    """本地 选题审阅稿.md（内部存档用；审核台在飞书文档）。"""
+    lines = build_review_lines(plan, utterances, batch_id)
     (job_dir(batch_id) / "选题审阅稿.md").write_text("\n".join(lines) + "\n", encoding="utf-8")
 
 
