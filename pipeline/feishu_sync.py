@@ -36,10 +36,9 @@ FIELDS = [
     {"field_name": "批次", "type": 1},
     {"field_name": "序号", "type": 2},
     {"field_name": "标题", "type": 1},
-    {"field_name": "核心观点", "type": 1},
-    {"field_name": "时间轴", "type": 1},
+    {"field_name": "来源", "type": 1},
+    {"field_name": "内容", "type": 1},
     {"field_name": "U编号区间", "type": 1},
-    {"field_name": "重点词", "type": 1},
     {"field_name": "状态", "type": 3,
      "property": {"options": [{"name": "待选"}, {"name": "选中"}, {"name": "弃选"}]}},
 ]
@@ -172,15 +171,35 @@ def _record_fields(row: dict) -> dict:
         COL_BATCH: row.get("batchId", ""),
         COL_INDEX: int(row["index"]),
         "标题": row.get("title", ""),
-        "核心观点": row.get("coreViewpoint", ""),
-        "时间轴": row.get("timeAxis", ""),
+        "来源": row.get("source", ""),
+        "内容": row.get("content", ""),
         "U编号区间": row.get("uRange", ""),
-        "重点词": row.get("keywords", ""),
         COL_STATUS: row.get("status", "待选"),
     }
 
 
-def cmd_push(batch_id: str) -> int:
+def _delete_batch_records(batch_id: str) -> int:
+    """删除表格里该批次的所有行（--replace 重推用）。"""
+    page_token = ""
+    ids = []
+    while True:
+        path = f"/bitable/v1/apps/{FEISHU_BASE_TOKEN}/tables/{FEISHU_TABLE_ID}/records?page_size=500"
+        if page_token:
+            path += f"&page_token={page_token}"
+        resp = _api("GET", path)
+        for rec in resp.get("items", []):
+            if rec.get("fields", {}).get(COL_BATCH) == batch_id:
+                ids.append(rec["record_id"])
+        page_token = resp.get("data", {}).get("page_token", "")
+        if not page_token:
+            break
+    if ids:
+        _api("POST", f"/bitable/v1/apps/{FEISHU_BASE_TOKEN}/tables/{FEISHU_TABLE_ID}"
+                     f"/records/batch_delete", {"records": ids})
+    return len(ids)
+
+
+def cmd_push(batch_id: str, replace: bool = False) -> int:
     require_stage(batch_id, "planned")
     d = job_dir(batch_id)
     data = read_json(d / "feishu-rows.json")
@@ -188,12 +207,16 @@ def cmd_push(batch_id: str) -> int:
     if not rows:
         raise SystemExit("feishu-rows.json 为空：请先运行 topics 环节。")
 
-    from .core.job import update_manifest
+    from .core.job import read_manifest, update_manifest
     from .config import feishu_configured
     if not feishu_configured():
         print("[push] ⚠️ 未配置飞书凭据，仅本地标记（等待状态）；可用 --review-json 兜底勾选。")
         update_manifest(batch_id, stage="awaiting_selection", status="ok")
         return 0
+
+    if replace:
+        deleted = _delete_batch_records(batch_id)
+        print(f"[push] --replace：删除旧行 {deleted} 条")
 
     records = [{"fields": _record_fields({**r, "batchId": batch_id})} for r in rows]
     resp = _api("POST",
@@ -203,7 +226,8 @@ def cmd_push(batch_id: str) -> int:
     for row, rec in zip(rows, created):
         row["recordId"] = rec.get("record_id")
     write_json(d / "feishu-rows.json", {"batchId": batch_id, "rows": rows})
-    advance_stage(batch_id, "awaiting_selection")
+    if read_manifest(batch_id).get("stage") != "awaiting_selection":
+        advance_stage(batch_id, "awaiting_selection")
     print(f"[push] 已写入 {len(created)} 行 → {_table_url()}")
     print("       请在飞书表格中把想要的选题「状态」改为「选中」，完成后告诉人工选题 agent。")
     return 0
@@ -316,6 +340,7 @@ def main() -> int:
     p_init.add_argument("--base-token", default="", help="多维表格 URL apps/<token>/base 段的 token")
     p_push = sub.add_parser("push", help="写选题行到表格")
     p_push.add_argument("--job", required=True)
+    p_push.add_argument("--replace", action="store_true", help="先删该批次旧行再重写（格式迭代/重推）")
     p_pull = sub.add_parser("pull", help="读回勾选状态")
     p_pull.add_argument("--job", required=True)
     p_pull.add_argument("--wait", type=float, default=0, help="轮询等待分钟数（0=单次）")
@@ -328,7 +353,7 @@ def main() -> int:
     if args.cmd == "init":
         return cmd_init(args.base_token)
     if args.cmd == "push":
-        return cmd_push(args.job)
+        return cmd_push(args.job, args.replace)
     if args.cmd == "pull":
         return cmd_pull(args.job, args.wait, args.poll_interval, args.review_json)
     if args.cmd == "status":

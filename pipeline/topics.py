@@ -11,13 +11,14 @@ keywords 契约：每个片段 2~6 个重点词/词组，必须逐字出现在�
 """
 import argparse
 import json
+import re
 import sys
 from pathlib import Path
 
 from .config import ensure_utf8_stdout
 from .core.job import job_dir, require_stage, advance_stage
 from .core.llm import chat_json, LLMError
-from .core.utils import is_punct, ms_to_clock, write_json
+from .core.utils import is_punct, ms_to_clock, read_json, write_json
 
 SYSTEM_PROMPT = (
     "你是一个短视频切片专家，擅长从直播/口播录像的中文转写里挑出最适合做成短视频的高光片段。"
@@ -148,19 +149,71 @@ def preflight_plan(plan: list, utterances_len: int, clip_texts: list) -> list:
     return cleaned
 
 
-def build_feishu_rows(plan: list, utterances: list) -> list:
-    """plan → 飞书表格行数据（含时间轴/U 区间），recordId 由 feishu_sync push 时回填。"""
+def _episode_tag(source_path: str) -> str:
+    """源文件名 (2)/(3) → 上集/下集/第N集；无则「正片」。"""
+    m = re.search(r"\((\d+)\)", Path(source_path).name)
+    if not m:
+        return "正片"
+    n = int(m.group(1))
+    return "上集" if n == 1 else "下集" if n == 2 else f"第{n}集"
+
+
+def _clock_sec(ms: float) -> str:
+    return ms_to_clock(ms, with_ms=False)  # HH:MM:SS
+
+
+def _fmt_range(u0: dict, u1: dict) -> str:
+    """[00:43:34–46:13]：同一小时内结束省略小时。"""
+    s, e = _clock_sec(u0["start_time"]), _clock_sec(u1["end_time"])
+    if s[:2] == e[:2] == "00":
+        return f"[{s[3:]}–{e[3:]}]"
+    return f"[{s}–{e}]"
+
+
+def _duration_minutes(u0: dict, u1: dict) -> str:
+    sec = (u1["end_time"] - u0["start_time"]) / 1000
+    m = int(sec // 60)
+    return f"{m} 分钟" if m >= 1 else f"{int(round(sec))} 秒"
+
+
+def _est_words(text: str) -> str:
+    wc = sum(1 for c in text if not is_punct(c))
+    return f"~{max(100, round(wc / 100) * 100)} 字"
+
+
+def _source_line(episode: str, u0: dict, u1: dict, text: str) -> str:
+    return f"来源：{episode} {_fmt_range(u0, u1)}｜{_duration_minutes(u0, u1)} / {_est_words(text)}"
+
+
+def _composed_title(item: dict) -> str:
+    tl = item.get("titleLines") or []
+    if len(tl) >= 2:
+        return f"{tl[0]}：{tl[1]}"
+    return str(item.get("title", ""))
+
+
+def _content_lines(utterances: list, s: int, e: int) -> list:
+    return [f"[{_clock_sec(u['start_time'])}] {u['text']}" for u in utterances[s:e + 1]]
+
+
+def build_feishu_rows(plan: list, utterances: list, source_path: str) -> list:
+    """plan → 飞书表格行数据（标题/来源/内容 + 机器列），recordId 由 push 回填。
+
+    展示格式按用户定稿：标题 D{n}｜主标题：结论；来源 集数+范围+时长+字数；
+    内容 = 逐句带时间戳的字幕全文（重点词不单独列出）。
+    """
+    episode = _episode_tag(source_path)
     rows = []
     for item in plan:
         s, e = item["startUtteranceIndex"], item["endUtteranceIndex"]
         u0, u1 = utterances[s], utterances[e]
+        text = "".join(u["text"] for u in utterances[s:e + 1])
         rows.append({
             "index": item["index"],
-            "title": item["title"],
-            "coreViewpoint": item.get("coreViewpoint", ""),
-            "timeAxis": f"{ms_to_clock(u0['start_time'])} - {ms_to_clock(u1['end_time'])}",
+            "title": f"D{item['index']}｜{_composed_title(item)}",
+            "source": _source_line(episode, u0, u1, text).removeprefix("来源："),
+            "content": "\n".join(_content_lines(utterances, s, e)),
             "uRange": f"U{str(s).zfill(4)} - U{str(e).zfill(4)}",
-            "keywords": "、".join(item.get("keywords", [])),
             "status": "待选",
             "recordId": None,
         })
@@ -168,34 +221,28 @@ def build_feishu_rows(plan: list, utterances: list) -> list:
 
 
 def write_review_doc(plan: list, utterances: list, batch_id: str) -> None:
-    """生成 选题审阅稿.md —— 文档式审核台（旧 highlights_summary.md 风格）。
+    """生成 选题审阅稿.md —— 文档式审核台（按用户定稿格式）。
 
+    每条：D{n}｜主标题：结论 ／ 来源行（集数 范围｜时长 / 字数）／ 逐句时间戳内容全文。
     人工读这份文档（像读文章，不是表格列），在对话里回复「选 1,3,5…」即可。
     """
+    manifest = read_json(job_dir(batch_id) / "manifest.json")
+    episode = _episode_tag(manifest.get("sourcePath", ""))
     lines = [f"# 选题审阅稿：{batch_id}", ""]
     if utterances:
         u0, u1 = utterances[0], utterances[-1]
-        lines.append(f"范围：{ms_to_clock(u0['start_time'])} - {ms_to_clock(u1['end_time'])}（共 {len(utterances)} 句）")
-    lines.append(f"候选 {len(plan)} 条（目标选 ≤15 条），回复格式：选 1,3,5,7…")
+        lines.append(f"范围：{_clock_sec(u0['start_time'])} - {_clock_sec(u1['end_time'])}（共 {len(utterances)} 句）")
+    lines.append(f"候选 {len(plan)} 条（建议选 ≤15 条），回复格式：选 1,3,5,7…")
     for item in plan:
         s, e = item["startUtteranceIndex"], item["endUtteranceIndex"]
         u0, u1 = utterances[s], utterances[e]
+        text = "".join(u["text"] for u in utterances[s:e + 1])
         lines += [
             "",
-            f"## {item['index']}. {item['title']}",
-            f"- 时间段：{ms_to_clock(u0['start_time'])} - {ms_to_clock(u1['end_time'])}（U{str(s).zfill(4)} - U{str(e).zfill(4)}）",
+            f"## D{item['index']}｜{_composed_title(item)}",
+            _source_line(episode, u0, u1, text),
+            *["    " + ln for ln in _content_lines(utterances, s, e)],
         ]
-        if item.get("coreViewpoint"):
-            lines.append(f"- 核心观点：{item['coreViewpoint']}")
-        kw = "、".join(item.get("keywords", []))
-        if kw:
-            lines.append(f"- 重点词：{kw}")
-        hook = item.get("hook")
-        if hook:
-            if hook.get("appeal"):
-                lines.append(f"- 钩子：{hook['appeal'][0]}")
-            if hook.get("reason"):
-                lines.append(f"- 理由：{hook['reason']}")
     (job_dir(batch_id) / "选题审阅稿.md").write_text("\n".join(lines) + "\n", encoding="utf-8")
 
 
@@ -237,7 +284,8 @@ def main() -> int:
         raise SystemExit("DeepSeek 未产出任何通过校验的选题，已终止。")
 
     write_json(d / "semantic-plan.json", plan)
-    rows = build_feishu_rows(plan, utterances)
+    manifest = read_json(d / "manifest.json")
+    rows = build_feishu_rows(plan, utterances, manifest.get("sourcePath", ""))
     write_json(d / "feishu-rows.json", {"batchId": args.job, "rows": rows})
     write_review_doc(plan, utterances, args.job)
     advance_stage(args.job, "planned", artifacts={
