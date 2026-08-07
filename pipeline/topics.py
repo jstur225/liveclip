@@ -258,6 +258,85 @@ def write_review_doc(plan: list, utterances: list, batch_id: str) -> None:
     (job_dir(batch_id) / "选题审阅稿.md").write_text("\n".join(lines) + "\n", encoding="utf-8")
 
 
+def _highlight_segments(text: str, keywords: list) -> list:
+    """text → [(段, 是否重点词)]：贪心最长优先、不重叠的逐字命中切分。
+
+    命中段按语义计划里该片段的 keywords 找（已由 preflight 保证逐字出现），
+    用于飞书文档内联高亮；没命中的整行原样返回。
+    """
+    kws = sorted((k for k in keywords if isinstance(k, str) and k and k in text),
+                 key=len, reverse=True)
+    spans = []  # (start, end)
+    for kw in kws:
+        start = 0
+        while True:
+            i = text.find(kw, start)
+            if i < 0:
+                break
+            if all(not (s < i + len(kw) and i < e) for s, e in spans):
+                spans.append((i, i + len(kw)))
+            start = i + 1
+    spans.sort()
+    segs, pos = [], 0
+    for s, e in spans:
+        if s > pos:
+            segs.append((text[pos:s], False))
+        segs.append((text[s:e], True))
+        pos = e
+    if pos < len(text):
+        segs.append((text[pos:], False))
+    return segs
+
+
+# 高亮样式：加粗（实测 docx 创建接口只接受 5 个布尔样式字段，
+# text_color/background_color 会 99992402 被拒；bold 已在探针文档验证生效）
+_HL_STYLE = {"bold": True}
+
+
+def build_review_blocks(plan: list, utterances: list, batch_id: str) -> list:
+    """飞书文档 block 列表（与 build_review_lines 同布局，内容行重点词内联高亮）。
+
+    每行 [HH:MM:SS] 文本 按该片段 keywords 高亮命中词（逐字匹配），
+    标题/来源行不高亮。供 feishu_sync doc 子命令写入。
+    """
+    manifest = read_json(job_dir(batch_id) / "manifest.json")
+    episode = _episode_tag(manifest.get("sourcePath", ""))
+    blocks = []
+
+    def _el(content: str, hl: bool) -> dict:
+        # 样式必须嵌在 text_run 里（元素级字段会被 API 静默忽略）
+        run = {"content": content}
+        if hl:
+            run["text_element_style"] = _HL_STYLE
+        return {"text_run": run}
+
+    def _para(segs: list) -> None:
+        blocks.append({"block_type": 2, "text": {"elements": [_el(c, hl) for c, hl in segs]}})
+
+    def _h1(s: str) -> None:
+        blocks.append({"block_type": 3, "heading1": {"elements": [{"text_run": {"content": s}}]}})
+
+    def _h2(s: str) -> None:
+        blocks.append({"block_type": 4, "heading2": {"elements": [{"text_run": {"content": s}}]}})
+
+    _h1(f"选题审阅稿：{batch_id}")
+    if utterances:
+        u0, u1 = utterances[0], utterances[-1]
+        _para([(f"范围：{_clock_sec(u0['start_time'])} - {_clock_sec(u1['end_time'])}（共 {len(utterances)} 句）", False)])
+    _para([(f"候选 {len(plan)} 条（建议选 ≤15 条），回复格式：选 1,3,5,7…", False)])
+    for item in plan:
+        s, e = item["startUtteranceIndex"], item["endUtteranceIndex"]
+        u0, u1 = utterances[s], utterances[e]
+        text = "".join(u["text"] for u in utterances[s:e + 1])
+        keywords = item.get("keywords") or []
+        _h2(f"D{item['index']}｜{_composed_title(item)}")
+        _para([(_source_line(episode, u0, u1, text), False)])
+        for u in utterances[s:e + 1]:
+            line = f"[{_clock_sec(u['start_time'])}] {u['text']}"
+            _para(_highlight_segments(line, keywords))
+    return blocks
+
+
 def main() -> int:
     ensure_utf8_stdout()
     ap = argparse.ArgumentParser(description="选题环节（DeepSeek 高光切片）")

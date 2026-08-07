@@ -8,9 +8,10 @@ description: DeepSeek 选题手册（审阅稿 U 编号契约、plan 结构、ke
 ## 产出契约（三个文件）
 
 - `semantic-plan.json` —— 机器可读计划（渲染用）
-- `选题审阅稿.md` —— **文档式审核台**（旧 highlights_summary.md 风格）：
-  `## N. 标题` + 时间段（含 U 区间）/ 核心观点 / 重点词 / 钩子 / 理由
-  ，人工读这份文档、回复「选 1,3,5…」即完成筛选
+- `选题审阅稿.md` —— 本地存档；**审核台在飞书文档**（`feishu_sync doc`）：
+  `## D{N}｜主标题：结论` + 来源行（集数/时间范围/时长/字数）+ 逐句 `[HH:MM:SS] 内容`
+  ，内容行里该片段 keywords **加粗高亮**（docx 创建接口只支持 bold 等布尔样式，
+  text_color/background_color 会被 99992402 拒绝）；人工读文档回复「选 1,3,5…」完成筛选
 - `feishu-rows.json` —— 表格行快照（audit，人工可选在表格里勾）
 
 ## 输入契约：语义审阅稿.md
