@@ -229,11 +229,28 @@ def build_feishu_rows(plan: list, utterances: list, source_path: str) -> list:
     return rows
 
 
+def _sanitize_map(batch_id: str) -> dict:
+    """sanitize-report.json → {句i: [替换词 to]}（审阅稿标注替换点用）。"""
+    p = job_dir(batch_id) / "sanitize-report.json"
+    if not p.exists():
+        return {}
+    try:
+        items = read_json(p).get("items", [])
+    except Exception:
+        return {}
+    smap = {}
+    for f in items:
+        smap.setdefault(f["i"], []).append(f["to"])
+    return smap
+
+
 def build_review_lines(plan: list, utterances: list, batch_id: str) -> list:
     """审阅稿内容行（用户定稿格式），md 与飞书文档共用。
 
     每条：D{n}｜主标题：结论 ／ 来源行（集数 范围｜时长 / 字数）／ 逐句时间戳内容全文。
+    词义替换过的词（sanitize-report）以 **加粗** 标注，审稿可见。
     """
+    smap = _sanitize_map(batch_id)
     manifest = read_json(job_dir(batch_id) / "manifest.json")
     episode = _episode_tag(manifest.get("sourcePath", ""))
     lines = [f"# 选题审阅稿：{batch_id}"]
@@ -245,11 +262,16 @@ def build_review_lines(plan: list, utterances: list, batch_id: str) -> list:
         s, e = item["startUtteranceIndex"], item["endUtteranceIndex"]
         u0, u1 = utterances[s], utterances[e]
         text = "".join(u["text"] for u in utterances[s:e + 1])
+        content_lines = []
+        for k, ln in enumerate(_content_lines(utterances, s, e)):
+            for m in smap.get(s + k, []):  # 替换词加粗（时间戳段不含词，安全）
+                ln = ln.replace(m, f"**{m}**")
+            content_lines.append(ln)
         lines += [
             "",
             f"## D{item['index']}｜{_composed_title(item)}",
             _source_line(episode, u0, u1, text),
-            *["    " + ln for ln in _content_lines(utterances, s, e)],
+            *["    " + ln for ln in content_lines],
         ]
     return lines
 
@@ -368,25 +390,61 @@ def _line_highlights(text: str, freq: dict, plan_keywords: list,
     return out
 
 
+_MARK_STYLE = {"bold": True, "underline": True}
+
+
+def _mark_segments(segs: list, marks: list) -> list:
+    """(content, hl) 段 → (content, hl, mark) 段：把替换词拆出并标记（贪心第一命中）。
+
+    标记段 = 词义替换点（审稿可见，区别于重点词黄色高亮）。
+    """
+    out = []
+    for content, hl in segs:
+        if hl or not marks:
+            out.append((content, hl, False))
+            continue
+        cur = content
+        while cur:
+            best = None
+            for m in marks:
+                pos = cur.find(m)
+                if pos >= 0 and (best is None or pos < best[0]
+                                 or (pos == best[0] and len(m) > len(best[1]))):
+                    best = (pos, m)
+            if best is None:
+                out.append((cur, False, False))
+                break
+            pos, m = best
+            if pos > 0:
+                out.append((cur[:pos], False, False))
+            out.append((m, False, True))
+            cur = cur[pos + len(m):]
+    return out
+
+
 def build_review_blocks(plan: list, utterances: list, batch_id: str) -> list:
     """飞书文档 block 列表（与 build_review_lines 同布局，内容行重点词内联高亮）。
 
-    每行 [HH:MM:SS] 文本 按该片段 keywords 高亮命中词（逐字匹配），
-    标题/来源行不高亮。供 feishu_sync doc 子命令写入。
+    每行 [HH:MM:SS] 文本 按该片段 keywords 高亮命中词（黄色），
+    词义替换点（sanitize-report）加粗下划线标注；标题/来源行不高亮。
+    供 feishu_sync doc 子命令写入。
     """
+    smap = _sanitize_map(batch_id)
     manifest = read_json(job_dir(batch_id) / "manifest.json")
     episode = _episode_tag(manifest.get("sourcePath", ""))
     blocks = []
 
-    def _el(content: str, hl: bool) -> dict:
+    def _el(content: str, hl: bool, mark: bool = False) -> dict:
         # 样式必须嵌在 text_run 里（元素级字段会被 API 静默忽略）
         run = {"content": content}
         if hl:
             run["text_element_style"] = _HL_STYLE
+        elif mark:
+            run["text_element_style"] = _MARK_STYLE
         return {"text_run": run}
 
     def _para(segs: list) -> None:
-        blocks.append({"block_type": 2, "text": {"elements": [_el(c, hl) for c, hl in segs]}})
+        blocks.append({"block_type": 2, "text": {"elements": [_el(c, hl, mk) for c, hl, mk in segs]}})
 
     def _h1(s: str) -> None:
         blocks.append({"block_type": 3, "heading1": {"elements": [{"text_run": {"content": s}}]}})
@@ -397,8 +455,8 @@ def build_review_blocks(plan: list, utterances: list, batch_id: str) -> list:
     _h1(f"选题审阅稿：{batch_id}")
     if utterances:
         u0, u1 = utterances[0], utterances[-1]
-        _para([(f"范围：{_clock_sec(u0['start_time'])} - {_clock_sec(u1['end_time'])}（共 {len(utterances)} 句）", False)])
-    _para([(f"候选 {len(plan)} 条（建议选 ≤15 条），回复格式：选 1,3,5,7…", False)])
+        _para([(f"范围：{_clock_sec(u0['start_time'])} - {_clock_sec(u1['end_time'])}（共 {len(utterances)} 句）", False, False)])
+    _para([(f"候选 {len(plan)} 条（建议选 ≤15 条），回复格式：选 1,3,5,7…", False, False)])
     for item in plan:
         s, e = item["startUtteranceIndex"], item["endUtteranceIndex"]
         u0, u1 = utterances[s], utterances[e]
@@ -407,10 +465,12 @@ def build_review_blocks(plan: list, utterances: list, batch_id: str) -> list:
         plan_kws = item.get("keywords") or []
         freq = _clip_word_freq(utterances, s, e)
         _h2(f"D{item['index']}｜{_composed_title(item)}")
-        _para([(_source_line(episode, u0, u1, text), False)])
-        for u in utterances[s:e + 1]:
+        _para([(_source_line(episode, u0, u1, text), False, False)])
+        for k in range(s, e + 1):
+            u = utterances[k]
             line = f"[{_clock_sec(u['start_time'])}] {u['text']}"
-            _para(_highlight_segments(line, _line_highlights(u["text"], freq, plan_kws)))
+            segs = _highlight_segments(line, _line_highlights(u["text"], freq, plan_kws))
+            _para(_mark_segments(segs, smap.get(k, [])))
     return blocks
 
 

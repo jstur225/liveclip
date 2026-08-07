@@ -29,6 +29,7 @@ FEISHU_APP_ID = ""
 FEISHU_APP_SECRET = ""
 FEISHU_BASE_TOKEN = ""
 FEISHU_TABLE_ID = ""
+FEISHU_BATCH_TABLE_ID = ""
 
 
 def load_env_file(path) -> None:
@@ -69,6 +70,7 @@ def load_dotenv() -> None:
     global MODEL_DIR
     global DEEPSEEK_API_KEY, DEEPSEEK_BASE_URL, DEEPSEEK_MODEL
     global FEISHU_APP_ID, FEISHU_APP_SECRET, FEISHU_BASE_TOKEN, FEISHU_TABLE_ID
+    global FEISHU_BATCH_TABLE_ID
     load_env_file(ROOT / ".env")
     load_env_file(ROOT / ".env.local")
     MODEL_DIR = ROOT / "models" / os.environ.get("WHISPER_MODEL", "faster-whisper-large-v3-turbo")
@@ -79,6 +81,7 @@ def load_dotenv() -> None:
     FEISHU_APP_SECRET = os.environ.get("FEISHU_APP_SECRET", "")
     FEISHU_BASE_TOKEN = os.environ.get("FEISHU_BASE_TOKEN", "")
     FEISHU_TABLE_ID = os.environ.get("FEISHU_TABLE_ID", "")
+    FEISHU_BATCH_TABLE_ID = os.environ.get("FEISHU_BATCH_TABLE_ID", "")
 
 
 def require_deepseek() -> None:

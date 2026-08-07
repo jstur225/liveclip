@@ -31,6 +31,19 @@ from .core.utils import read_json, write_json
 API_ROOT = "https://open.feishu.cn/open-apis"
 TABLE_NAME = "选题表"
 
+# 批次进度镜像表（manifest 状态 → 飞书，远程看进度）
+BATCH_TABLE_NAME = "批次进度"
+BATCH_FIELDS = [
+    {"field_name": "批次", "type": 1},
+    {"field_name": "环节", "type": 1},
+    {"field_name": "状态", "type": 1},
+    {"field_name": "进度", "type": 1},
+    {"field_name": "更新时间", "type": 1},
+    {"field_name": "说明", "type": 1},
+]
+BC_BATCH, BC_STAGE, BC_STATUS, BC_PROGRESS, BC_TS, BC_NOTE = (
+    "批次", "环节", "状态", "进度", "更新时间", "说明")
+
 # 列定义（常量单点，租户本地化只改这里）
 # 定稿格式（用户 2026-08-07 拍板固定）：批次/序号/标题/来源/核心观点/内容/U编号区间/重点词/状态
 FIELDS = [
@@ -162,6 +175,27 @@ def cmd_init(base_token: str) -> int:
         print(f"[init] 表「{TABLE_NAME}」已存在，字段已对齐")
 
     write_env_file(ROOT / ".env", {"FEISHU_TABLE_ID": table_id})
+
+    # 批次进度镜像表（幂等）
+    from .config import FEISHU_BATCH_TABLE_ID
+    batch_tid = FEISHU_BATCH_TABLE_ID
+    if not batch_tid:
+        batch_tid = next((t["table_id"] for t in tables if t.get("name") == BATCH_TABLE_NAME), None)
+    if batch_tid is None:
+        body = {"table": {"name": BATCH_TABLE_NAME, "fields": BATCH_FIELDS}}
+        batch_tid = _api("POST", f"/bitable/v1/apps/{FEISHU_BASE_TOKEN}/tables", body)["table_id"]
+        print(f"[init] 已建表「{BATCH_TABLE_NAME}」（table_id={batch_tid}）")
+    else:
+        existing = {f["field_name"] for f in
+                    _api("GET", f"/bitable/v1/apps/{FEISHU_BASE_TOKEN}/tables/{batch_tid}/fields")
+                    .get("items", [])}
+        for field in BATCH_FIELDS:
+            if field["field_name"] not in existing:
+                _api("POST",
+                     f"/bitable/v1/apps/{FEISHU_BASE_TOKEN}/tables/{batch_tid}/fields",
+                     {"field_name": field["field_name"], "type": field["type"]})
+        print(f"[init] 表「{BATCH_TABLE_NAME}」已存在，字段已对齐")
+    write_env_file(ROOT / ".env", {"FEISHU_BATCH_TABLE_ID": batch_tid})
     print(f"[init] 完成。表格：{_table_url()}")
     return 0
 
@@ -429,6 +463,62 @@ def _doc_url(doc_token: str) -> str:
     return f"https://feishu.cn/docx/{doc_token}"
 
 
+# ---------------------------------------------------------------------------
+# mirror：manifest 状态 → 「批次进度」表（远程看进度）
+# ---------------------------------------------------------------------------
+def _note_of(mf: dict) -> str:
+    arts = mf.get("artifacts") or {}
+    parts = []
+    if arts.get("utterances"):
+        parts.append(f"{arts['utterances']} 句")
+    if arts.get("topics"):
+        parts.append(f"{arts['topics']} 选题")
+    if arts.get("sanitized"):
+        parts.append(f"替换 {arts['sanitized']} 处")
+    if mf.get("error"):
+        parts.append(f"错误：{mf['error'][:60]}")
+    return "；".join(parts)
+
+
+def cmd_mirror(batch_id: str, progress: str = "") -> int:
+    """把 manifest 状态 upsert 到「批次进度」表（每行一个批次，幂等）。"""
+    from .config import feishu_configured, FEISHU_BATCH_TABLE_ID
+    from .core.job import read_manifest
+    mf = read_manifest(batch_id)
+    if not feishu_configured():
+        print(f"[mirror] ⚠️ 未配置飞书，仅本地：{batch_id} stage={mf.get('stage')} 进度={progress or '-'}")
+        return 0
+    if not FEISHU_BATCH_TABLE_ID:
+        raise SystemExit("缺少 FEISHU_BATCH_TABLE_ID：请先跑 init（幂等建「批次进度」表）。")
+    path = f"/bitable/v1/apps/{FEISHU_BASE_TOKEN}/tables/{FEISHU_BATCH_TABLE_ID}/records"
+    rec_id = ""
+    page_token = ""
+    while True:
+        q = f"{path}?page_size=500" + (f"&page_token={page_token}" if page_token else "")
+        resp = _api("GET", q)
+        for rec in resp.get("items", []):
+            if rec.get("fields", {}).get(BC_BATCH) == batch_id:
+                rec_id = rec["record_id"]
+                break
+        if rec_id or not resp.get("page_token"):
+            break
+        page_token = resp.get("page_token")
+    fields = {
+        BC_BATCH: batch_id,
+        BC_STAGE: mf.get("stage", ""),
+        BC_STATUS: mf.get("status", ""),
+        BC_PROGRESS: progress,
+        BC_TS: time.strftime("%m-%d %H:%M:%S"),
+        BC_NOTE: _note_of(mf),
+    }
+    if rec_id:
+        _api("PUT", f"{path}/{rec_id}", {"fields": fields})
+    else:
+        _api("POST", f"{path}/batch_create", {"records": [{"fields": fields}]})
+    print(f"[mirror] {batch_id} → {mf.get('stage')} 进度={progress or '-'}")
+    return 0
+
+
 def cmd_status(batch_id: str) -> int:
     d = job_dir(batch_id)
     rows = read_json(d / "feishu-rows.json").get("rows", [])
@@ -456,6 +546,9 @@ def main() -> int:
     p_pull.add_argument("--review-json", default=None, help="本地勾选文件（跳过飞书）")
     p_status = sub.add_parser("status", help="只读汇总")
     p_status.add_argument("--job", required=True)
+    p_mirror = sub.add_parser("mirror", help="manifest 状态镜像到「批次进度」表（远程看进度）")
+    p_mirror.add_argument("--job", required=True)
+    p_mirror.add_argument("--progress", default="", help="进度文本（如 45%），转写中定时上报用")
     p_doc = sub.add_parser("doc", help="把选题审阅稿写入飞书文档（阅读台：逐句时间轴 + 重点词高亮）")
     p_doc.add_argument("--job", required=True)
     p_doc.add_argument("--doc-token", default="", help="文档 URL /docx/<token> 段（缺省需 --create）")
@@ -471,6 +564,8 @@ def main() -> int:
         return cmd_pull(args.job, args.wait, args.poll_interval, args.review_json)
     if args.cmd == "status":
         return cmd_status(args.job)
+    if args.cmd == "mirror":
+        return cmd_mirror(args.job, args.progress)
     if args.cmd == "doc":
         return cmd_doc(args.job, args.doc_token, wipe=args.wipe, create=args.create)
     return 1

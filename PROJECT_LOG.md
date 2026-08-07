@@ -29,6 +29,8 @@
 6. **纠错环节默认跳过**（916f0cd）——用户拍板：large-v3-turbo 转写质量足够，流程不再需要纠错；转写完直接 `update_manifest(stage="corrected")` 过门，correct.py 保留为按需回退手段
 7. **选题合并修复**（cae953e）——DeepSeek 单轮只出 4 条且方差大：重试结果原来是「直接覆盖」首轮（实测丢 3 条好选题），改为按起点句号合并取并集 + 重叠≥60% 留更长版去重；重跑容忍判断 `<=`→`<`（已到 planned 时同级 advance 会抛错）。3 轮累计 15 条 → 去重后 9 条
 8. **审稿双台：飞书文档（阅读）+ 飞书表格（勾选）**（2026-08-07 用户拍板，两次纠正：先纠本地审稿、再纠 docx 被我降级为可选）——文档 = 完整稿子逐句时间轴全文 + 重点词黄色高亮（`background_color=3` 嵌 text_run，词源=语义 keywords+片段高频实词），`doc` 子命令支持 `--create` 自建文档（实测 `POST /docx/v1/documents` 可写），链接存 manifest artifacts.reviewDocUrl；表格 = 9 列定稿格式（补建 核心观点/重点词 列）；协议已写入 CLAUDE.md / human-selector / feishu-bitable skill
+9. **新增词义替换环节（sanitize）**（2026-08-07 用户设计拍板）——纠错之后独立成环（不可塞进纠错：目标相反、1:1 不变式冲突、需审计可见）：双通道 = 用户词表直替（`config/highrisk_words.json` pairs，确定性）+ DeepSeek 按 direction 识别词表外风险词（**词表不能完全包含，AI 是主路径，词表是方向种子**）；只改句内文本不动时间轴；替换点审阅稿加粗标注；stage 链插入 `sanitized`（在 corrected 与 planned 之间，纠错跳过时直接吃转录产物）
+10. **manifest 镜像到飞书「批次进度」表**（2026-08-07）——`feishu_sync init` 幂等建表（批次/环节/状态/进度/更新时间/说明）+ `mirror` upsert；transcribe 转写中每 50 段自动上报百分比（未配置凭据静默），远程看进度（参考 channels_download 的 Base 数据中枢思路，liveclip 保留本地 manifest 为主、飞书镜像为辅）
 
 ## 当前状态（2026-08-07 傍晚）
 
@@ -37,7 +39,7 @@
 | b20260807_141518_9b16 | rendered | 早期验证批次（2 条选题） |
 | b20260807_142052_b53f | rendered | D1 主批次：6 条选题勾 1 渲 1，三轮纠错 + VFR 修复的验证对象 |
 | b20260807_144202_14f3 | awaiting_selection | 20 条选题批次，尚未人工勾选 |
-| b20260807_171919_1566 | awaiting_selection | **large-v3-turbo 重转写**（3604 句）→ 跳过纠错 → 9 条选题（3 轮合并 + 重叠去重）→ **已推飞书表格**（9 行含核心观点/重点词），等用户勾选 |
+| b20260807_171919_1566 | awaiting_selection | **large-v3-turbo 重转写**（3604 句）→ 跳过纠错 → 9 条选题 → **双台已推**（表格 9 行 + 阅读台文档），等用户勾选。注意：sanitize 环节上线前已完成选题，用户填好词表后可重置重跑 |
 
 进行中：`b20260807_171919_1566` 9 条已推飞书表格（https://feishu.cn/base/SC2lbv883aechhsxrEAcVRbenXd 按批次过滤），等用户在表格勾选后回复「选好了」→ `pull --wait` → 复核 → plan → 渲染。
 
@@ -55,6 +57,8 @@
 ## 已知问题 / 待办
 
 - [ ] `b20260807_171919_1566` 用户表格勾选后：`pull --wait` → 复核 → `plan.py` → 渲染成片
+- [ ] `config/highrisk_words.json` 词表待用户填（pairs + direction 可按需调整）——填好后对 1566 重跑：`update_manifest(corrected)` → sanitize → 重选题 → 重推双台 → 用户再审
+- [ ] 老批次（b53f/144202）未跑 sanitize，如有需要按「重跑」流程补
 - [ ] 旧批次 `b20260807_142052_b53f` 未勾选的 5 条主题（D4/D9/D15/D19/D21）与 `b20260807_144202_14f3` 的 20 条选题——用户可随时从审阅稿继续勾
 - [ ] 旧批次 `b20260807_142052_b53f` 仍剩 10 处 small 模型识别垃圾字幕（取剑/长老外/科兰大极高/三脚下三腰/很就疑难/做教/策略交络）——large-v3-turbo 重转写后自然消失，无需处理
 - [ ] 草稿文档清理：飞书颜色卡测试文档（Mf9edguOroP5O2xOEghciro3nq4）

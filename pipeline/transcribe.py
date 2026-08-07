@@ -35,26 +35,29 @@ def extract_audio(video: str, ffmpeg: str, audio: str, limit: int = None) -> Non
     run_cmd(cmd)
 
 
-def transcribe(audio: str) -> list:
+def transcribe(audio: str, progress_cb=None) -> list:
     """返回 newcut 格式的 utterances 列表（含 words 词级时间戳）。
 
-    引擎：faster-whisper（ctranslate2 本地模型目录，默认 models/faster-whisper-small）。
+    引擎：faster-whisper（ctranslate2 本地模型目录，默认 models/faster-whisper-large-v3-turbo）。
     faster-whisper 的 words 是整词/子词，这里拆成单字符并按字数线性分摊时间戳，
     保持 words 与「非标点字符」1:1 对齐（correct_transcript 的纠错映射依赖此约束）。
+    progress_cb(pct): 每 50 段回调一次转写进度（飞书批次表镜像用，未配置时静默）。
     """
     print("[2] faster-whisper 中文转写（首次加载模型请稍候）…")
     from faster_whisper import WhisperModel
 
     model = WhisperModel(str(MODEL_DIR), device="cpu", compute_type="int8", num_workers=4)
-    segments, _ = model.transcribe(
+    segments, info = model.transcribe(
         audio,
         language="zh",
         word_timestamps=True,
         vad_filter=True,
         initial_prompt="以下是普通话的句子。",
     )
+    total_dur = max(float(info.duration or 0), 1.0)
 
     utterances = []
+    n_seg = 0
     for seg in segments:
         text = (seg.text or "").strip()
         if not text:
@@ -99,6 +102,11 @@ def transcribe(audio: str) -> list:
             "text": text,
             "words": words,
         })
+        n_seg += 1
+        if progress_cb and n_seg % 50 == 0:
+            progress_cb(min(99, int(seg.end / total_dur * 100)))
+    if progress_cb:
+        progress_cb(100)
     print(f"      转写出 {len(utterances)} 句，含词级时间戳")
     return utterances
 
@@ -158,7 +166,16 @@ def main() -> int:
         wav = d / "audio_tmp.wav"
         try:
             extract_audio(args.video, str(FFMPEG_BIN), str(wav), args.audio_limit)
-            utterances = transcribe(str(wav))
+
+            def _mirror(pct: int) -> None:
+                # 飞书批次进度表镜像（远程看进度）；未配置/失败静默不打断转写
+                try:
+                    from .feishu_sync import cmd_mirror
+                    cmd_mirror(batch_id, progress=f"转写 {pct}%")
+                except Exception:
+                    pass
+
+            utterances = transcribe(str(wav), progress_cb=_mirror)
         finally:
             if wav.exists():
                 wav.unlink(missing_ok=True)
@@ -175,6 +192,11 @@ def main() -> int:
         "utterances": len(utterances),
         "durationMs": dur_ms,
     })
+    try:
+        from .feishu_sync import cmd_mirror
+        cmd_mirror(batch_id)
+    except Exception:
+        pass
     print(f"[完成] {batch_id}：{len(utterances)} 句，时长 {ms_to_clock(dur_ms)}")
     print(f"      产物：{d}")
     return 0

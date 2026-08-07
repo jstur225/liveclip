@@ -15,7 +15,7 @@ from .utils import read_json, write_json
 from ..config import JOBS_DIR, SOURCE_MANIFEST
 
 STAGES = [
-    "created", "transcribed", "corrected", "planned",
+    "created", "transcribed", "corrected", "sanitized", "planned",
     "awaiting_selection", "selected", "rendered",
 ]
 
