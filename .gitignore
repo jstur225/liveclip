@@ -1,0 +1,27 @@
+.env
+.env.*
+!.env.example
+output/
+*.mp4
+*.mov
+*.flv
+*.mkv
+*.mp3
+*.wav
+*.m4a
+*.srt
+*.vtt
+!examples/01-transferable-skills.mp4
+!examples/02-compare-ai-tools.mp4
+.DS_Store
+
+# 项目自带、随仓库部署的 FFmpeg 二进制（从 NuGet ffmpeg.static 4.4.0.7 取得，含 ffprobe + libass）
+# 不纳入版本库，避免提交约 120MB 二进制；重新获取见下方说明。
+ffmpeg/
+
+# liveclip 新增
+jobs/
+workspace/
+.env
+models/
+ffmpeg/
