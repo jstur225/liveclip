@@ -1,104 +1,78 @@
-# NewCut Video Clipping Skill
+# liveclip
 
-把中文直播、访谈和长视频自动整理成可发布的观点切片。
+把直播、访谈、长视频自动切成可发布的观点短视频。流水线五个环节各自独立：
 
-## 功能
+```
+素材 → 转录 → AI 纠错 → AI 选题(20) → 飞书人工勾选(15) → 渲染成片(15)
+```
 
-- 豆包 ASR、Whisper 或已有字幕转录
-- 基于完整语义选择独立高光观点，不按关键词和固定时长硬切
-- 从原话中提取钩子，并保留正文中的原句
-- 清理气口、口吃、口误和无效重说
-- 修正 ASR 错别字，生成单行语义字幕
-- 生成醒目的两行观点标题
-- FFmpeg 批量渲染并保存可审计的编辑计划
+每个环节是一个 Claude Code agent + skill（见 `.claude/agents/`、`.claude/skills/`），环节间
+由 `jobs/<batch-id>/manifest.json` 状态机驱动，不建一体化 CLI。
 
-## 安装
+## 特点
 
-需要 Node.js 20+、FFmpeg 和 FFprobe。
+- **本地转录**：faster-whisper small（CPU int8，~3.8x 实时），词级时间戳按字符拆分，无需漂移校正
+- **DeepSeek 纠错**：同音字修正，1:1 非标点字数不变式保证时间戳不漂移
+- **AI 选题**：语义选题 20 条（标题/核心观点/时间轴/重点词），U 区间引用，不按关键词硬切
+- **飞书审核台**：选题写进多维表格，人工把想要的改「选中」，读回后只渲染选中的
+- **字幕重点词高亮** + 字幕上移 30%（屏高比例制），烧录在成片里，不依赖剪映
+- **可审计**：每批次 manifest + 日志 + 编辑计划（edit-plans.json）全量落盘
+
+## 快速开始
 
 ```bash
-git clone https://github.com/hahadu4520/newcut-video-clipping-skill.git \
-  ~/.codex/skills/newcut-video-clipping
+# 0. 前置：复制 .env.example 为 .env，填 DEEPSEEK_API_KEY
+cp .env.example .env
 
-node ~/.codex/skills/newcut-video-clipping/scripts/newcut.mjs doctor
+# 1. 建 batch 并转录（83 分钟素材约 22 分钟，可后台）
+python -m pipeline.transcribe <视频路径> --job auto
+
+# 2. 纠错 / 选题（DeepSeek）
+python -m pipeline.correct --job <batch-id>
+python -m pipeline.topics --job <batch-id>
+
+# 3. 人工勾选：写飞书（或 --review-json 兜底），在表格里改「选中」
+python -m pipeline.feishu_sync push --job <batch-id>
+python -m pipeline.feishu_sync pull --job <batch-id> --wait 60
+
+# 4. 渲染选中切片
+python -m pipeline.render --job <batch-id>
 ```
 
-## 使用
+更自然的用法：在 Claude Code 里直接说「切 `<视频>`」或「继续 batch `<id>`」，
+流水线 agent 会按阶段接管。完整流程：
 
-首次接入时，Skill 会在要求用户上传视频之前，先说明并询问使用哪种转录方式：
+1. `切 D:/ai/自动剪辑/xxx.mp4` — 建 batch 转录
+2. `继续 batch <id>` — 依次纠错、选题、写飞书
+3. 打开表格链接，把想要的 15 条状态改为「选中」，回复「选好了」
+4. `继续 batch <id>` — 读回勾选结果并渲染
 
-| 方式 | 特点 |
-| --- | --- |
-| 本地 Whisper | 免费、本地运行；首次需要下载模型，长视频速度取决于电脑性能 |
-| 豆包语音识别 2.0 | 中文和字级时间戳更稳定；需要自行开通火山引擎服务和 API Key，按量计费 |
+## 飞书接线
 
-Skill 必须等待用户选择，不会默认替用户决定。正确顺序固定为：
+选题审核台需要企业自建应用（应用 ID/Secret → `.env`）并发布、加为表格协作者。
+全程约 10 分钟，逐步操作见 **`docs/feishu-setup.md`**。
+未配置飞书时流水线可用 `--review-json` 本地文件兜底，不影响其余环节。
 
-```text
-选择 Whisper 或豆包
-→ 完成安装/API 配置
-→ 验证配置可用
-→ 再让用户上传视频
-→ 开始转录和切片
+## 项目结构
+
+```
+pipeline/                 # Python 执行层
+  core/                   #   job 状态机 / utils / DeepSeek 封装
+  transcribe.py correct.py topics.py feishu_sync.py plan.py render.py
+scripts/                  # newcut 渲染引擎（node + ffmpeg + libass）
+models/faster-whisper-small/
+jobs/<batch-id>/          # 每批次：manifest.json + logs/ + 中间产物 + out/
+docs/feishu-setup.md      # 飞书接线手册
+.claude/agents/           # transcriber / corrector / topic-finder / human-selector / clipper
+.claude/skills/           # transcribe / correct / topic / feishu-bitable / clip
 ```
 
-如果用户选择豆包，Skill 会先引导开通录音文件识别 2.0、创建 API Key、填写本地 `.env.local` 并运行检查；确认配置成功后才会请求视频。
+## 运行环境
 
-使用已有字幕：
+- Python venv：`C:/Users/Win11/.workbuddy/binaries/python/envs/default/Scripts/python.exe`
+- Node：`C:/Users/Win11/.workbuddy/binaries/node/versions/22.22.2/node.exe`
+- 引擎自带 ffmpeg（`ffmpeg/bin/`），`node scripts/newcut.mjs doctor` 自检
 
-```bash
-node ~/.codex/skills/newcut-video-clipping/scripts/newcut.mjs process input.mp4 \
-  --transcript input.srt \
-  --output output/job-001
-```
+## License
 
-使用豆包 ASR：
-
-```bash
-cp ~/.codex/skills/newcut-video-clipping/.env.example .env.local
-# 在 .env.local 填写自己的凭证，禁止提交该文件
-
-node ~/.codex/skills/newcut-video-clipping/scripts/newcut.mjs process input.mp4 \
-  --asr-provider doubao \
-  --output output/job-001
-```
-
-豆包申请与字段填写见 [Provider Configuration](references/provider-config.md)。API Key 只保存在本机 `.env.local`，不要发送到聊天或提交到 Git。
-
-让 Codex 使用 `$newcut-video-clipping` 阅读 `语义审阅稿.md` 并生成 `semantic-plan.json`，然后渲染：
-
-```bash
-node ~/.codex/skills/newcut-video-clipping/scripts/newcut.mjs render \
-  --video input.mp4 \
-  --transcript output/job-001/semantic-source.json \
-  --plan output/job-001/semantic-plan.json \
-  --output output/job-001/clips
-```
-
-详细计划格式见 [Semantic Plan Contract](references/semantic-plan.md)。
-
-## 案例
-
-### 转行 AI：先找可迁移能力
-
-![转行 AI：先找可迁移能力](examples/01-transferable-skills.gif)
-
-[▶ 播放带声音的完整视频](https://hahadu4520.github.io/newcut-video-clipping-skill/examples/01-transferable-skills.mp4)
-
-### 比较 AI 工具：就跑同一个任务
-
-![比较 AI 工具：就跑同一个任务](examples/02-compare-ai-tools.gif)
-
-[▶ 播放带声音的完整视频](https://hahadu4520.github.io/newcut-video-clipping-skill/examples/02-compare-ai-tools.mp4)
-
-GIF 会在 README 中直接播放；完整视频保留声音和完整时长。
-
-## 安全
-
-仓库不包含 API Key、测试素材或完整转录数据。运行以下命令可检查待发布内容：
-
-```bash
-node scripts/validate-public.mjs
-```
-
-License: MIT
+MIT（见 LICENSE）

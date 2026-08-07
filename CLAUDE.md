@@ -1,0 +1,70 @@
+# liveclip
+
+把直播/访谈/长视频切成可发布的观点短视频：本地转录 → AI 纠错 → AI 选题 → 飞书人工勾选 → 渲染成片。五个环节各自独立 agent + skill，中间产物落 `jobs/<batch-id>/`，由 manifest 状态机驱动。
+
+## 触发方式
+
+- **「切 <视频>」**：自动起 transcriber agent，新建 batch 走完整流水线
+- **「继续 batch <id>」**：按 manifest.stage 从下一步继续（各 agent 均从 stage 校验开始）
+- **「渲染 batch <id> --only 1,3」**：跳过选题，直接渲染指定 index 的切片（要求 stage 已过 selected）
+
+## 环节拓扑
+
+```
+素材 → [transcriber] 转录 → [corrector] 纠错 → [topic-finder] 选题 20 条 → 飞书表格
+      → [human-selector] 人工勾 15 条 → [clipper] 渲染 15 条 → out/
+```
+
+| agent | 环节 | 产出 | stage |
+|---|---|---|---|
+| transcriber | 抽音频 + faster-whisper-small | semantic-source.json / transcript.json / 语义审阅稿.md | transcribed |
+| corrector | DeepSeek 同音字纠错（1:1 字数不变式） | 纠错后 source + 审阅稿 | corrected |
+| topic-finder | DeepSeek 选题 20 条（含 keywords）+ 写飞书 | semantic-plan.json + feishu-rows.json | awaiting_selection |
+| human-selector | 飞书表格勾选 → 读回 → 过滤 | selected-plan.json | selected |
+| clipper | newcut 引擎渲染 | out/<NN>_*.mp4 + subtitles/ + render-report.json | rendered |
+
+## 文件契约
+
+- **唯一状态源**：`jobs/<batch-id>/manifest.json`（batchId/sourcePath/stage/status/artifacts/error）。所有环节先 `require_stage` 再干活，干完 `advance_stage`；状态机拒绝回退。
+- **batch-id**：`b<YYYYMMDD_HHMMSS>_<4hex>`；退出码 0=ok / 1=fail / 2=可重试超时（飞书 pull）/ 3=不完整（0 选中）。
+- **产物不可变**：上游文件下游只读；改 plan 只能经 `python -m pipeline.plan` 重新生成，不手改 JSON。
+- **U 编号是唯一边界标识**：plan 只引用 `startUtteranceIndex/endUtteranceIndex`（0 基 U 区间），审阅稿/时间轴都从它推导。
+- 每环节命令形态（cwd=项目根）：`python -m pipeline.{transcribe,correct,topics,plan,render}` + `feishu_sync {init,push,pull,status}`。详见各 skill。
+
+## 硬性规则
+
+1. **全 ASCII 路径**：新增文件/目录名只用 ASCII；libass 在 Windows 打不开非 ASCII 的 .ass 路径（引擎已把非 ASCII .ass redirect 到 %TEMP%，不要回退）。
+2. **凭据只进 `.env`**（gitignored）：App Secret / API Key 不打印、不写进对话/文档/日志；`.env.example` 只放键名。
+3. **UTF-8 输出**：python 一律 venv 解释器，入口 `ensure_utf8_stdout()`；写文件用 atomic_write。
+4. **python 用 venv**：`C:/Users/Win11/.workbuddy/binaries/python/envs/default/Scripts/python.exe`（有 faster-whisper/openai；系统 PATH python 3.13 是 GBK console，不要用）。node 用 `C:/Users/Win11/.workbuddy/binaries/node/versions/22.22.2/node.exe`（config.NODE_EXE）。
+5. **模型**：`models/faster-whisper-small`（CPU int8）；不要随意升级 large-v3（速度差 3.8 倍，文字质量由 DeepSeek 纠错兜底）。
+6. **render 命令形态固定**：`node scripts/newcut.mjs render --video V --transcript T --plan P --output O`，cwd=项目根，不要改参数名。
+7. **不回退 4 个已修复渲染 bug**（在 subtitles.mjs / render-semantic-plan.mjs）：音频淡出用 `afade`（不是 fade）；transition 时长取 `clip.transition?.durationMs`；跳过 0 时长黑场段；滤镜路径 escapeFilterPath。还有 libass 非 ASCII 临时目录方案、MarginV = 屏高 30% 比例制、keywords 高亮（`{\c&H0038E8FF&}词{\c&H00FAFAFA&}`，结束色=Default 主色）——全部是行为，不是可重构的实现细节。
+8. **输出校验**：clipper 渲染后 mp4 数必须等于计划条数，缺哪个 index 显式列出并失败，绝不静默部分成功。
+
+## 飞书表格
+
+- 全局一张「选题表」按批次列过滤；字段：批次/序号/标题/核心观点/时间轴/U编号区间/重点词/状态（待选|选中|弃选）。
+- 接线：用户照 `docs/feishu-setup.md` 建应用（app_id/secret → .env）→ 表格加应用为协作者（403 最常见原因）→ `python -m pipeline.feishu_sync init --base-token <token>`。
+- **等待协议**（human-selector）：给用户表格链接 → 用户改「选中」→ 回复「选好了」→ `pull --wait` 轮询 → 汇总数量先给用户复核再生成 selected-plan.json。
+- 未配置凭据时：push 本地标记、pull 用 `--review-json <file>`（`[{"index":1,"selected":true}]`）兜底，等效人工勾选。
+
+## 目录
+
+```
+pipeline/                 # Python 执行层（config.py + core/ + 5 环节模块）
+scripts/                  # newcut 渲染引擎（迁移自旧项目，含 ffmpeg）
+models/faster-whisper-small/
+workspace/raw/source-manifest.json   # 源视频登记（重素材原地引用，不复制）
+jobs/<batch-id>/          # 批次产物 + logs/
+docs/feishu-setup.md      # 飞书接线用户手册
+.claude/agents/ .claude/skills/      # 5 agent + 5 skill
+```
+
+## 常见任务
+
+- **转录慢**：正常（CPU int8 ~3.8x 实时），日志在 `jobs/<id>/logs/`，可后台跑
+- **选题不足 15 条**：topic-finder 自动放大重试一次；仍不够就按实际条数给用户
+- **pull 超时（exit 2）**：表格里还有「待选」，问用户继续等还是按当前已勾选处理
+- **0 选中（exit 3）**：用户没勾任何行，重新引导勾选
+- **模型损坏**：从 ModelScope 重下 `pengzhendong/faster-whisper-small`（需 model.bin/config.json/tokenizer.json/vocabulary.txt）
