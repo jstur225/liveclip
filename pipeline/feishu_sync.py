@@ -325,19 +325,19 @@ def cmd_pull(batch_id: str, wait_min: float, poll_sec: float, review_path: str) 
 # doc：把选题审阅稿写入飞书文档（docx API，审核台）
 # ---------------------------------------------------------------------------
 def _lines_to_blocks(lines: list) -> list:
-    """审阅稿行 → docx block（heading1 / heading2 / paragraph）。"""
+    """审阅稿行 → docx block（heading1=3 / heading2=4 / paragraph text=2）。"""
     blocks = []
     for ln in lines:
         if not ln.strip():
             continue
         if ln.startswith("# "):
-            blocks.append({"block_type": 2, "heading1": {
+            blocks.append({"block_type": 3, "heading1": {
                 "elements": [{"text_run": {"content": ln[2:]}}]}})
         elif ln.startswith("## "):
-            blocks.append({"block_type": 3, "heading2": {
+            blocks.append({"block_type": 4, "heading2": {
                 "elements": [{"text_run": {"content": ln[3:]}}]}})
         else:
-            blocks.append({"block_type": 1, "text": {
+            blocks.append({"block_type": 2, "text": {
                 "elements": [{"text_run": {"content": ln}}]}})
     return blocks
 
@@ -345,7 +345,7 @@ def _lines_to_blocks(lines: list) -> list:
 def _doc_page_block(doc_id: str) -> str:
     resp = _api("GET", f"/docx/v1/documents/{doc_id}/blocks")
     for b in resp.get("items", []):
-        if b.get("block_type") == 34:  # page 根块
+        if b.get("block_type") == 1 and "page" in b:  # page 根块（block_type 1）
             return b["block_id"]
     raise FeishuError("未找到文档根块，无法写入。")
 
@@ -383,6 +383,10 @@ def cmd_doc(batch_id: str, doc_token: str, wipe: bool = False) -> int:
         raise SystemExit(
             f"目标文档已有 {n} 个块，拒绝覆盖。确认要替换请加 --wipe，"
             f"或新建空白文档后重跑（建议：文档分享设「组织内可编辑」，应用即可读写）。")
+    if n:
+        # 批量删除：DELETE 方法（POST 会 404）；删除后紧随写入，失败即中断不半途
+        _api("DELETE", f"/docx/v1/documents/{doc_token}/blocks/{page}/children/batch_delete",
+             {"start_index": 0, "end_index": n})
 
     # 3) 分块写入（每批 50 块）
     for i in range(0, len(blocks), 50):
