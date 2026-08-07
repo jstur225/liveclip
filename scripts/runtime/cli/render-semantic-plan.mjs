@@ -200,10 +200,11 @@ function buildFilterGraph(editPlan, clip, video, assPath) {
       const start = sourceSeconds(segment.sourceStartMs, clip.startMs);
       const end = sourceSeconds(segment.sourceEndMs, clip.startMs);
       const duration = segment.durationMs / 1000;
+      // 注意：不能在单段上加 fps 滤镜——源是 VFR 时，CFR 化的段塞进 concat
+      // 会把输出时长放大（实测 149s 计划 → 730s 成片）；统一放到 concat 之后转 CFR。
       const videoEffects = [
         `trim=start=${start}:end=${end}`,
         "setpts=PTS-STARTPTS",
-        `fps=${video.fps.toFixed(3)}`,
         "format=yuv420p",
         "setsar=1",
       ];
@@ -227,10 +228,11 @@ function buildFilterGraph(editPlan, clip, video, assPath) {
   });
 
   filters.push(`${concatInputs.join("")}concat=n=${editPlan.timeline.length}:v=1:a=1[vcat][aout]`);
+  // concat 之后统一转 CFR（源为 VFR 时也保证输出恒定帧率）
   if (assPath) {
-    filters.push(`[vcat]ass='${escapeFilterPath(assPath)}'[vout]`);
+    filters.push(`[vcat]fps=${video.fps.toFixed(3)},ass='${escapeFilterPath(assPath)}'[vout]`);
   } else {
-    filters.push("[vcat]null[vout]");
+    filters.push(`[vcat]fps=${video.fps.toFixed(3)}[vout]`);
   }
   return filters.join(";");
 }
