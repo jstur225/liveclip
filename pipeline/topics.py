@@ -291,6 +291,80 @@ def _highlight_segments(text: str, keywords: list) -> list:
 # 高亮样式：背景色高亮（数字枚举码，3=黄色，用户实测确认；见 docs/archive/feishu-docx-notes）
 _HL_STYLE = {"background_color": 3}
 
+# 连续中文串（高频词挖掘的切分单元）
+_CJK = re.compile(r'[一-鿿]+')
+
+try:
+    import jieba  # 高频词切分（venv 已装）；失败时回退 _CJK 逐字
+    _TOKENIZER = "jieba"
+except ImportError:  # pragma: no cover
+    jieba = None
+    _TOKENIZER = "raw"
+
+# 高频词挖掘的停用词（口播高频填充词/虚词，不作为重点词高亮）
+_STOP_WORDS = frozenset((
+    "就是", "然后", "因为", "所以", "但是", "觉得", "知道", "没有", "真的",
+    "自己", "我们", "你们", "他们", "她们", "一个", "不是", "什么", "怎么",
+    "这个", "那个", "现在", "时候", "如果", "需要", "可以", "应该", "已经",
+    "这样", "那样", "其实", "虽然", "而且", "或者", "可能", "东西", "事情",
+    "问题", "大家", "朋友", "老师", "同学", "一点", "很多", "有些",
+    "这些", "那些", "里面", "上面", "外面", "今天", "昨天", "明天", "最近",
+    "特别", "非常", "一直", "直接", "完全", "基本", "肯定", "一定",
+    "意思", "感觉", "想法", "回到", "起来", "过来", "出去", "进去",
+    "这里", "那里", "这么", "那么", "下来", "上去", "出来", "后来",
+    "之后", "以后", "之前", "同时", "还有", "另外", "比较", "不过",
+    "不管", "只要", "只有", "只是", "于是", "接着", "反正", "那种",
+    "这种", "比如说", "一些", "就是", "所以", "然后",
+))
+
+
+def _clip_word_freq(utterances: list, s: int, e: int) -> dict:
+    """片段内实词频次表 {词: (总次数, 出现行数)}：jieba 分词，2 字以上、非停用词。
+
+    只统计该片段 U 区间原文，保证返回的每个词一定逐字出现在原句里。
+    """
+    from collections import Counter, defaultdict
+
+    cnt, line_of = Counter(), defaultdict(set)
+    for i in range(s, e + 1):
+        text = utterances[i]["text"]
+        words = jieba.lcut(text) if jieba else _CJK.findall(text)
+        for w in words:
+            w = w.strip()
+            if len(w) >= 2 and w not in _STOP_WORDS and len(set(w)) > 1:
+                cnt[w] += 1
+                line_of[w].add(i)
+    return {w: (cnt[w], len(line_of[w])) for w in cnt}
+
+
+def _line_highlights(text: str, freq: dict, plan_keywords: list,
+                     min_freq: int = 3, min_lines: int = 2,
+                     fallback: int = 2) -> list:
+    """该行的高亮词：语义 plan keywords 命中 + 行内片段高频实词；都没有时兜底选本行实词。
+
+    - 高频层：该词在片段内 ≥min_freq 次且出现在 ≥min_lines 行（片段主题词）
+    - 兜底层：本行没有任何命中词时，按（片段频次, 词长）取最有内容的 fallback 个词，
+      保证基本每句都有重点词；纯虚词句（就/嗯/然后呢）自然不高亮
+    逐字匹配由调用方 `_highlight_segments` 完成（贪心最长优先、不重叠）。
+    """
+    tokens = [raw.strip() for raw in (jieba.lcut(text) if jieba else _CJK.findall(text))]
+    hits = [k for k in plan_keywords if isinstance(k, str) and k and k in text]
+    for w in tokens:
+        c, nline = freq.get(w, (0, 0))
+        if (len(w) >= 2 and w not in _STOP_WORDS and len(set(w)) > 1
+                and c >= min_freq and nline >= min_lines):
+            hits.append(w)
+    if not hits and fallback > 0:
+        cands = [w for w in tokens if len(w) >= 2 and w not in _STOP_WORDS and len(set(w)) > 1]
+        cands.sort(key=lambda w: (freq.get(w, (0, 0))[0], len(w)), reverse=True)
+        hits = cands[:fallback]
+    seen, out = set(), []
+    for w in hits:
+        if w not in seen:
+            seen.add(w)
+            out.append(w)
+    return out
+
 
 def build_review_blocks(plan: list, utterances: list, batch_id: str) -> list:
     """飞书文档 block 列表（与 build_review_lines 同布局，内容行重点词内联高亮）。
@@ -327,12 +401,14 @@ def build_review_blocks(plan: list, utterances: list, batch_id: str) -> list:
         s, e = item["startUtteranceIndex"], item["endUtteranceIndex"]
         u0, u1 = utterances[s], utterances[e]
         text = "".join(u["text"] for u in utterances[s:e + 1])
-        keywords = item.get("keywords") or []
+        # 审阅高亮词表 = 语义 keywords（整片段命中）+ 按行从片段高频实词里选
+        plan_kws = item.get("keywords") or []
+        freq = _clip_word_freq(utterances, s, e)
         _h2(f"D{item['index']}｜{_composed_title(item)}")
         _para([(_source_line(episode, u0, u1, text), False)])
         for u in utterances[s:e + 1]:
             line = f"[{_clock_sec(u['start_time'])}] {u['text']}"
-            _para(_highlight_segments(line, keywords))
+            _para(_highlight_segments(line, _line_highlights(u["text"], freq, plan_kws)))
     return blocks
 
 

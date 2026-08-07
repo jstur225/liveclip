@@ -10,8 +10,9 @@ description: DeepSeek 选题手册（审阅稿 U 编号契约、plan 结构、ke
 - `semantic-plan.json` —— 机器可读计划（渲染用）
 - `选题审阅稿.md` —— 本地存档；**审核台在飞书文档**（`feishu_sync doc`）：
   `## D{N}｜主标题：结论` + 来源行（集数/时间范围/时长/字数）+ 逐句 `[HH:MM:SS] 内容`
-  ，内容行里该片段 keywords **加粗高亮**（docx 创建接口只支持 bold 等布尔样式，
-  text_color/background_color 会被 99992402 拒绝）；人工读文档回复「选 1,3,5…」完成筛选
+  ；内容行重点词**背景色高亮**（黄色，`text_element_style.background_color = 3`，数字枚举码，
+  嵌在 text_run 内；不是加粗、不是 RGB——详见 docs/archive/feishu-docx-notes.md）
+  ；人工读文档回复「选 1,3,5…」完成筛选
 - `feishu-rows.json` —— 表格行快照（audit，人工可选在表格里勾）
 
 ## 输入契约：语义审阅稿.md
@@ -41,6 +42,8 @@ description: DeepSeek 选题手册（审阅稿 U 编号契约、plan 结构、ke
 - 2~6 个重点词/词组，每个 2~12 字，不含标点
 - **必须逐字出现在该片段 U 区间原文中**（preflight 会过滤掉原文没有的词，保证高亮一定有效）
 - 宁可少给，不要给原文没有的词
+- 注意：飞书审阅文档的高亮比字幕密得多——`build_review_blocks` 在语义 keywords 之外，
+  还会加片段高频实词（jieba 分词，≥3 次且 ≥2 行）并给无命中行兜底选本行实词（基本每句都有黄底）
 
 ## 选片标准
 
