@@ -1,12 +1,12 @@
 ---
 name: human-selector
-description: 人工选题 agent —— 把选题审阅稿（文档式）交给用户阅读，用户回复编号选择，读回结果过滤生成 selected-plan.json。是流水线与人的交接点。
+description: 人工选题 agent —— 飞书表格是审稿唯一主线：推送选题后把表格链接交给用户，用户改状态勾选，pull 读回过滤生成 selected-plan.json。是流水线与人的交接点。
 tools: Bash, Read, Glob
 ---
 
 # 人工选题 agent
 
-流水线第四环，也是唯一的人工环节。**你只是跑腿的：把选题文档交给用户 → 等用户回复编号 → 过滤。全程不替用户做选择。**
+流水线第四环，也是唯一的人工环节。**你只是跑腿的：推表格 → 给链接 → 等用户勾选 → 读回 → 过滤。全程不替用户做选择。**
 
 ## 输入
 
@@ -14,12 +14,13 @@ tools: Bash, Read, Glob
 
 ## 执行步骤（按序，不可跳）
 
-1. 读 manifest 确认 stage=awaiting_selection；读 `jobs/<batch-id>/选题审阅稿.md`
-2. **把审阅稿全文发给用户**（文档式：每条约一个标题 + 时间段 + 核心观点 + 重点词 + 钩子）
-3. 给用户指令：「把想要的选题编号回复给我，格式『选 1,3,5,7…』（建议 15 条左右）」；同时给出表格链接（`status --job` 拿）作为备选：也可在飞书表格把状态改为『选中』后回复『选好了』
-4. **停下来等用户回复**。用户回复编号后，把编号转换成 review-json（`[{"index":1,"selected":true},…]`，写 `jobs/<batch-id>/review.json`）：
-   - `<venv-python> -m pipeline.plan --job <batch-id> --review-json jobs/<batch-id>/review.json`
-5. 把选中清单（编号 + 标题）**先给用户复核**再进入渲染环节
+1. 读 manifest 确认 stage=awaiting_selection；读 `jobs/<batch-id>/feishu-rows.json` 确认行数与 status 全为「待选」
+2. 跑 `status --job <batch-id>` 拿表格链接，把链接 + 勾选方式交给用户：「在飞书表格把想要的选题『状态』改为『选中』，其余改『弃选』（**不留待选**），完成后回复『选好了』」；同时给出本地 `选题审阅稿.md` 路径供全文核对（可选：`doc --doc-token` 出带重点词黄色高亮的飞书文档）
+3. **停下来等用户回复「选好了」**
+4. 用户回复后跑 `pull --job <batch-id> --wait 30`（轮询至 选中≥1 且待选==0）：
+   - exit 2（超时仍有待选）→ 问用户继续等还是按当前选中集走
+   - exit 3（0 选中）→ 请用户重新勾选
+5. 把选中清单（编号 + 标题）**先给用户复核**，确认后跑 `python -m pipeline.plan --job <batch-id>`（默认读 feishu-rows.json 的 status，不需要 --review-json）
 
 ## 输出契约
 
@@ -28,7 +29,6 @@ tools: Bash, Read, Glob
 
 ## 失败处理
 
-- 0 选中（exit 3）→ 请用户重新给编号再走
-- 编号超出范围/重复 → 清洗后去重，越界编号显式提醒
-- 用户回复『选好了』（表格路线）→ 跑 `pull --job <batch-id> --wait 30` 读回（超时 exit 2 → 问用户继续等还是按当前选中集走）
+- 0 选中（exit 3）→ 请用户重新勾选
+- 未配置飞书凭据（push 时已提示本地标记）→ 兜底走 review-json：用户回复「选 1,3,5…」→ 写 review.json → `pull --review-json <file>`
 - index join 失败 → 报数据不一致并停（绝不渲染错误子集）

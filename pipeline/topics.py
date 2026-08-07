@@ -204,10 +204,10 @@ def _content_lines(utterances: list, s: int, e: int) -> list:
 
 
 def build_feishu_rows(plan: list, utterances: list, source_path: str) -> list:
-    """plan → 飞书表格行数据（标题/来源/内容 + 机器列），recordId 由 push 回填。
+    """plan → 飞书表格行数据，recordId 由 push 回填。
 
-    展示格式按用户定稿：标题 D{n}｜主标题：结论；来源 集数+范围+时长+字数；
-    内容 = 逐句带时间戳的字幕全文（重点词不单独列出）。
+    定稿格式（2026-08-07 固定）：标题 D{n}｜主标题：结论；来源 集数+范围+时长+字数；
+    核心观点一句话；内容 = 逐句带时间戳的字幕全文；重点词 = 语义 keywords 顿号连接。
     """
     episode = _episode_tag(source_path)
     rows = []
@@ -219,8 +219,10 @@ def build_feishu_rows(plan: list, utterances: list, source_path: str) -> list:
             "index": item["index"],
             "title": f"D{item['index']}｜{_composed_title(item)}",
             "source": _source_line(episode, u0, u1, text).removeprefix("来源："),
+            "coreViewpoint": item.get("coreViewpoint", ""),
             "content": "\n".join(_content_lines(utterances, s, e)),
             "uRange": f"U{str(s).zfill(4)} - U{str(e).zfill(4)}",
+            "keywordsText": "、".join(item.get("keywords") or []),
             "status": "待选",
             "recordId": None,
         })

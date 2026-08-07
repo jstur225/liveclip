@@ -32,13 +32,16 @@ API_ROOT = "https://open.feishu.cn/open-apis"
 TABLE_NAME = "选题表"
 
 # 列定义（常量单点，租户本地化只改这里）
+# 定稿格式（用户 2026-08-07 拍板固定）：批次/序号/标题/来源/核心观点/内容/U编号区间/重点词/状态
 FIELDS = [
     {"field_name": "批次", "type": 1},
     {"field_name": "序号", "type": 2},
     {"field_name": "标题", "type": 1},
     {"field_name": "来源", "type": 1},
+    {"field_name": "核心观点", "type": 1},
     {"field_name": "内容", "type": 1},
     {"field_name": "U编号区间", "type": 1},
+    {"field_name": "重点词", "type": 1},
     {"field_name": "状态", "type": 3,
      "property": {"options": [{"name": "待选"}, {"name": "选中"}, {"name": "弃选"}]}},
 ]
@@ -172,8 +175,10 @@ def _record_fields(row: dict) -> dict:
         COL_INDEX: int(row["index"]),
         "标题": row.get("title", ""),
         "来源": row.get("source", ""),
+        "核心观点": row.get("coreViewpoint", ""),
         "内容": row.get("content", ""),
         "U编号区间": row.get("uRange", ""),
+        "重点词": row.get("keywordsText", ""),
         COL_STATUS: row.get("status", "待选"),
     }
 

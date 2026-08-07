@@ -20,7 +20,7 @@
 | transcriber | 抽音频 + faster-whisper-small | semantic-source.json / transcript.json / 语义审阅稿.md | transcribed |
 | corrector | DeepSeek 三轮纠错（普通 + 上下文 few-shot + 整段通读，1:1 字数不变式）——**用户 2026-08-07 拍板：升级 large-v3-turbo 后默认跳过纠错**，转写完直接 `update_manifest(stage="corrected")` 过门；纠错仅作按需回退手段（审阅稿错字太多时再跑 correct.py） | 纠错后 source + 审阅稿 | corrected |
 | topic-finder | DeepSeek 选题 20 条（含 keywords）+ 写飞书 | semantic-plan.json + 选题审阅稿.md + feishu-rows.json | awaiting_selection |
-| human-selector | 用户看 选题审阅稿.md 回复编号（或表格勾选）→ 过滤 | selected-plan.json | selected |
+| human-selector | 用户在飞书表格勾选（审稿台）→ pull 读回 → 过滤 | selected-plan.json | selected |
 | clipper | newcut 引擎渲染 | out/<NN>_*.mp4 + subtitles/ + render-report.json | rendered |
 
 ## 文件契约
@@ -44,9 +44,10 @@
 
 ## 飞书表格
 
-- 全局一张「选题表」按批次列过滤；字段：批次/序号/标题/核心观点/时间轴/U编号区间/重点词/状态（待选|选中|弃选）。
-- 接线：用户照 `docs/feishu-setup.md` 建应用（app_id/secret → .env）→ 表格加应用为协作者（403 最常见原因）→ `python -m pipeline.feishu_sync init --base-token <token>`。
-- **等待协议**（human-selector）：把 `选题审阅稿.md` 全文发给用户（文档式审核）→ 用户回复「选 1,3,5…」→ 转 review.json → `plan --review-json`；表格路线（用户改「选中」回复「选好了」→ `pull --wait`）仍是备选。汇总先给用户复核再生成 selected-plan.json。
+- 全局一张「选题表」按批次列过滤；**定稿格式（2026-08-07 固定）**：批次/序号/标题/来源/核心观点/内容/U编号区间/重点词/状态（待选|选中|弃选）。来源=集数+时间轴+时长/字数；内容=逐句带时间戳全文；重点词=语义 keywords 顿号连接。
+- 接线：用户照 `docs/feishu-setup.md` 建应用（app_id/secret → .env）→ 表格加应用为协作者（403 最常见原因）→ `python -m pipeline.feishu_sync init --base-token <token>`（init 幂等补字段，改 FIELDS 后重跑即对齐）。
+- **审稿唯一主线 = 飞书表格勾选**（用户 2026-08-07 拍板，弃用聊天回复编号）：push 后给表格链接 → 用户在表格把所有行状态改为 选中/弃选（不留待选）→ 回复「选好了」→ `pull --wait`（完成条件：选中≥1 且待选==0；超时 exit 2 问用户继续等还是按当前集走）→ 汇总先给用户复核 → `plan.py`（默认读 feishu-rows.json 的 status，无需 --review-json）。
+- **重点词高亮（docx 审核台，可选）**：`feishu_sync doc --job <id> --doc-token <t>` 写入飞书文档，逐句内容行内联高亮——词源=该片段语义 keywords（preflight 已保证逐字出现）+ 片段高频实词；黄色 `text_element_style.background_color=3`（整数枚举码），样式必须嵌 text_run 内否则静默失效；标题/来源行不高亮。
 - 未配置凭据时：push 本地标记、pull 用 `--review-json <file>`（`[{"index":1,"selected":true}]`）兜底，等效人工勾选。
 
 ## 目录
