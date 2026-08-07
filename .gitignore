@@ -25,3 +25,6 @@ workspace/
 .env
 models/
 ffmpeg/
+
+# Python 缓存
+__pycache__/

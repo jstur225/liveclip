@@ -355,7 +355,7 @@ def cmd_doc(batch_id: str, doc_token: str, wipe: bool = False) -> int:
 
     目标文档非空时拒绝执行，防止误清已有内容；--wipe 显式确认才允许。
     """
-    from .topics import build_review_lines
+    from .topics import build_review_blocks
     from .core.utils import read_json
     from .config import feishu_configured
     if not feishu_configured() or not FEISHU_BASE_TOKEN:
@@ -364,7 +364,7 @@ def cmd_doc(batch_id: str, doc_token: str, wipe: bool = False) -> int:
     d = job_dir(batch_id)
     plan = read_json(d / "semantic-plan.json")
     utterances = read_json(d / "semantic-source.json")["result"]["utterances"]
-    blocks = _lines_to_blocks(build_review_lines(plan, utterances, batch_id))
+    blocks = build_review_blocks(plan, utterances, batch_id)
     if not blocks:
         raise SystemExit("审阅稿内容为空。")
 

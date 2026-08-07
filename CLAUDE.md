@@ -18,7 +18,7 @@
 | agent | 环节 | 产出 | stage |
 |---|---|---|---|
 | transcriber | 抽音频 + faster-whisper-small | semantic-source.json / transcript.json / 语义审阅稿.md | transcribed |
-| corrector | DeepSeek 同音字纠错（1:1 字数不变式） | 纠错后 source + 审阅稿 | corrected |
+| corrector | DeepSeek 三轮纠错（普通 + 上下文 few-shot + 整段通读，1:1 字数不变式） | 纠错后 source + 审阅稿 | corrected |
 | topic-finder | DeepSeek 选题 20 条（含 keywords）+ 写飞书 | semantic-plan.json + 选题审阅稿.md + feishu-rows.json | awaiting_selection |
 | human-selector | 用户看 选题审阅稿.md 回复编号（或表格勾选）→ 过滤 | selected-plan.json | selected |
 | clipper | newcut 引擎渲染 | out/<NN>_*.mp4 + subtitles/ + render-report.json | rendered |
@@ -37,7 +37,7 @@
 2. **凭据只进 `.env`**（gitignored）：App Secret / API Key 不打印、不写进对话/文档/日志；`.env.example` 只放键名。
 3. **UTF-8 输出**：python 一律 venv 解释器，入口 `ensure_utf8_stdout()`；写文件用 atomic_write。
 4. **python 用 venv**：`C:/Users/Win11/.workbuddy/binaries/python/envs/default/Scripts/python.exe`（有 faster-whisper/openai；系统 PATH python 3.13 是 GBK console，不要用）。node 用 `C:/Users/Win11/.workbuddy/binaries/node/versions/22.22.2/node.exe`（config.NODE_EXE）。
-5. **模型**：`models/faster-whisper-small`（CPU int8）；不要随意升级 large-v3（速度差 3.8 倍，文字质量由 DeepSeek 纠错兜底）。
+5. **模型**：`models/faster-whisper-small`（CPU int8）。DeepSeek 三轮纠错兜底，但纯 ASR 垃圾（无实义字组合）纠错无解——若字幕噪声仍不可接受，升级 faster-whisper-large-v3-turbo（约 1.6GB 下载，CPU 转写约 2 倍时长）是唯一结构性解法，需用户确认后改 models/ 与 transcribe.py。
 6. **render 命令形态固定**：`node scripts/newcut.mjs render --video V --transcript T --plan P --output O`，cwd=项目根，不要改参数名。
 7. **不回退渲染 bug 修复**（在 subtitles.mjs / render-semantic-plan.mjs）：音频淡出用 `afade`（不是 fade）；transition 时长取 `clip.transition?.durationMs`；跳过 0 时长黑场段；滤镜路径 escapeFilterPath；**VFR 源绝不在单段上加 fps 滤镜**（会放大 concat 输出时长，149s 计划出 730s 片——fps 只能在 concat 之后统一加）；libass 非 ASCII 临时目录方案；MarginV = 屏高 30% 比例制；keywords 高亮（`{\c&H0038E8FF&}词{\c&H00FAFAFA&}`，结束色=Default 主色）——全部是行为，不是可重构的实现细节。
 8. **输出校验**：clipper 渲染后 mp4 数必须等于计划条数，缺哪个 index 显式列出并失败，绝不静默部分成功。

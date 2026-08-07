@@ -1,6 +1,6 @@
 ---
 name: correct
-description: DeepSeek 语义纠错手册（同音字修正、1:1 字数不变式、批处理与回退）。纠错 agent 用。
+description: DeepSeek 语义纠错手册（两轮同音字修正、1:1 字数不变式、批处理与回退）。纠错 agent 用。
 ---
 
 # DeepSeek 纠错手册
@@ -9,16 +9,35 @@ description: DeepSeek 语义纠错手册（同音字修正、1:1 字数不变式
 
 修正 faster-whisper 的同音/近音/方言误识，尤其是：影视/书名/品牌/人名/地名（大话西游→大话之购）、英文缩写（PTSD→PDSD）。
 
+## 三轮纠错设计（不要回退成单轮）
+
+实测单轮纠错会把明显同音错字漏掉（如 生育→声誉、公寓→公域、审棍→神棍、税户→税务）。
+correct.py 跑**三轮**（每轮独立 1:1 校验，失败只丢那句）：
+
+1. **第一轮**：常规纠错（原 SYSTEM_PROMPT，保守，拿不准保持原样，`temperature=0.1`）
+2. **第二轮**：上下文 + few-shot 复查——payload 每句带 `ctx_before/ctx_after`（前后各 2 句，只读），
+   prompt 带 `FEW_SHOT_EXAMPLES`（生育→声誉、公寓→公域、税户→税务 三个「识别成另一个常用词」的示例）。
+   实测：无示例无上下文 0/21 修复，带示例带上下文 13/21。`temperature=0.0`
+3. **第三轮**：整段通读（`_paragraph_pass`，窗口 50 句、步长 40、全局句号编号，输出
+   `{"corrections": {"<i>": "..."}}`）——整段上下文里同音错字最显形（税户→税务、公寓→公域 只有这轮能抓到）
+
+### 已知模型局限（deepseek-chat）
+
+- 大 batch（≥30 句）时注意力稀释，漏修率飙升 → 第二轮必须保持小批
+- 「全正确为主的批」模型默认无事可做 → 第三轮整段通读是主要兜底（单轮可修 22 处）
+- 纯 ASR 垃圾（取剑/长老外送/科兰大极高/三脚下三腰 这类无实义组合）文本纠错无解，
+  需要更优 ASR 模型或人工听音——这是升级 faster-whisper 的主要理由
+
 ## 铁律：非标点字数不变式
 
 词级时间戳按「非标点字符 ↔ words」一一对应。所以：
 - **每句只换错字，不增删任何非标点汉字** → 字数变了就放弃该句回退原文
 - 标点可酌情修正（不影响时间戳）
-- 拿不准的句子保持原样
+- 两轮各自独立校验；任何一轮字数不符只丢那一句
 
 ## 批处理
 
-- 每 80 句一批调 DeepSeek（`temperature=0.1`，json_object 模式）
+- 每 80 句一批调 DeepSeek（json_object 模式；第一轮 `temperature=0.1`，第二轮 `0.0`）
 - 单批解析失败 → 该批整体放弃纠错回退原文（不中断整片）
 - 输出映射：把纠正后的非标点字符逐个写回该句 `words[i].text`
 
@@ -26,3 +45,11 @@ description: DeepSeek 语义纠错手册（同音字修正、1:1 字数不变式
 
 - 应用修正数 > 0 且句子数不变
 - 纠错后非标点字符总数 == 纠错前（模块内部保证）
+- 抽查已知易错词（如 声誉/公域/神棍）已出现
+
+## 重跑已渲染批次
+
+已到 rendered 的批次想重跑纠错：先 `update_manifest(<id>, stage="transcribed")` 再跑
+`python -m pipeline.correct --job <id>`（会 advance 回 corrected 并重写审阅稿），
+随后 `update_manifest(<id>, stage="selected")` 恢复选择态，再走 render。
+U 区间/plan/review.json 不受影响（纠错不改变句子边界）。
