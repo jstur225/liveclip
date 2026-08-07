@@ -34,7 +34,7 @@ def build_user_prompt(review_text: str, intent: str, max_clips: int,
 
 请挑出最多 {max_clips} 个高光片段，要求：
 - 每个片段是一个「完整观点」：向前补齐必要背景，向后读到论证/案例/回扣完成，不要截断。
-- 单片段时长建议 30 秒 ~ 3 分钟；相邻片段内容不要重复；题材/观点尽量多样，避免同质化。
+- 单片段时长至少 1 分钟（60 秒以上），最长 3 分钟；相邻片段内容不要重复；题材/观点尽量多样，避免同质化。
 - 优先选：强观点、干货、情绪高潮、互动爆点、金句、反转。
 
 输出严格 JSON 数组，元素字段如下（除注明外均为必填）：
@@ -97,13 +97,17 @@ def find_plan(review_text: str, intent: str, max_clips: int, utterances_len: int
         temperature=0.3,
     )
     if isinstance(data, dict):
-        data = data.get("plan", data.get("clips", data.get("highlights", [])))
+        if "index" in data and "title" in data:  # 模型直接返回了单个片段对象
+            data = [data]
+        else:
+            data = data.get("plan", data.get("clips", data.get("highlights", [])))
     if not isinstance(data, list):
         raise SystemExit("DeepSeek 返回的不是数组，请检查输出。")
     return data
 
 
-def preflight_plan(plan: list, utterances_len: int, clip_texts: list) -> list:
+def preflight_plan(plan: list, utterances_len: int, clip_texts: list,
+                   utterances: list = None, min_duration_s: float = 60.0) -> list:
     """基础校验 + 规整（含 keywords 清洗），避免把明显错误丢给 newcut 才报错。"""
     if not plan:
         raise SystemExit("DeepSeek 未产出任何片段。")
@@ -119,6 +123,9 @@ def preflight_plan(plan: list, utterances_len: int, clip_texts: list) -> list:
             assert title, "title 不能为空"
             assert isinstance(title_lines, list) and 1 <= len(title_lines) <= 2, "titleLines 需 1~2 行"
             assert all(str(t).strip() for t in title_lines), "titleLines 不能有空行"
+            if utterances:
+                dur = (utterances[e]["end_time"] - utterances[s]["start_time"]) / 1000
+                assert dur >= min_duration_s, f"时长 {dur:.0f}s < {min_duration_s:.0f}s"
             hook = item.get("hook")
             if hook:
                 hs = int(hook["startUtteranceIndex"])
@@ -272,7 +279,7 @@ def main() -> int:
         if isinstance(p, dict) and p.get("startUtteranceIndex") is not None else ""
         for p in plan_raw
     ]
-    plan = preflight_plan(plan_raw, utterances_len, clip_texts)
+    plan = preflight_plan(plan_raw, utterances_len, clip_texts, utterances)
 
     # 产出 <15 个有效片段时，放大范围重试一次
     if len(plan) < 15 and args.max_topics <= 20:
@@ -283,7 +290,7 @@ def main() -> int:
             if isinstance(p, dict) and p.get("startUtteranceIndex") is not None else ""
             for p in plan_raw2
         ]
-        plan = preflight_plan(plan_raw2, utterances_len, clip_texts2)
+        plan = preflight_plan(plan_raw2, utterances_len, clip_texts2, utterances)
 
     if not plan:
         raise SystemExit("DeepSeek 未产出任何通过校验的选题，已终止。")
@@ -293,12 +300,18 @@ def main() -> int:
     rows = build_feishu_rows(plan, utterances, manifest.get("sourcePath", ""))
     write_json(d / "feishu-rows.json", {"batchId": args.job, "rows": rows})
     write_review_doc(plan, utterances, args.job)
-    advance_stage(args.job, "planned", artifacts={
+    artifacts = {
         "plan": "semantic-plan.json",
         "feishuRows": "feishu-rows.json",
         "reviewDoc": "选题审阅稿.md",
         "topics": len(plan),
-    })
+    }
+    # 重跑容忍：已过 planned（如 awaiting_selection）时只更新产物，不回退阶段
+    from .core.job import STAGES as _S, update_manifest as _um
+    if _S.index(read_json(d / "manifest.json").get("stage", "created")) <= _S.index("planned"):
+        advance_stage(args.job, "planned", artifacts=artifacts)
+    else:
+        _um(args.job, status="ok", error=None, artifacts=artifacts)
     print(f"[完成] {len(plan)} 个选题 → semantic-plan.json / 选题审阅稿.md / feishu-rows.json")
     for item in plan:
         kw = "、".join(item["keywords"]) or "（无）"
