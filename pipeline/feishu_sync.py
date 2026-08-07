@@ -350,8 +350,11 @@ def _doc_page_block(doc_id: str) -> str:
     raise FeishuError("未找到文档根块，无法写入。")
 
 
-def cmd_doc(batch_id: str, doc_token: str) -> int:
-    """把 选题审阅稿 写入指定飞书文档（先清空根块再写入）。"""
+def cmd_doc(batch_id: str, doc_token: str, wipe: bool = False) -> int:
+    """把 选题审阅稿 写入指定飞书文档（先清空根块再写入）。
+
+    目标文档非空时拒绝执行，防止误清已有内容；--wipe 显式确认才允许。
+    """
     from .topics import build_review_lines
     from .core.utils import read_json
     from .config import feishu_configured
@@ -372,13 +375,14 @@ def cmd_doc(batch_id: str, doc_token: str) -> int:
     except FeishuError as ex:
         print(f"⚠️ 标题更新失败（可忽略）：{ex}")
 
-    # 2) 清空根块
+    # 2) 清空根块（非空且未带 --wipe 时拒绝）
     page = _doc_page_block(doc_token)
     children = _api("GET", f"/docx/v1/documents/{doc_token}/blocks/{page}/children?page_size=500")
     n = len(children.get("items", []))
-    if n:
-        _api("POST", f"/docx/v1/documents/{doc_token}/blocks/{page}/children/batch_delete",
-             {"start_index": 0, "end_index": n})
+    if n and not wipe:
+        raise SystemExit(
+            f"目标文档已有 {n} 个块，拒绝覆盖。确认要替换请加 --wipe，"
+            f"或新建空白文档后重跑（建议：文档分享设「组织内可编辑」，应用即可读写）。")
 
     # 3) 分块写入（每批 50 块）
     for i in range(0, len(blocks), 50):
@@ -423,6 +427,7 @@ def main() -> int:
     p_doc = sub.add_parser("doc", help="把选题审阅稿写入飞书文档（审核台）")
     p_doc.add_argument("--job", required=True)
     p_doc.add_argument("--doc-token", required=True, help="文档 URL /docx/<token> 或 wiki obj_token")
+    p_doc.add_argument("--wipe", action="store_true", help="目标文档非空时也清空重写（危险）")
     args = ap.parse_args()
 
     if args.cmd == "init":
@@ -434,7 +439,7 @@ def main() -> int:
     if args.cmd == "status":
         return cmd_status(args.job)
     if args.cmd == "doc":
-        return cmd_doc(args.job, args.doc_token)
+        return cmd_doc(args.job, args.doc_token, wipe=args.wipe)
     return 1
 
 
