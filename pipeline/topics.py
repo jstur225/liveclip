@@ -288,9 +288,8 @@ def _highlight_segments(text: str, keywords: list) -> list:
     return segs
 
 
-# 高亮样式：加粗（实测 docx 创建接口只接受 5 个布尔样式字段，
-# text_color/background_color 会 99992402 被拒；bold 已在探针文档验证生效）
-_HL_STYLE = {"bold": True}
+# 高亮样式：背景色高亮（数字枚举码，3=黄色，用户实测确认；见 docs/archive/feishu-docx-notes）
+_HL_STYLE = {"background_color": 3}
 
 
 def build_review_blocks(plan: list, utterances: list, batch_id: str) -> list:
