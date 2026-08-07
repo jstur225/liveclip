@@ -435,16 +435,37 @@ def main() -> int:
     ]
     plan = preflight_plan(plan_raw, utterances_len, clip_texts, utterances)
 
-    # 产出 <15 个有效片段时，放大范围重试一次
+    # 产出 <15 个有效片段时，放大范围重试一次。
+    # 注意：重试结果与第一轮结果合并取并集（按 U 区间去重）——重试方差大，
+    # 实测出现过第一轮 4 个有效、重试只剩 1 个，直接替换会把好选题丢掉。
     if len(plan) < 15 and args.max_topics <= 20:
         print(f"      有效片段仅 {len(plan)} 个，放大到 {args.max_topics + 5} 重试一次…")
-        plan_raw2 = find_plan(review_text, args.intent, args.max_topics + 5, utterances_len)
-        clip_texts2 = [
-            "".join(u["text"] for u in utterances[p["startUtteranceIndex"]:p["endUtteranceIndex"] + 1])
-            if isinstance(p, dict) and p.get("startUtteranceIndex") is not None else ""
-            for p in plan_raw2
-        ]
-        plan = preflight_plan(plan_raw2, utterances_len, clip_texts2, utterances)
+        try:
+            plan_raw2 = find_plan(review_text, args.intent, args.max_topics + 5, utterances_len)
+            clip_texts2 = [
+                "".join(u["text"] for u in utterances[p["startUtteranceIndex"]:p["endUtteranceIndex"] + 1])
+                if isinstance(p, dict) and p.get("startUtteranceIndex") is not None else ""
+                for p in plan_raw2
+            ]
+            plan2 = preflight_plan(plan_raw2, utterances_len, clip_texts2, utterances)
+        except SystemExit:
+            # 重试零产出不中断：保留第一轮结果继续
+            plan2 = []
+        # 去重按「起点句号」：同一起点视为同一段素材，保留时长更长的一版
+        # （模型常对同一段给出 28s/31s/38s 等不同终点，全留会造成近重复选题）
+        seen = {}
+        for p in plan:
+            seen[p["startUtteranceIndex"]] = p
+        for p in plan2:
+            s = p["startUtteranceIndex"]
+            old = seen.get(s)
+            if old is None:
+                seen[s] = p
+            elif p["endUtteranceIndex"] - p["startUtteranceIndex"] > \
+                    old["endUtteranceIndex"] - old["startUtteranceIndex"]:
+                seen[s] = p
+        plan = sorted(seen.values(), key=lambda p: p["index"])
+        print(f"      合并去重后共 {len(plan)} 个有效片段")
 
     if not plan:
         raise SystemExit("DeepSeek 未产出任何通过校验的选题，已终止。")
@@ -460,9 +481,9 @@ def main() -> int:
         "reviewDoc": "选题审阅稿.md",
         "topics": len(plan),
     }
-    # 重跑容忍：已过 planned（如 awaiting_selection）时只更新产物，不回退阶段
+    # 重跑容忍：已到 planned 或更后（awaiting_selection/selected）时只更新产物，不回退阶段
     from .core.job import STAGES as _S, update_manifest as _um
-    if _S.index(read_json(d / "manifest.json").get("stage", "created")) <= _S.index("planned"):
+    if _S.index(read_json(d / "manifest.json").get("stage", "created")) < _S.index("planned"):
         advance_stage(args.job, "planned", artifacts=artifacts)
     else:
         _um(args.job, status="ok", error=None, artifacts=artifacts)
