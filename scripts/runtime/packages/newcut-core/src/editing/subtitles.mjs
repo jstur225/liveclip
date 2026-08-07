@@ -206,10 +206,37 @@ function escapeAss(text) {
     .replace(/\r?\n/g, "\\N");
 }
 
+// 重点词高亮：输入须已 escapeAss（剥掉 {} 天然防注入）；关键词同样先 escapeAss 再匹配。
+// 单遍扫描取最早命中，命中段包 {\c&H<color>&}…{\c&H00FAFAFA&}（结束色 = Default 主色），
+// 同位置优先更长词（按长度降序），不重叠、不二次包裹；未命中静默跳过。
+function highlightKeywords(text, keywords, color = "0038E8FF") {
+  if (!keywords?.length || !text) return text;
+  const reset = `{\\c&H00FAFAFA&}`;
+  const open = `{\\c&H${color}&}`;
+  const sorted = [...keywords].sort((a, b) => b.length - a.length);
+  let result = "";
+  let cursor = 0;
+  while (cursor < text.length) {
+    let best = null;
+    for (const kw of sorted) {
+      const at = text.indexOf(kw, cursor);
+      if (at >= 0 && (best === null || at < best.index)) best = { index: at, keyword: kw };
+    }
+    if (!best) {
+      result += text.slice(cursor);
+      break;
+    }
+    result += `${text.slice(cursor, best.index)}${open}${best.keyword}${reset}`;
+    cursor = best.index + best.keyword.length;
+  }
+  return result;
+}
+
 export function captionsToAss(captions, video, config = {}) {
   const fontName = config.fontName || "Hiragino Sans GB W6";
   const fontSize = config.fontSize || 58;
-  const marginV = config.marginV || 260;
+  // 字幕上移 30%：底边距 = 屏高 30%（1080p → 324px，原固定 260px）；显式 marginV 仍可覆盖
+  const marginV = config.marginV ?? Math.round(video.height * 0.30);
   const title = cleanCaptionEdges(config.title || "");
   const titleFontName = config.titleFontName || "LXGW Marker Gothic";
   const titleFontSize = config.titleFontSize || 108;
@@ -217,6 +244,10 @@ export function captionsToAss(captions, video, config = {}) {
   const titleMaxChars = config.titleMaxChars || 9;
   const titleLines = config.titleLines || null;
   const durationMs = Number(config.durationMs || 0);
+  const keywordsEscaped = (config.keywords || [])
+    .map(keyword => escapeAss(keyword))
+    .filter(Boolean);
+  const highlightColor = config.highlightColor || "0038E8FF";
   const header = `[Script Info]
 ScriptType: v4.00+
 PlayResX: ${video.width}
@@ -236,7 +267,7 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text`
     events.push(`Dialogue: 1,0:00:00.00,${assTime(durationMs)},Title,,0,0,0,,${titleToAss(title, titleMaxChars, titleLines)}`);
   }
   events.push(...captions.map(caption => (
-    `Dialogue: 0,${assTime(caption.startMs)},${assTime(caption.endMs)},Default,,0,0,0,,${escapeAss(caption.text)}`
+    `Dialogue: 0,${assTime(caption.startMs)},${assTime(caption.endMs)},Default,,0,0,0,,${highlightKeywords(escapeAss(caption.text), keywordsEscaped, highlightColor)}`
   )));
   return `${header}\n${events.join("\n")}\n`;
 }

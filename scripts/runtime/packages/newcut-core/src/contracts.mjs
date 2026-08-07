@@ -65,6 +65,20 @@ export function validateSemanticPlan(plan) {
         throw new Error(`切片 ${item.index} 的钩子不在正文范围内`);
       }
     }
+    // keywords 可选（缺省 = 无高亮，向后兼容）：非空字符串数组、词条 ≤20 字、去重
+    if (item.keywords !== undefined) {
+      if (!Array.isArray(item.keywords)) {
+        throw new Error(`切片 ${item.index} 的 keywords 必须是数组`);
+      }
+      const seen = new Set();
+      for (const kw of item.keywords) {
+        const k = String(kw || "").trim();
+        if (!k) throw new Error(`切片 ${item.index} 的 keywords 含空词`);
+        if (k.length > 20) throw new Error(`切片 ${item.index} 的 keywords 词条过长（≤20 字）：${k}`);
+        if (seen.has(k)) throw new Error(`切片 ${item.index} 的 keywords 重复：${k}`);
+        seen.add(k);
+      }
+    }
   }
   return plan;
 }

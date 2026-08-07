@@ -301,6 +301,8 @@ async function main() {
       title: clip.title || clip.coreViewpoint,
       titleLines: clip.titleLines,
       durationMs: editPlan.outputDurationMs,
+      keywords: clip.keywords || [],
+      highlightColor: clip.subtitles?.highlightColor,
     });
     const indexLabel = String(clip.index).padStart(2, "0");
     // 字幕文件用纯 ASCII 索引名（libass 安全要求）；视频文件用「序号_高光点」中文名。
