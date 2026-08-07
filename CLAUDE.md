@@ -37,7 +37,7 @@
 2. **凭据只进 `.env`**（gitignored）：App Secret / API Key 不打印、不写进对话/文档/日志；`.env.example` 只放键名。
 3. **UTF-8 输出**：python 一律 venv 解释器，入口 `ensure_utf8_stdout()`；写文件用 atomic_write。
 4. **python 用 venv**：`C:/Users/Win11/.workbuddy/binaries/python/envs/default/Scripts/python.exe`（有 faster-whisper/openai；系统 PATH python 3.13 是 GBK console，不要用）。node 用 `C:/Users/Win11/.workbuddy/binaries/node/versions/22.22.2/node.exe`（config.NODE_EXE）。
-5. **模型**：`models/faster-whisper-small`（CPU int8）。DeepSeek 三轮纠错兜底，但纯 ASR 垃圾（无实义字组合）纠错无解——若字幕噪声仍不可接受，升级 faster-whisper-large-v3-turbo（约 1.6GB 下载，CPU 转写约 2 倍时长）是唯一结构性解法，需用户确认后改 models/ 与 transcribe.py。
+5. **模型**：`models/faster-whisper-large-v3-turbo`（CPU int8，用户 2026-08-07 拍板升级，small 的识别垃圾纠错救不回来）；回退 `.env` 写 `WHISPER_MODEL=faster-whisper-small`。DeepSeek 三轮纠错（普通 + 上下文 few-shot + 整段通读）兜底同音错字，纯 ASR 垃圾（无实义字组合）纠错无解。
 6. **render 命令形态固定**：`node scripts/newcut.mjs render --video V --transcript T --plan P --output O`，cwd=项目根，不要改参数名。
 7. **不回退渲染 bug 修复**（在 subtitles.mjs / render-semantic-plan.mjs）：音频淡出用 `afade`（不是 fade）；transition 时长取 `clip.transition?.durationMs`；跳过 0 时长黑场段；滤镜路径 escapeFilterPath；**VFR 源绝不在单段上加 fps 滤镜**（会放大 concat 输出时长，149s 计划出 730s 片——fps 只能在 concat 之后统一加）；libass 非 ASCII 临时目录方案；MarginV = 屏高 30% 比例制；keywords 高亮（`{\c&H0038E8FF&}词{\c&H00FAFAFA&}`，结束色=Default 主色）——全部是行为，不是可重构的实现细节。
 8. **输出校验**：clipper 渲染后 mp4 数必须等于计划条数，缺哪个 index 显式列出并失败，绝不静默部分成功。
@@ -54,7 +54,7 @@
 ```
 pipeline/                 # Python 执行层（config.py + core/ + 5 环节模块）
 scripts/                  # newcut 渲染引擎（迁移自旧项目，含 ffmpeg）
-models/faster-whisper-small/
+models/faster-whisper-large-v3-turbo/   # 默认；small 保留可回退
 workspace/raw/source-manifest.json   # 源视频登记（重素材原地引用，不复制）
 jobs/<batch-id>/          # 批次产物 + logs/
 docs/feishu-setup.md      # 飞书接线用户手册
@@ -67,4 +67,4 @@ docs/feishu-setup.md      # 飞书接线用户手册
 - **选题不足 15 条**：topic-finder 自动放大重试一次；仍不够就按实际条数给用户
 - **pull 超时（exit 2）**：表格里还有「待选」，问用户继续等还是按当前已勾选处理
 - **0 选中（exit 3）**：用户没勾任何行，重新引导勾选
-- **模型损坏**：从 ModelScope 重下 `pengzhendong/faster-whisper-small`（需 model.bin/config.json/tokenizer.json/vocabulary.txt）
+- **模型损坏**：从 ModelScope 重下 `pengzhendong/faster-whisper-large-v3-turbo`（需 model.bin/config.json/tokenizer.json/vocabulary.txt）

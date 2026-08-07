@@ -7,14 +7,17 @@ description: faster-whisper 转录操作手册（模型、参数、词级时间�
 
 ## 模型与参数
 
-- 模型目录：`models/faster-whisper-small`（ctranslate2 格式：model.bin / config.json / tokenizer.json / vocabulary.txt）
+- **默认模型：`models/faster-whisper-large-v3-turbo`**（ctranslate2 格式：model.bin / config.json / tokenizer.json / vocabulary.txt，约 1.6GB，ModelScope `pengzhendong/faster-whisper-large-v3-turbo`）
+- 需要回退 small（旧批次重转/低配机）：.env 写 `WHISPER_MODEL=faster-whisper-small`（config.MODEL_DIR 按此重算）
 - 加载：`WhisperModel(dir, device="cpu", compute_type="int8", num_workers=4)`
 - 转写：`model.transcribe(audio, language="zh", word_timestamps=True, vad_filter=True, initial_prompt="以下是普通话的句子。")`
 - 音频：16kHz 单声道 wav（`ffmpeg -vn -ac 1 -ar 16000`）
 
-## 为什么选 small 而不是 large-v3
+## 为什么是 large-v3-turbo
 
-DeepSeek 纠错环节兜文字质量，small 在 CPU 上 ~3.8x 实时（83 分钟 ≈ 22 分钟），large-v3 只有 ~1.1x 且模型 2.9GB。需要高质量时可用 `WHISPER_MODEL_DIR` 换 `pengzhendong/faster-whisper-large-v3`（ModelScope）。
+2026-08-07 用户拍板：small 的识别垃圾（取剑/长老外送/科兰大极高 等无实义字组合）DeepSeek 纠错救不回来，
+只有换更大模型从源头减少。large-v3-turbo ≈ large-v3 的 8 层蒸馏版，质量接近、速度快约 3 倍
+（本机 CPU 约 2x 实时，83 分钟 ≈ 40-80 分钟）；full large-v3（2.9GB）收益有限不值得。
 
 ## 词级时间戳拆分（关键契约）
 

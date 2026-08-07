@@ -12,7 +12,8 @@ JOBS_DIR = ROOT / "jobs"
 WORKSPACE_DIR = ROOT / "workspace"
 RAW_DIR = WORKSPACE_DIR / "raw"
 SOURCE_MANIFEST = RAW_DIR / "source-manifest.json"
-MODEL_DIR = ROOT / "models" / "faster-whisper-small"
+# 占位默认：load_dotenv() 会用 WHISPER_MODEL（.env 可覆盖）重算，默认 large-v3-turbo
+MODEL_DIR = ROOT / "models" / "faster-whisper-large-v3-turbo"
 FFMPEG_BIN = ROOT / "ffmpeg" / "bin" / "ffmpeg.exe"
 FFPROBE_BIN = ROOT / "ffmpeg" / "bin" / "ffprobe.exe"
 NODE_EXE = os.environ.get(
@@ -65,10 +66,12 @@ def write_env_file(path, pairs) -> None:
 
 def load_dotenv() -> None:
     """启动时加载项目根 .env（幂等）。"""
+    global MODEL_DIR
     global DEEPSEEK_API_KEY, DEEPSEEK_BASE_URL, DEEPSEEK_MODEL
     global FEISHU_APP_ID, FEISHU_APP_SECRET, FEISHU_BASE_TOKEN, FEISHU_TABLE_ID
     load_env_file(ROOT / ".env")
     load_env_file(ROOT / ".env.local")
+    MODEL_DIR = ROOT / "models" / os.environ.get("WHISPER_MODEL", "faster-whisper-large-v3-turbo")
     DEEPSEEK_API_KEY = os.environ.get("DEEPSEEK_API_KEY", "")
     DEEPSEEK_BASE_URL = os.environ.get("DEEPSEEK_BASE_URL", "https://api.deepseek.com/v1")
     DEEPSEEK_MODEL = os.environ.get("DEEPSEEK_MODEL", "deepseek-chat")
