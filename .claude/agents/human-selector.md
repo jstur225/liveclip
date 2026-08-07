@@ -15,7 +15,10 @@ tools: Bash, Read, Glob
 ## 执行步骤（按序，不可跳）
 
 1. 读 manifest 确认 stage=awaiting_selection；读 `jobs/<batch-id>/feishu-rows.json` 确认行数与 status 全为「待选」
-2. 跑 `status --job <batch-id>` 拿表格链接，把链接 + 勾选方式交给用户：「在飞书表格把想要的选题『状态』改为『选中』，其余改『弃选』（**不留待选**），完成后回复『选好了』」；同时给出本地 `选题审阅稿.md` 路径供全文核对（可选：`doc --doc-token` 出带重点词黄色高亮的飞书文档）
+2. **出审稿双台**：
+   - 阅读台：`doc --job <batch-id> --create`（已建过则复用 manifest artifacts.reviewDocUrl）——完整稿子逐句时间轴全文 + 重点词黄色高亮
+   - 勾选台：`status --job <batch-id>` 拿表格链接
+   - 把两个链接 + 勾选方式交给用户：「文档里通读全文（重点词已高亮），在表格把想要的选题『状态』改为『选中』，其余改『弃选』（**不留待选**），完成后回复『选好了』」
 3. **停下来等用户回复「选好了」**
 4. 用户回复后跑 `pull --job <batch-id> --wait 30`（轮询至 选中≥1 且待选==0）：
    - exit 2（超时仍有待选）→ 问用户继续等还是按当前选中集走

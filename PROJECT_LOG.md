@@ -28,7 +28,7 @@
 5. **ASR 升级拍板**（be5ca2c）——用户确认换 faster-whisper-large-v3-turbo（1.6GB，ModelScope `pengzhendong/`，CPU 转写约 2x 实时）；`WHISPER_MODEL` 可覆盖（.env），默认大模型，small 保留可回退
 6. **纠错环节默认跳过**（916f0cd）——用户拍板：large-v3-turbo 转写质量足够，流程不再需要纠错；转写完直接 `update_manifest(stage="corrected")` 过门，correct.py 保留为按需回退手段
 7. **选题合并修复**（cae953e）——DeepSeek 单轮只出 4 条且方差大：重试结果原来是「直接覆盖」首轮（实测丢 3 条好选题），改为按起点句号合并取并集 + 重叠≥60% 留更长版去重；重跑容忍判断 `<=`→`<`（已到 planned 时同级 advance 会抛错）。3 轮累计 15 条 → 去重后 9 条
-8. **审稿唯一主线 = 飞书表格勾选**（2026-08-07 用户拍板，纠正我误用本地审阅稿）——弃用「聊天回复编号」路线；表格格式与重点词高亮规格固定：表格 9 列（批次/序号/标题/来源/核心观点/内容/U编号区间/重点词/状态，补建 核心观点/重点词 列）；docx 审核台重点词黄色高亮（`background_color=3` 嵌 text_run，词源=语义 keywords+片段高频实词）；协议已写入 CLAUDE.md / human-selector / feishu-bitable skill
+8. **审稿双台：飞书文档（阅读）+ 飞书表格（勾选）**（2026-08-07 用户拍板，两次纠正：先纠本地审稿、再纠 docx 被我降级为可选）——文档 = 完整稿子逐句时间轴全文 + 重点词黄色高亮（`background_color=3` 嵌 text_run，词源=语义 keywords+片段高频实词），`doc` 子命令支持 `--create` 自建文档（实测 `POST /docx/v1/documents` 可写），链接存 manifest artifacts.reviewDocUrl；表格 = 9 列定稿格式（补建 核心观点/重点词 列）；协议已写入 CLAUDE.md / human-selector / feishu-bitable skill
 
 ## 当前状态（2026-08-07 傍晚）
 

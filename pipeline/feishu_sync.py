@@ -355,15 +355,16 @@ def _doc_page_block(doc_id: str) -> str:
     raise FeishuError("未找到文档根块，无法写入。")
 
 
-def cmd_doc(batch_id: str, doc_token: str, wipe: bool = False) -> int:
-    """把 选题审阅稿 写入指定飞书文档（先清空根块再写入）。
+def cmd_doc(batch_id: str, doc_token: str, wipe: bool = False, create: bool = False) -> int:
+    """把 选题审阅稿（逐句时间轴 + 重点词高亮）写入飞书文档——审稿阅读台。
 
-    目标文档非空时拒绝执行，防止误清已有内容；--wipe 显式确认才允许。
+    --create：无 --doc-token 时应用自建文档（POST /docx/v1/documents）后写入；
+    指定文档非空时拒绝执行，防止误清已有内容；--wipe 显式确认才允许。
     """
     from .topics import build_review_blocks
     from .core.utils import read_json
     from .config import feishu_configured
-    if not feishu_configured() or not FEISHU_BASE_TOKEN:
+    if not feishu_configured():
         raise SystemExit("未配置飞书凭据：doc 需要 FEISHU_APP_ID/SECRET。")
 
     d = job_dir(batch_id)
@@ -373,8 +374,24 @@ def cmd_doc(batch_id: str, doc_token: str, wipe: bool = False) -> int:
     if not blocks:
         raise SystemExit("审阅稿内容为空。")
 
-    # 1) 标题
     title = f"选题审阅稿：{batch_id}"
+    created = False
+    if not doc_token:
+        if not create:
+            raise SystemExit("需要 --doc-token <文档token>（空白文档 URL /docx/<token> 段）；或用 --create 自动建文档。")
+        try:
+            resp = _api("POST", "/docx/v1/documents", {"title": title})
+            doc_token = (resp.get("document") or {}).get("document_id") or resp.get("document_id")
+            created = bool(doc_token)
+        except FeishuError as ex:
+            raise SystemExit(
+                f"自动创建文档失败（{ex}）。可手动新建空白飞书文档 → 分享设「组织内可编辑」→ "
+                f"复制 URL 的 /docx/<token> 段再跑 --doc-token。")
+        if not created:
+            raise SystemExit("创建文档失败：响应无 document_id，请手动建文档后给 --doc-token。")
+        print(f"[doc] 已自建文档 → {_doc_url(doc_token)}")
+
+    # 1) 标题
     try:
         _api("PATCH", f"/docx/v1/documents/{doc_token}", {"title": title})
     except FeishuError as ex:
@@ -398,7 +415,13 @@ def cmd_doc(batch_id: str, doc_token: str, wipe: bool = False) -> int:
         _api("POST", f"/docx/v1/documents/{doc_token}/blocks/{page}/children",
              {"children": blocks[i:i + 50]})
     print(f"[doc] 已写入 {len(blocks)} 块 → {_doc_url(doc_token)}")
-    print(f"      请打开文档阅读选题（每条含逐句内容全文），回复「选 1,3,5…」完成勾选。")
+    print(f"      阅读台就绪：逐句时间轴全文 + 重点词黄色高亮；勾选请在飞书表格进行。")
+
+    # 4) 记录文档 token 到 manifest artifacts（复核/重推复用）
+    from .core.job import read_manifest, update_manifest
+    mf = read_manifest(batch_id)
+    update_manifest(batch_id, artifacts={
+        **mf.get("artifacts", {}), "reviewDocUrl": _doc_url(doc_token)})
     return 0
 
 
@@ -433,9 +456,10 @@ def main() -> int:
     p_pull.add_argument("--review-json", default=None, help="本地勾选文件（跳过飞书）")
     p_status = sub.add_parser("status", help="只读汇总")
     p_status.add_argument("--job", required=True)
-    p_doc = sub.add_parser("doc", help="把选题审阅稿写入飞书文档（审核台）")
+    p_doc = sub.add_parser("doc", help="把选题审阅稿写入飞书文档（阅读台：逐句时间轴 + 重点词高亮）")
     p_doc.add_argument("--job", required=True)
-    p_doc.add_argument("--doc-token", required=True, help="文档 URL /docx/<token> 或 wiki obj_token")
+    p_doc.add_argument("--doc-token", default="", help="文档 URL /docx/<token> 段（缺省需 --create）")
+    p_doc.add_argument("--create", action="store_true", help="应用自建文档（POST /docx/v1/documents）")
     p_doc.add_argument("--wipe", action="store_true", help="目标文档非空时也清空重写（危险）")
     args = ap.parse_args()
 
@@ -448,7 +472,7 @@ def main() -> int:
     if args.cmd == "status":
         return cmd_status(args.job)
     if args.cmd == "doc":
-        return cmd_doc(args.job, args.doc_token, wipe=args.wipe)
+        return cmd_doc(args.job, args.doc_token, wipe=args.wipe, create=args.create)
     return 1
 
 

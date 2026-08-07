@@ -47,7 +47,7 @@
 - 全局一张「选题表」按批次列过滤；**定稿格式（2026-08-07 固定）**：批次/序号/标题/来源/核心观点/内容/U编号区间/重点词/状态（待选|选中|弃选）。来源=集数+时间轴+时长/字数；内容=逐句带时间戳全文；重点词=语义 keywords 顿号连接。
 - 接线：用户照 `docs/feishu-setup.md` 建应用（app_id/secret → .env）→ 表格加应用为协作者（403 最常见原因）→ `python -m pipeline.feishu_sync init --base-token <token>`（init 幂等补字段，改 FIELDS 后重跑即对齐）。
 - **审稿唯一主线 = 飞书表格勾选**（用户 2026-08-07 拍板，弃用聊天回复编号）：push 后给表格链接 → 用户在表格把所有行状态改为 选中/弃选（不留待选）→ 回复「选好了」→ `pull --wait`（完成条件：选中≥1 且待选==0；超时 exit 2 问用户继续等还是按当前集走）→ 汇总先给用户复核 → `plan.py`（默认读 feishu-rows.json 的 status，无需 --review-json）。
-- **重点词高亮（docx 审核台，可选）**：`feishu_sync doc --job <id> --doc-token <t>` 写入飞书文档，逐句内容行内联高亮——词源=该片段语义 keywords（preflight 已保证逐字出现）+ 片段高频实词；黄色 `text_element_style.background_color=3`（整数枚举码），样式必须嵌 text_run 内否则静默失效；标题/来源行不高亮。
+- **审稿双台（必备，2026-08-07 用户确认）**：飞书**文档**（阅读台）+ 飞书**表格**（勾选台）缺一不可。文档 = `feishu_sync doc --job <id> --create`（无 token 时应用自建；或 `--doc-token <t>` 写已有空白文档），内容 = 完整稿子逐句 `[HH:MM:SS] 文本` 全文，**重点词黄色高亮**（`text_element_style.background_color=3` 整数枚举码，样式必须嵌 text_run 内否则静默失效；词源=该片段语义 keywords（preflight 已保证逐字出现）+ 片段高频实词；标题/来源行不高亮）；文档 token 记录在 manifest artifacts.reviewDocUrl。表格 = push 后用户改状态勾选。
 - 未配置凭据时：push 本地标记、pull 用 `--review-json <file>`（`[{"index":1,"selected":true}]`）兜底，等效人工勾选。
 
 ## 目录

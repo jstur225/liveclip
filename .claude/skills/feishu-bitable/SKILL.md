@@ -28,20 +28,22 @@ python -m pipeline.feishu_sync init [--base-token <token>]  # 幂等建表补字
 python -m pipeline.feishu_sync push --job <batch-id> [--replace]  # 写行（--replace 先删旧行），stage → awaiting_selection
 python -m pipeline.feishu_sync pull --job <batch-id> [--wait 30] [--poll-interval 30]
 python -m pipeline.feishu_sync status --job <batch-id>     # 只读汇总 + 表格链接
-python -m pipeline.feishu_sync doc --job <batch-id> --doc-token <t> [--wipe]  # 审阅稿写入飞书文档（重点词高亮）
+python -m pipeline.feishu_sync doc --job <batch-id> [--create | --doc-token <t>] [--wipe]  # 审阅阅读台：完整稿子写入飞书文档（逐句时间轴 + 重点词高亮）
 ```
 
 退出码：0 成功 / 1 失败 / 2 超时仍有待选（可重试）/ 3 0 选中。
 
 ## 人工等待协议（唯一主线，2026-08-07 拍板）
 
-给表格链接 → 用户把所有行状态改为 选中/弃选（不留待选）→ 回复「选好了」→ `pull --wait` 读回。
+**审稿双台缺一不可**：飞书文档（阅读台：完整稿子 + 逐句时间轴 + 重点词高亮）+ 飞书表格（勾选台）。
+流程：doc 建阅读台 → 给两个链接 → 用户通读文档、在表格把所有行状态改为 选中/弃选（不留待选）→ 回复「选好了」→ `pull --wait` 读回。
 pull 完成条件：**选中≥1 且待选==0**。汇总先展示给用户复核数量，再跑 plan.py（默认读 feishu-rows.json 的 status）。
 不再把审阅稿贴聊天里回复编号（仅未配置凭据时兜底）。
 
-## docx 审核台重点词高亮（doc 子命令，规格固定）
+## docx 审阅阅读台（doc 子命令，必备，规格固定）
 
-- 写入目标：`--doc-token` 指定的飞书文档（标题「选题审阅稿：<batch-id>」，非空拒绝覆盖，`--wipe` 显式确认）
+- 创建：`--create` 应用自建文档（`POST /docx/v1/documents`，实测可写）；或 `--doc-token` 指向空白文档（分享设「组织内可编辑」即可读写，无需加协作者）；文档链接存 manifest artifacts.reviewDocUrl
+- 写入目标非空时拒绝覆盖，`--wipe` 显式确认
 - 布局与本地 选题审阅稿.md 一致：H1 标题 + H2 每条 + 逐句行
 - 高亮词源：该片段语义 keywords（preflight 已保证逐字出现在片段原文）+ 从片段高频实词补选（`_clip_word_freq`）
 - 高亮样式：黄色 `text_element_style = {"background_color": 3}`（3=黄色整数枚举码，非 RGB）——**样式必须嵌在 text_run 里**，元素级字段会被 API 静默忽略
