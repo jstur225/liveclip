@@ -11,14 +11,14 @@
 ## 环节拓扑
 
 ```
-素材 → [transcriber] 转录 → [corrector] 纠错 → [topic-finder] 选题 20 条 → 飞书表格
+素材 → [transcriber] 转录 → [corrector] 纠错（可选，默认跳过）→ [topic-finder] 选题 20 条 → 飞书表格
       → [human-selector] 人工勾 15 条 → [clipper] 渲染 15 条 → out/
 ```
 
 | agent | 环节 | 产出 | stage |
 |---|---|---|---|
 | transcriber | 抽音频 + faster-whisper-small | semantic-source.json / transcript.json / 语义审阅稿.md | transcribed |
-| corrector | DeepSeek 三轮纠错（普通 + 上下文 few-shot + 整段通读，1:1 字数不变式） | 纠错后 source + 审阅稿 | corrected |
+| corrector | DeepSeek 三轮纠错（普通 + 上下文 few-shot + 整段通读，1:1 字数不变式）——**用户 2026-08-07 拍板：升级 large-v3-turbo 后默认跳过纠错**，转写完直接 `update_manifest(stage="corrected")` 过门；纠错仅作按需回退手段（审阅稿错字太多时再跑 correct.py） | 纠错后 source + 审阅稿 | corrected |
 | topic-finder | DeepSeek 选题 20 条（含 keywords）+ 写飞书 | semantic-plan.json + 选题审阅稿.md + feishu-rows.json | awaiting_selection |
 | human-selector | 用户看 选题审阅稿.md 回复编号（或表格勾选）→ 过滤 | selected-plan.json | selected |
 | clipper | newcut 引擎渲染 | out/<NN>_*.mp4 + subtitles/ + render-report.json | rendered |
