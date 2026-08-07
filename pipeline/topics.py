@@ -167,6 +167,38 @@ def build_feishu_rows(plan: list, utterances: list) -> list:
     return rows
 
 
+def write_review_doc(plan: list, utterances: list, batch_id: str) -> None:
+    """生成 选题审阅稿.md —— 文档式审核台（旧 highlights_summary.md 风格）。
+
+    人工读这份文档（像读文章，不是表格列），在对话里回复「选 1,3,5…」即可。
+    """
+    lines = [f"# 选题审阅稿：{batch_id}", ""]
+    if utterances:
+        u0, u1 = utterances[0], utterances[-1]
+        lines.append(f"范围：{ms_to_clock(u0['start_time'])} - {ms_to_clock(u1['end_time'])}（共 {len(utterances)} 句）")
+    lines.append(f"候选 {len(plan)} 条（目标选 ≤15 条），回复格式：选 1,3,5,7…")
+    for item in plan:
+        s, e = item["startUtteranceIndex"], item["endUtteranceIndex"]
+        u0, u1 = utterances[s], utterances[e]
+        lines += [
+            "",
+            f"## {item['index']}. {item['title']}",
+            f"- 时间段：{ms_to_clock(u0['start_time'])} - {ms_to_clock(u1['end_time'])}（U{str(s).zfill(4)} - U{str(e).zfill(4)}）",
+        ]
+        if item.get("coreViewpoint"):
+            lines.append(f"- 核心观点：{item['coreViewpoint']}")
+        kw = "、".join(item.get("keywords", []))
+        if kw:
+            lines.append(f"- 重点词：{kw}")
+        hook = item.get("hook")
+        if hook:
+            if hook.get("appeal"):
+                lines.append(f"- 钩子：{hook['appeal'][0]}")
+            if hook.get("reason"):
+                lines.append(f"- 理由：{hook['reason']}")
+    (job_dir(batch_id) / "选题审阅稿.md").write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+
 def main() -> int:
     ensure_utf8_stdout()
     ap = argparse.ArgumentParser(description="选题环节（DeepSeek 高光切片）")
@@ -207,12 +239,14 @@ def main() -> int:
     write_json(d / "semantic-plan.json", plan)
     rows = build_feishu_rows(plan, utterances)
     write_json(d / "feishu-rows.json", {"batchId": args.job, "rows": rows})
+    write_review_doc(plan, utterances, args.job)
     advance_stage(args.job, "planned", artifacts={
         "plan": "semantic-plan.json",
         "feishuRows": "feishu-rows.json",
+        "reviewDoc": "选题审阅稿.md",
         "topics": len(plan),
     })
-    print(f"[完成] {len(plan)} 个选题 → semantic-plan.json / feishu-rows.json")
+    print(f"[完成] {len(plan)} 个选题 → semantic-plan.json / 选题审阅稿.md / feishu-rows.json")
     for item in plan:
         kw = "、".join(item["keywords"]) or "（无）"
         print(f"      {item['index']:>2} [{ms_to_clock(utterances[item['startUtteranceIndex']]['start_time'])}"

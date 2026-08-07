@@ -19,8 +19,8 @@
 |---|---|---|---|
 | transcriber | 抽音频 + faster-whisper-small | semantic-source.json / transcript.json / 语义审阅稿.md | transcribed |
 | corrector | DeepSeek 同音字纠错（1:1 字数不变式） | 纠错后 source + 审阅稿 | corrected |
-| topic-finder | DeepSeek 选题 20 条（含 keywords）+ 写飞书 | semantic-plan.json + feishu-rows.json | awaiting_selection |
-| human-selector | 飞书表格勾选 → 读回 → 过滤 | selected-plan.json | selected |
+| topic-finder | DeepSeek 选题 20 条（含 keywords）+ 写飞书 | semantic-plan.json + 选题审阅稿.md + feishu-rows.json | awaiting_selection |
+| human-selector | 用户看 选题审阅稿.md 回复编号（或表格勾选）→ 过滤 | selected-plan.json | selected |
 | clipper | newcut 引擎渲染 | out/<NN>_*.mp4 + subtitles/ + render-report.json | rendered |
 
 ## 文件契约
@@ -46,7 +46,7 @@
 
 - 全局一张「选题表」按批次列过滤；字段：批次/序号/标题/核心观点/时间轴/U编号区间/重点词/状态（待选|选中|弃选）。
 - 接线：用户照 `docs/feishu-setup.md` 建应用（app_id/secret → .env）→ 表格加应用为协作者（403 最常见原因）→ `python -m pipeline.feishu_sync init --base-token <token>`。
-- **等待协议**（human-selector）：给用户表格链接 → 用户改「选中」→ 回复「选好了」→ `pull --wait` 轮询 → 汇总数量先给用户复核再生成 selected-plan.json。
+- **等待协议**（human-selector）：把 `选题审阅稿.md` 全文发给用户（文档式审核）→ 用户回复「选 1,3,5…」→ 转 review.json → `plan --review-json`；表格路线（用户改「选中」回复「选好了」→ `pull --wait`）仍是备选。汇总先给用户复核再生成 selected-plan.json。
 - 未配置凭据时：push 本地标记、pull 用 `--review-json <file>`（`[{"index":1,"selected":true}]`）兜底，等效人工勾选。
 
 ## 目录

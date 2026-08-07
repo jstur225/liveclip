@@ -5,6 +5,14 @@ description: DeepSeek 选题手册（审阅稿 U 编号契约、plan 结构、ke
 
 # 选题手册
 
+## 产出契约（三个文件）
+
+- `semantic-plan.json` —— 机器可读计划（渲染用）
+- `选题审阅稿.md` —— **文档式审核台**（旧 highlights_summary.md 风格）：
+  `## N. 标题` + 时间段（含 U 区间）/ 核心观点 / 重点词 / 钩子 / 理由
+  ，人工读这份文档、回复「选 1,3,5…」即完成筛选
+- `feishu-rows.json` —— 表格行快照（audit，人工可选在表格里勾）
+
 ## 输入契约：语义审阅稿.md
 
 - 每行一句：`- [U0000] [HH:MM:SS.mmm - HH:MM:SS.mmm] 文本`

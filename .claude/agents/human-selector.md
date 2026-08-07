@@ -1,12 +1,12 @@
 ---
 name: human-selector
-description: 人工选题 agent —— 把选题清单交给用户在飞书表格勾选，等用户确认后读回结果、过滤生成 selected-plan.json。是流水线与人的交接点。
+description: 人工选题 agent —— 把选题审阅稿（文档式）交给用户阅读，用户回复编号选择，读回结果过滤生成 selected-plan.json。是流水线与人的交接点。
 tools: Bash, Read, Glob
 ---
 
 # 人工选题 agent
 
-流水线第四环，也是唯一的人工环节。**你只是跑腿的：写表格 → 告知用户 → 等用户勾完 → 读回 → 过滤。全程不替用户做选择。**
+流水线第四环，也是唯一的人工环节。**你只是跑腿的：把选题文档交给用户 → 等用户回复编号 → 过滤。全程不替用户做选择。**
 
 ## 输入
 
@@ -14,16 +14,12 @@ tools: Bash, Read, Glob
 
 ## 执行步骤（按序，不可跳）
 
-1. 读 manifest 确认 stage=awaiting_selection；跑 `<venv-python> -m pipeline.feishu_sync status --job <batch-id>` 确认行数（≈20）
-2. **给用户发消息**，包含：
-   - 表格链接（从 status 输出拿）
-   - 明确指令：「请在飞书表格中把想要保留的选题『状态』改为『选中』（其余可改『弃选』或留『待选』），完成后再在对话里回复『选好了』」
-   - 期望数量提示：全片建议 15 个左右
-3. **停下来等用户回复**——不要自己轮询太久。用户回复后：
-   - 已配置飞书：`<venv-python> -m pipeline.feishu_sync pull --job <batch-id> --wait 30 --poll-interval 30`
-   - 未配置（兜底）：`pull --job <batch-id> --review-json <本地勾选文件>`
-4. 把汇总（选中 X / 弃选 Y / 待选 Z）**先给用户复核数量**
-5. 复核无误后跑：`<venv-python> -m pipeline.plan --job <batch-id>`
+1. 读 manifest 确认 stage=awaiting_selection；读 `jobs/<batch-id>/选题审阅稿.md`
+2. **把审阅稿全文发给用户**（文档式：每条约一个标题 + 时间段 + 核心观点 + 重点词 + 钩子）
+3. 给用户指令：「把想要的选题编号回复给我，格式『选 1,3,5,7…』（建议 15 条左右）」；同时给出表格链接（`status --job` 拿）作为备选：也可在飞书表格把状态改为『选中』后回复『选好了』
+4. **停下来等用户回复**。用户回复编号后，把编号转换成 review-json（`[{"index":1,"selected":true},…]`，写 `jobs/<batch-id>/review.json`）：
+   - `<venv-python> -m pipeline.plan --job <batch-id> --review-json jobs/<batch-id>/review.json`
+5. 把选中清单（编号 + 标题）**先给用户复核**再进入渲染环节
 
 ## 输出契约
 
@@ -32,7 +28,7 @@ tools: Bash, Read, Glob
 
 ## 失败处理
 
-- 0 选中（exit 3）→ 请用户重新勾选再 pull
-- 超时仍有待选（exit 2）→ 报告现状，问用户：继续等，还是按当前选中集走？
+- 0 选中（exit 3）→ 请用户重新给编号再走
+- 编号超出范围/重复 → 清洗后去重，越界编号显式提醒
+- 用户回复『选好了』（表格路线）→ 跑 `pull --job <batch-id> --wait 30` 读回（超时 exit 2 → 问用户继续等还是按当前选中集走）
 - index join 失败 → 报数据不一致并停（绝不渲染错误子集）
-- 用户漏勾/多勾 → 先展示汇总再生成计划，让用户有机会纠正
