@@ -1,0 +1,27 @@
+{
+  "schemaVersion": 1,
+  "template": "BG-01",
+  "status": "approved",
+  "approvedAt": "2026-08-27",
+  "approvedVersion": "interwoven-glyph-hybrid-v7",
+  "master": {
+    "path": "references/bg-01/bg-01-approved-v1.png",
+    "sha256": "613c37a1791fd62e5c03b40ec12f5d1f5df2afff4819f844bd74a0d4fd4fe378",
+    "size": [1080, 1440]
+  },
+  "thumbnail": {
+    "path": "references/bg-01/bg-01-approved-v1-thumbnail-270x360.png",
+    "sha256": "4af5e375c8cc4a0faca7478eb7811f47d615e506bb8328e890a192a43926a56f",
+    "size": [270, 360]
+  },
+  "sourceAudit": "jobs/b20260824_xian_corrected_final/cover-calibration/template-rules/bg-01-hybrid-v7-interwoven/d04-hybrid-audit.json",
+  "renderContract": {
+    "apiPlate": "person-free and text-free",
+    "rearGlyphs": "local deterministic four-zone layout",
+    "subject": "original pixels, torso centered, no generative repaint",
+    "lowerGlyphs": "behind face, above shoulders and gestures",
+    "hook": "local deterministic serif layout",
+    "thumbnailReviewRequired": true
+  },
+  "knownLimitation": "Wide 1080p screenshots may look soft when enlarged to the required close-up. Prefer a closer sharper source frame; do not use generative face restoration."
+}

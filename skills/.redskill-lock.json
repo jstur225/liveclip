@@ -1,0 +1,21 @@
+{
+  "version": 1,
+  "skills": {
+    "kk-cover-maker": {
+      "name": "kk-cover-maker",
+      "version": "1.0.0",
+      "source": "redskill",
+      "install_dir": "D:\\ai\\liveclip\\skills\\kk-cover-maker",
+      "installed_at": "1788510484766",
+      "sha256": "5dd48986d630640992e744b04c91e9d0c0a012e55f00c7a4a2ecc05f04dc7179"
+    },
+    "yunwuxin": {
+      "name": "yunwuxin",
+      "version": "1.0.0",
+      "source": "redskill",
+      "install_dir": "D:\\ai\\liveclip\\skills\\yunwuxin",
+      "installed_at": "1788511817293",
+      "sha256": "e744bc51d9d4d9df3f8bea9d4725f16b6d218e41d8f2461df6cbd128cca816d0"
+    }
+  }
+}

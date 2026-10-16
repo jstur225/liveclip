@@ -1,0 +1,19 @@
+{
+  "schemaVersion": 2,
+  "template": "SH-01",
+  "mode": "calibration",
+  "visualMasterStatus": "reference",
+  "visualMaster": "references/template-1/1040g0k031hf43ge34q004a6c70u3n7meruk4ij0!nc_n_webp_mw_1.webp",
+  "identitySource": "jobs/b20260824_xian_corrected_final/cover-calibration/source-frames/raw-002209.jpg",
+  "items": [
+    {
+      "index": 8,
+      "title": "D8｜给不想做管理的创业者一个忠告",
+      "heroLabel": "管理忠告",
+      "subtitleLines": [
+        "给不想做管理的创业者",
+        "一个忠告"
+      ]
+    }
+  ]
+}

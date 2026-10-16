@@ -1,21 +1,31 @@
 ---
 name: liveclip
-description: 把直播/访谈/长视频切成观点短视频的五环节流水线（转录→纠错→选题→人工勾选→渲染）。完整操作手册见 CLAUDE.md，各环节见 .claude/skills/。
+description: 长视频本地处理流水线。SenseVoice、本地纠错、选题、标题、飞书终稿回读、视频渲染、Skill 驱动封面生成与飞书回写。
 ---
 
 # liveclip
 
-五个环节 = 五个 agent（`.claude/agents/`）+ 五个 skill（`.claude/skills/`）：
+当前自动执行到视频渲染：
 
 ```
-素材 → transcriber 转录 → corrector 纠错 → topic-finder 选题(20) → 飞书表格
-     → human-selector 人工勾选(15) → clipper 渲染 → out/
+素材 → transcriber → corrector → topic-finder → title-writer → 飞书终稿
+→ subtitle-reader → FSMN-VAD无语音检测 → 高光安全校验 → 双行字幕 → clipper
+→ cover_pipeline_paused
 ```
 
-- 用户说「切 <视频>」→ 起 transcriber 建 batch
-- 用户说「继续 batch <id>」→ 按 manifest 状态机从下一步接管
-- 每环节命令形态 / 文件契约 / 硬性规则 / 飞书协议：读 **CLAUDE.md**
-- 各环节操作手册：`.claude/skills/{transcribe,correct,topic,feishu-bitable,clip}/SKILL.md`
-- 飞书接线（应用创建、协作者、权限）：`docs/feishu-setup.md`
+- `AUTO_COVER_PIPELINE_ENABLED=false`，所有未完成封面流程的批次当前都停在 `cover_pipeline_paused`；不改写旧 manifest 和已完成批次。
+- 开关恢复后才进入：`xingzuo-cover 方案 → 自动生图与视觉质检 → 飞书封面回写 → completed`。
+- 封面创意和视觉判断由当前执行 AI 完整读取外部唯一 `xingzuo-cover` Skill 后完成；确定性脚本只负责 API、恢复、文件与技术校验。
+- 前两次视觉失败修改提示词后重试，第 3 次仍只有视觉问题则带警告上传；任何技术完整性失败都不得上传。
 
-不要沿用本仓库旧版流程（豆包 ASR、`newcut.mjs process`、手工写 plan）——已被新流水线取代。
+- 用户说「切 <视频>」：新建 batch 并用 SenseVoice 转录。
+- 群里登记素材时，把指令整理成唯一的 `materialType="类别｜批次说明"` 写入 origin；标题完成后同批全部选题行原样写入飞书“素材类型”文本字段，不另设备注字段。
+- 用户说「纠错 batch <id>」：按 `.claude/skills/correct/SKILL.md` 完成任务包、提案、干跑、应用和审计。
+- 纠错必须分两轮：第一轮 Agent 完整理清上下文语义并保护全部词表识别词；第二轮程序才严格执行人工词对的精确替换。空“纠正词”保持原文，新未知词自动补“识别词 + 前后文”等待人工填写；禁止两轮合并。
+- 用户说「选题 batch <id>」：先按 `.claude/skills/topic/SKILL.md` 生成30条语义候选，再按 `.claude/skills/title/SKILL.md` 为每条生成唯一标题。
+- 两个 Agent 内部串行，用户不在中间审核；只有标题完成后才生成完整飞书行。
+- 自动纠错不得删除已识别的有声文字；人工只审错别字和明确不要的语义内容。录制前用FSMN-VAD判断人声并用波形聚合/精修停顿，只删除双重证据确认且严格超过1秒的无语音区间；人工删除后复检拼接接缝和无语音短残留。句首删重复词时从后一次正确表达前的低能量区保留最多150ms自然前摇，使淡入避开辅音起音；不得恢复被删有声内容。媒体剪过字幕时必须保留完整人工终稿，不自动删除任何检测到的人声。
+- 直播点名不增加自动人名或网名判断规则，继续沿用当前转录与纠错流程；人工确认某一整行是在点在线学员姓名或昵称时，在飞书终稿中删除整行，字幕回读必须同步删除该行对应的音频和画面。
+- 高光只能取停顿整理后正文第5秒以后的连续1~3句；字幕固定字号、最多两行。
+- 正式整批录制前必须先产出并人工验收1~3条覆盖样片。
+- 详细契约与硬性规则见 `CLAUDE.md`。

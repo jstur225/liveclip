@@ -1,0 +1,20 @@
+{
+  "schemaVersion": 2,
+  "template": "BG-01",
+  "mode": "production",
+  "visualMasterStatus": "approved",
+  "visualMaster": "references/bg-01/bg-01-approved-v1.png",
+  "identitySource": "jobs/b20260824_xian_corrected_final/cover-calibration/source-frames/raw-002209.jpg",
+  "items": [
+    {
+      "index": 4,
+      "title": "D4｜大型发售做不成的根本原因",
+      "topicGlyphs": "大型发售",
+      "hookLines": [
+        "做不成的",
+        "根本原因"
+      ],
+      "supportingLine": ""
+    }
+  ]
+}

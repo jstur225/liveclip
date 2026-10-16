@@ -4,19 +4,24 @@
 每批素材一个 jobs/<batch-id>/ 目录，manifest.json 是唯一状态源：
   {batchId, sourcePath, stage, status, artifacts, error, createdAt}
 stage 只允许按序前进：
-  created → transcribed → corrected → planned → awaiting_selection → selected → rendered
+  created → transcribed → corrected → topic_candidates → planned
+  → awaiting_selection → selected（历史兼容）→ subtitle_approved
+  → layout_ready → rendered → cover_generated → completed
 任意阶段可挂 failed（error 记录原因）。agent 间不共享内存，只共享文件 + manifest。
 """
 import json
 import time
+import copy
 from pathlib import Path
 
 from .utils import read_json, write_json
 from ..config import JOBS_DIR, SOURCE_MANIFEST
 
 STAGES = [
-    "created", "transcribed", "corrected", "sanitized", "planned",
-    "awaiting_selection", "selected", "rendered",
+    "created", "transcribed", "corrected", "sanitized", "topic_candidates", "planned",
+    "awaiting_selection", "selected", "subtitle_approved", "layout_ready", "rendered",
+    "cover_generated",
+    "completed",
 ]
 
 STATUS_NAMES = {
@@ -26,6 +31,9 @@ STATUS_NAMES = {
 
 class JobStateError(RuntimeError):
     """阶段不匹配（agent 必须停下汇报，不得擅自跳过）。"""
+
+
+_UNSET = object()
 
 
 def new_batch_id() -> str:
@@ -75,20 +83,29 @@ def read_manifest(batch_id: str) -> dict:
     p = job_dir(batch_id) / "manifest.json"
     if not p.exists():
         raise JobStateError(f"找不到批次 {batch_id}（jobs/ 下无 manifest.json）")
-    return read_json(p)
+    manifest = read_json(p)
+    # Older jobs predate the Hermes controller.  Defaults are supplied in
+    # memory so merely inspecting a legacy batch never rewrites user data.
+    manifest.setdefault("orchestration", {})
+    return manifest
 
 
-def update_manifest(batch_id: str, *, stage=None, status=None, error=None,
-                    artifacts=None) -> dict:
+def update_manifest(batch_id: str, *, stage=None, status=None, error=_UNSET,
+                    artifacts=None, orchestration=None,
+                    cover_pipeline=_UNSET) -> dict:
     manifest = read_manifest(batch_id)
     if stage is not None:
         manifest["stage"] = stage
     if status is not None:
         manifest["status"] = status
-    if error is not None:
+    if error is not _UNSET:
         manifest["error"] = error
     if artifacts is not None:
         manifest["artifacts"] = {**manifest.get("artifacts", {}), **artifacts}
+    if orchestration is not None:
+        manifest["orchestration"] = copy.deepcopy(orchestration)
+    if cover_pipeline is not _UNSET:
+        manifest["coverPipeline"] = copy.deepcopy(cover_pipeline)
     write_json(job_dir(batch_id) / "manifest.json", manifest)
     return manifest
 
@@ -115,11 +132,11 @@ def advance_stage(batch_id: str, new_stage: str, artifacts=None) -> dict:
 
 
 def require_creds(which: str) -> None:
-    from ..config import DEEPSEEK_API_KEY, FEISHU_APP_ID
-    if which == "deepseek" and not DEEPSEEK_API_KEY:
-        raise SystemExit("缺少 DEEPSEEK_API_KEY：请填进项目根 .env（不要贴在对话里）。")
+    from ..config import FEISHU_APP_ID
     if which == "feishu" and not FEISHU_APP_ID:
         raise SystemExit(
             "缺少飞书凭据（FEISHU_APP_ID/SECRET/BASE_TOKEN/TABLE_ID）："
             "请按 docs/feishu-setup.md 创建应用并配置 .env。"
         )
+    if which != "feishu":
+        raise ValueError(f"未知凭据类型：{which}")

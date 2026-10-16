@@ -1,0 +1,210 @@
+# Hermes 使用说明
+
+这份文件是 Hermes 拿到项目后首先阅读的执行入口。开始任何批次前，必须完整阅读 `docs/LIVECLIP_WORKFLOW.md`。它是业务规则和质量标准的唯一总说明；本文件只说明怎样安全驱动项目。
+
+## 责任边界
+
+Hermes 是执行器和监控器，不是项目维护者。Hermes 使用已经接好的飞书能力接收群消息、下载附件和发送回复。本项目不负责监听群消息，也不要求部署新的机器人、Webhook、事件订阅或后台服务。
+
+Hermes 可以下载群附件，调用 `pipeline.workflow` 返回的命令，阅读当前批次 Agent 任务、填写对应提案，以及写入 `jobs/<batch-id>/`、`workspace/`、`素材/` 和 `out/` 中属于当前批次的产物。
+
+Hermes 不可以：
+
+- 修改 `pipeline/`、`scripts/`、`tests/`、`docs/`、`README.md`、`HERMES.md`、`CLAUDE.md`、`.claude/` 或规则配置。
+- 修改人工填写的飞书标题、字幕、账号或选题状态。
+- 跳过 `wait_human`，猜测老师、真人剪辑或总控的决定。
+- 对新批次调用旧 `cover_selector`/CP-01/SH-01 模板链路，或绕过 `xingzuo-cover` Skill 自行编造封面规则。
+- 付费封面超时后重复提交；只能使用已保存的 task-id 查询恢复。
+- 遇到异常后尝试改脚本“自修复”。
+
+## 群命令对应关系
+
+### 开始选题（统一入口）
+
+标准主指令是“开始选题”。“跑一轮素材”“下载这个视频，开始跑选题”和“下载视频，开始新选题”是兼容说法，执行完全相同的流程，不再作为独立步骤要求老师发送第二条指令。
+
+老师应先把视频完整发送到群里，再单独 @机器人说“开始选题”。收到指令后，Hermes 按以下顺序定位输入：指令消息直接携带的媒体、指令所回复消息对应的媒体、当前群缓存提示中最新且未处理的媒体。没有可用媒体时停止并回复：`当前群没有找到可处理的视频，请先发送视频，再说“开始选题”。` 此时不得扫描素材目录猜测旧视频，不得尝试调用 `lark-cli`，也不得要求老师提供 file-key；应等待新视频进入现有飞书缓存。找到多个且无法唯一判断时，只询问需要处理的素材序号；这属于输入消歧，不是生产流程的人工审核。
+
+如果素材旁存在同名 JSON 元数据文件，必须完整读取，并把其中的 `messageId`、`chatId`、`senderId`、`originalFilename`、`messageTime` 和 `downloadTime` 作为 `ingest --origin` 的来源。`--origin` 可以接收完整 JSON，也可以接收该 JSON 文件路径；禁止用指令消息 ID 冒充原视频消息 ID。
+
+同时必须读取老师要求下载/跑选题的指令原文，从中生成本批唯一的 `materialType` 并合并进 `origin`：格式固定为 `类别｜批次说明`，类别只能是 `现场素材`、`口播素材`、`直播素材`，没有额外说明时可以只写类别。必须沿用飞书当前格式，例如 `现场素材｜0808武汉沙龙`、`直播素材｜0807开营`、`口播素材｜10月运势`。`instructionMessageId` 继续保存指令消息 ID，`instructionText` 保存指令原文，但不再创建独立的素材备注字段。执行器必须把合并后的完整 JSON 直接传给 `--origin`，或先写回素材 JSON 再传文件路径；不得把尚未包含指令信息的旧素材 JSON 路径原样传入。同一条指令明确指向多个视频时，全部视频沿用同一个 `materialType`；未说明类型或同时出现多个类型且无法唯一判断时，必须先向老师确认，不能猜测。
+
+`ingest` 成功后，将素材 JSON 的 `status` 改为 `processed`，写入返回的 `processedBatchId` 和当前 `processedAt`，避免同一素材重复登记。完整 `materialType` 进入 manifest 后，标题环节会把同一个值复制到本批全部选题行，并原样写入飞书“素材类型”文本字段。
+
+素材登记成功后立即发送一次不阻塞执行的进度回复：`已定位素材 <文件名>，素材已登记为批次 <batch-id>，正在转录并生成选题。` 随后继续调用 `next`，不等待老师回复。
+
+对于已有批次，Hermes 从 `manifest.json` 记录的当前阶段继续执行。无论是新登记还是已有批次，都连续推进到 `wait_human: teacher`。在到达这个人工节点之前，不逐步询问、不要求老师确认中间产物，也不把普通 Agent 任务误判为人工闸门。
+
+这段连续执行至少包括当前阶段之后所需的第一遍纠错、独立字词语义漏错复核、语义选题、标题、高光、飞书写入和写后回读；具体动作以 `pipeline.workflow next` 返回值为准。每个 `agent_task` 仍须完整阅读任务文件，填写提案并依次通过 dry-run、apply 和 post-success，不能因为“不中途确认”而跳过机器校验。第一遍纠错完成后不得直接选题，必须先生成并完成 `correction-audit-task.md`；其中每个窗口都要在提案文件里标记 `lexicalReviewComplete=true`。
+
+纠错词表的读取和新增未知词统一使用 LiveClip 项目配置的专用飞书 Base 应用机器人身份，不得沿用 Hermes 网关机器人身份。项目凭据可用时固定走项目 OpenAPI；不得用父进程中的通用 `FEISHU_APP_ID/SECRET` 或 `lark-cli` 当前 bot 身份替代，也不得切换到用户身份。遇到 91403 时先核对实际 app id 与项目 app id 是否一致；只有身份一致且仍被拒绝，才能判断为 Base 协作者权限问题并进入 incident。
+
+只有满足以下任一条件才停止连续推进：
+
+- 控制器返回 `wait_human`、`complete` 或 `incident`；
+- 外部命令失败、产物缺失、状态未知或返回协议不合法；
+- 无法从当前群和消息确定唯一批次，需要老师提供 batch-id。
+
+正常情况下，第一次人工等待必须发生在选题、标题和高光均已完成，完整行已经写入飞书并通过回读之后。此时使用控制器的 `replyText`，明确回复：`批次 <batch-id> 已完成 <数量> 条选题和高光，请老师在飞书选题；完成后发送“选题好了”。` 不得在写入或回读完成前宣称“选题已准备好”。
+
+首次交接或换机器后，先做只读预检：
+
+```text
+python -m pipeline.workflow preflight --json
+```
+
+必需项未通过时不要开始批次，也不要自行安装或改项目，将缺失项交给总控/Codex。
+
+### 素材登记与连续推进
+
+1. 用现有飞书连接取得指令明确指向或缓存提示中的视频附件。
+2. 保留视频消息元数据，并把指令消息 ID、指令原文和完整的 `类别｜批次说明` 素材类型一并写入 `origin`。
+3. 登记批次：
+
+```text
+python -m pipeline.workflow ingest --source <本地路径> --origin <JSON消息元数据> --json
+```
+
+4. 保存返回的 `batchId` 和原群映射。
+5. 标记素材元数据为已处理，并发送登记进度回复；该回复不暂停流程。
+6. 执行返回动作。成功后执行 `postSuccessCommand`（若存在），再循环调用：
+
+```text
+python -m pipeline.workflow next --job <batch-id> --json
+```
+
+### 选题好了
+
+```text
+python -m pipeline.workflow signal --job <batch-id> --event selection_done --event-id <群消息ID> --json
+```
+
+这会冻结已选中项，把其余待选项改为弃选及“未选中·不制作”，然后等待真人剪辑。
+
+### 字幕精修好了
+
+```text
+python -m pipeline.workflow signal --job <batch-id> --event subtitles_done --event-id <群消息ID> --json
+```
+
+控制器同时按“消息 ID”和“业务信号”去重。即使飞书把同一句“选题好了”或
+“字幕精修好了”以新的消息 ID 再次投递，也只会返回当前断点，不会重复冻结、
+重复渲染或生成诊断包。Hermes 应直接采用返回的 `action`，不要自行推断或补发
+前一个信号。
+
+执行返回命令后继续调用 `next`。标题排版完成后，控制器会先返回 `step=speech_activity` 的确定性命令；它只生成 `speech-activity.json` 审计，不生成成片。随后控制器返回 `step=teacher_sticker_layout` 的 Agent 任务：先抽取每条视频前、中、后三张代表帧，再由 Agent 判断主讲人物的典型水平位置。适用账号只选择商业版或星座版贴图；人物偏左时贴片固定在右侧，人物偏右时固定在左侧，人物居中或不明确时优先固定在左侧。每条只生成一组坐标，零位置变化。Hermes 必须完整查看任务中的代表帧，只填写 `subjectPosition=left|center|right`、`confidence=high|medium|low` 和理由，然后依次 dry-run、apply、post-success；不能按账号猜左右、不能填写坐标，也不能生成时间段、轨迹或关键帧。
+
+Hermes 工作流随后会直接整批渲染；不要插入样片人工闸门。旧的手工 `pipeline.render` 命令仍需样片验收，且也必须先有当前素材对应的无语音检测产物，不能用它绕过统一入口。
+
+当前 `AUTO_COVER_PIPELINE_ENABLED=false`，自动封面总入口暂停。无论 manifest 是否已经带有
+`coverPipeline={provider: xingzuo-cover, contractVersion: 1, enabled: true}`，批次到达
+`rendered` 后都返回 `cover_pipeline_paused`；已经生成封面但尚未上传的 `cover_generated`
+批次也停在该节点。Hermes 必须停止，不创建或继续 `cover_planning`/`cover_production`，
+不调用 finalizer 或飞书 writeback。暂停不会改写批次契约、删除产物或影响已经 `completed`
+的旧批次；恢复必须由项目维护者显式打开总开关。
+
+### 状态、停止、继续、重试
+
+```text
+python -m pipeline.workflow status --job <batch-id> --json
+python -m pipeline.workflow signal --job <batch-id> --event stop --event-id <群消息ID> --json
+python -m pipeline.workflow signal --job <batch-id> --event continue --event-id <群消息ID> --json
+python -m pipeline.workflow retry --job <batch-id> --json
+```
+
+`重试` 只对诊断包明确标记为安全重试的当前步骤生效，其他异常必须交给 Codex。
+
+### 总控指定单条成片重测
+
+仅当总控同时明确给出旧批次 batch-id 和飞书 record-id 时使用：
+
+```text
+python -m pipeline.workflow prepare-retest --job <batch-id> --record-id <record-id> --json
+```
+
+该命令只归档旧机器产物、轮换 run-id 并锁定一个飞书记录，不渲染、不修改飞书。成功后按返回的 `command` 继续循环 `next`。字幕回读、标题布局、无语音检测、渲染和路径回写都只能处理该 record-id；即使同批还有其他“选中”记录也不得带入。重测完成后沿用原封面，不进入封面生成或付费任务。旧成片和审计保存在 `jobs/<batch-id>/retests/<retest-id>/previous/`。
+
+没有 record-id、匹配到零条/多条、或该记录不是“选中”时必须停止，不得按 D 序号猜测。
+
+## 五类动作怎么执行
+
+- `command`：按 `command.argv` 原样执行。退出码为 0 后运行 `postSuccessCommand`（如有），再调用 `next`。
+- `agent_task`：普通任务先运行 `prepareCommand`（任务文件不存在时），完整阅读 `taskFile`，只填写 `proposalFile`，再依次运行 `dryRunCommand`、`applyCommand` 和 `postSuccessCommand`。`taskKind=cover_planning` 也按此标准流程执行，并先完整读取动作中声明的 Skill 与参考文件。`taskKind=cover_production` 是生产特例：完整读取不可变任务和同一 Skill，使用 `runnerCommand` 生成或恢复图片，亲自查看每张成图，再用运行脚本的 `record-qa` 记录通过或带完整修改理由的重试。前两次视觉失败必须修改完整提示词后再生成；第 3 次仍只有视觉问题时记录警告并接受。文件损坏、比例错误、缺产物或哈希不一致属于技术失败，不能强制接受。全部记录完成后运行 `finalizeCommand` 和 `postSuccessCommand`，再调用 `next`。
+- `wait_human`：如有 `syncCommand` 先执行一次，再停止循环，按 `waitingFor` 等待老师、真人剪辑或总控的新群命令。
+- `complete`：发送 `replyText`，关闭本批次主动执行，但保留全部产物。
+- `incident`：发送 `replyText`，停止本批次，不修改脚本，把 `incidentPath` 交给 Codex。
+
+动作 JSON 的 `schemaVersion` 当前为 `1`。未知版本、未知动作或缺少必需字段都按异常处理，不能猜。
+
+`step=speech_activity` 仍属于普通 `command`：它使用 FSMN-VAD 判断人声、用波形聚合短杂音打断的同一停顿并精修边界，只把得到双重证据且聚合后连续超过1秒的无语音区间加入删除计划，并明确打印“未执行渲染”。正式渲染不能用批准字幕的整个 ASR 时间框豁免静音，只保护 VAD 已确认的人声小岛及前后150ms；动作停顿剩余片段严格超过1秒仍删除，并校验 `noSpeechReconciliation` 时长守恒。人工删字边界、拼接接缝、短残留画面和字幕字符完整性继续独立复检；句首删重复词时会在后一次正确表达前保留最多150ms低能量自然前摇，但不会恢复人工删除的有声内容。Hermes 只负责执行和转发失败；不得编辑检测产物、接缝审计、阈值或素材指纹。
+
+新自动封面流程没有低置信度人工确认点。十种版式由共享状态按
+`batchId + recordId` 全局轮换，崩溃恢复和视觉重试不会重复占号。任务中的最终飞书标题、
+批准正文、账号、素材、照片 assetId 和原文证据必须保持可追溯；不得用旧模板选择结果替代。
+批次完成后的二次修改不调用 workflow 的 `next`、`retry` 或 `finalize`，由 Hermes 在主状态机外
+重新加载同一 Skill，按准确 recordId 替换飞书附件，并把审计写入
+`cover-revisions/<时间>/`；原 manifest 保持 `completed`。
+
+## Agent 任务文件
+
+| 环节 | 任务文件 | 提案文件 |
+| --- | --- | --- |
+| 纠错 | `correction-task.md` | `correction-proposals.json` |
+| 字词漏错复核 | `correction-audit-task.md` | `correction-audit-proposals.json` |
+| 选题 | `topic-task.md` | `topic-proposals.json` |
+| 标题 | `title-task.md` | `title-proposals.json` |
+| 高光 | `highlight-task.md` | `highlight-proposals.json` |
+| 标题排版 | `title-layout-task.md` | `title-layout-proposals.json` |
+| 老师介绍贴片位置 | `teacher-sticker-task.md` | `teacher-sticker-proposals.json` |
+| 封面方案 | `cover-planning-task.md` | `cover-planning-proposals.json` |
+| 封面生产与视觉质检 | `cover-production-task.md` | `cover-production-state.json` |
+
+所有任务与提案都在 `jobs/<batch-id>/`。必须先 dry-run，再 apply。校验失败时不要自行放宽门槛。
+
+## 重复消息和断点
+
+- 所有群信号都传 `--event-id`。重复消息不会重复推进。
+- 每批同一时间只能有一个执行者；遇到运行锁时等待当前进程，不删除新鲜锁文件。
+- `manifest.json` 决定下一步，不根据群里的旧回复猜阶段。
+- 机器退出或重启后先运行 `reconcile`，再运行 `next`：
+
+```text
+python -m pipeline.workflow reconcile --job <batch-id> --json
+python -m pipeline.workflow next --job <batch-id> --json
+```
+
+## 异常交给 Codex
+
+`resolve-incident` 是 Codex 专用审计恢复命令。Hermes 禁止调用；拿到
+`incident` 后仍按本说明停止并把诊断编号交给 Codex。
+
+`needs_codex` 是硬停止状态。控制器一旦返回该状态，Hermes 必须发送诊断编号并立即结束当前执行，不得继续读取 `pipeline/`、`scripts/` 或测试代码，不得加载或委派 Codex/Claude/其他子智能体，不得自行推断根因，也不得尝试 `retry`、`continue` 或修改批次状态。即使 Codex CLI、API Key 或委派失败，也仍然保持停止，等待老师把诊断交给独立 Codex 会话处理。
+
+外部命令非零退出、产物缺失、飞书回读不一致、未知状态或非预期卡点时，记录脱敏命令并生成诊断包：
+
+```text
+python -m pipeline.workflow incident --job <batch-id> --step <步骤> --message <错误摘要> --command <脱敏命令> --exit-code <退出码> --json
+```
+
+诊断包位于：
+
+```text
+jobs/<batch-id>/incidents/<incident-id>/
+  incident.json
+  handoff.md
+  logs/
+```
+
+标准群回复使用返回的 `replyText`：
+
+> 批次 `<batch-id>` 卡在 `<step>`，流程已停止且未修改脚本。诊断编号 `<incident-id>`，请交给 Codex 处理。
+
+## 标准群回复
+
+- 未找到素材：`当前群没有找到可处理的视频，请先发送视频，再说“开始选题”。`
+- 登记并开始：`已定位素材 <文件名>，素材已登记为批次 <batch-id>，正在转录并生成选题。`
+- 待选题：`批次 <batch-id> 已完成 <数量> 条选题和高光，请老师在飞书选题；完成后发送“选题好了”。`
+- 待字幕：`批次 <batch-id> 已冻结 <数量> 条选题；请真人剪辑精修字幕，完成后发送“字幕精修好了”。`
+- 完成：`批次 <batch-id> 已完成：成片、封面和飞书结果均已回写。`
+
+优先使用控制器返回的 `replyText`，避免文案与真实状态不一致。

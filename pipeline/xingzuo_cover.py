@@ -1,0 +1,825 @@
+# -*- coding: utf-8 -*-
+"""Provider-neutral adapter for the external ``xingzuo-cover`` skill.
+
+The skill owns creative rules and the paid-image runtime.  This module owns
+only the liveclip contract: bounded Agent tasks, immutable production inputs,
+technical finalization, and manifest transitions.
+"""
+from __future__ import annotations
+
+import argparse
+import copy
+import hashlib
+import json
+import os
+import re
+import socket
+import time
+from contextlib import contextmanager
+from pathlib import Path
+
+from PIL import Image
+
+from . import config
+from .core.job import advance_stage, job_dir, read_manifest, update_manifest
+from .core.utils import atomic_write, read_json, write_json
+
+
+CONTRACT_VERSION = 1
+PROVIDER = "xingzuo-cover"
+POLICY = {
+    "provider": PROVIDER,
+    "contractVersion": CONTRACT_VERSION,
+    "enabled": True,
+}
+
+PLANNING_TASK_JSON = "cover-planning-task.json"
+PLANNING_TASK_MD = "cover-planning-task.md"
+PLANNING_PROPOSALS_JSON = "cover-planning-proposals.json"
+CREATIVE_PLAN_JSON = "cover-creative-plan.json"
+PRODUCTION_TASK_JSON = "cover-production-task.json"
+PRODUCTION_TASK_MD = "cover-production-task.md"
+PRODUCTION_STATE_JSON = "cover-production-state.json"
+PRODUCTION_COMPLETE_JSON = "cover-production-complete.json"
+
+LAYOUTS = [
+    "大字压顶", "巨字拆分", "科普问答", "清单风", "测评榜单",
+    "种草推荐", "贴纸拼贴", "深底静谧", "田字压角", "镜像对字",
+]
+MAX_ATTEMPTS = 3
+ROTATION_LOCK_STALE_SECONDS = 10 * 60
+MANAGEMENT_PREFIX = re.compile(r"^D\d+\s*[｜|]\s*")
+INVALID_FILENAME_CHARS = re.compile(r'[<>:"/\\|?*\x00-\x1f]')
+MONTHLY_TOPIC = re.compile(r"(?:座|星座).*(?:\d{1,2}月|[一二三四五六七八九十]{1,3}月|月运|运势)")
+
+
+class XingzuoCoverError(RuntimeError):
+    """The xingzuo-cover task or output contract is invalid."""
+
+
+def _now() -> str:
+    return time.strftime("%Y-%m-%d %H:%M:%S")
+
+
+def _fingerprint(value: object) -> str:
+    raw = json.dumps(value, ensure_ascii=False, sort_keys=True,
+                     separators=(",", ":")).encode("utf-8")
+    return hashlib.sha256(raw).hexdigest()
+
+
+def _sha256(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as stream:
+        for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def _safe_title(value: str, max_length: int = 80) -> str:
+    cleaned = INVALID_FILENAME_CHARS.sub("_", str(value or "")).strip().rstrip(". ")
+    cleaned = re.sub(r"\s+", " ", cleaned)
+    return (cleaned[:max_length].rstrip(". ") or "未命名视频")
+
+
+def _relative_job_path(directory: Path, path: Path) -> str:
+    try:
+        return path.resolve().relative_to(directory.resolve()).as_posix()
+    except ValueError:
+        raise XingzuoCoverError(f"封面产物越出批次目录：{path}") from None
+
+
+def _resolve_job_path(directory: Path, raw: str) -> Path:
+    value = Path(str(raw or ""))
+    resolved = value.resolve() if value.is_absolute() else (directory / value).resolve()
+    try:
+        resolved.relative_to(directory.resolve())
+    except ValueError:
+        raise XingzuoCoverError(f"封面产物越出批次目录：{raw}") from None
+    return resolved
+
+
+def resolve_skill_dir() -> Path:
+    path = config.XINGZUO_COVER_SKILL_DIR
+    if path is None:
+        raise XingzuoCoverError(
+            "未配置 XINGZUO_COVER_SKILL_DIR，且 HERMES_HOME 不可用")
+    path = Path(path).resolve()
+    required = [
+        path / "SKILL.md",
+        path / "references" / "style-templates.md",
+        path / "references" / "liveclip-contract.md",
+        path / "references" / "iphone-source-profile.json",
+        path / "scripts" / "export_provenance_jpeg.py",
+        path / "scripts" / "import_reference_assets.py",
+        path / "scripts" / "liveclip_cover_runtime.py",
+    ]
+    missing = [str(item) for item in required if not item.is_file()]
+    if missing:
+        raise XingzuoCoverError("xingzuo-cover 缺少运行文件：" + "、".join(missing))
+    return path
+
+
+def skill_snapshot(skill_dir: Path | None = None) -> dict:
+    root = skill_dir or resolve_skill_dir()
+    files = [
+        root / "SKILL.md",
+        root / "references" / "style-templates.md",
+        root / "references" / "liveclip-contract.md",
+        root / "references" / "iphone-source-profile.json",
+        root / "scripts" / "export_provenance_jpeg.py",
+        root / "scripts" / "import_reference_assets.py",
+        root / "scripts" / "liveclip_cover_runtime.py",
+    ]
+    values = [{
+        "path": item.relative_to(root).as_posix(),
+        "sha256": _sha256(item),
+        "sizeBytes": item.stat().st_size,
+    } for item in files]
+    return {
+        "provider": PROVIDER,
+        "contractVersion": CONTRACT_VERSION,
+        "root": str(root),
+        "files": values,
+        "fingerprint": _fingerprint(values),
+    }
+
+
+def _rotation_dir() -> Path:
+    if config.XINGZUO_COVER_STATE_DIR is None:
+        raise XingzuoCoverError(
+            "未配置 XINGZUO_COVER_STATE_DIR，且 HERMES_HOME 不可用")
+    return Path(config.XINGZUO_COVER_STATE_DIR).resolve()
+
+
+@contextmanager
+def _rotation_lock(state_dir: Path):
+    state_dir.mkdir(parents=True, exist_ok=True)
+    lock = state_dir / ".layout-rotation.lock"
+    payload = {
+        "pid": os.getpid(), "host": socket.gethostname(),
+        "createdAt": _now(), "epoch": time.time(),
+    }
+    while True:
+        try:
+            fd = os.open(str(lock), os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+            with os.fdopen(fd, "w", encoding="utf-8") as stream:
+                json.dump(payload, stream, ensure_ascii=False)
+            break
+        except FileExistsError:
+            try:
+                existing = read_json(lock)
+                age = time.time() - float(existing.get("epoch", 0))
+            except (OSError, ValueError, TypeError, json.JSONDecodeError):
+                age = ROTATION_LOCK_STALE_SECONDS + 1
+            if age <= ROTATION_LOCK_STALE_SECONDS:
+                raise XingzuoCoverError("封面版式轮换正被另一执行者占用") from None
+            try:
+                lock.unlink()
+            except FileNotFoundError:
+                pass
+    try:
+        yield
+    finally:
+        try:
+            lock.unlink()
+        except FileNotFoundError:
+            pass
+
+
+def _layout_allowed(layout: str, title: str) -> tuple[bool, str]:
+    if layout == "巨字拆分" and MONTHLY_TOPIC.search(title):
+        return False, "星座月运标题禁止巨字拆分"
+    return True, ""
+
+
+def reserve_layouts(batch_id: str, items: list[dict]) -> dict[int, dict]:
+    state_dir = _rotation_dir()
+    state_path = state_dir / "layout-rotation.json"
+    result: dict[int, dict] = {}
+    with _rotation_lock(state_dir):
+        state = read_json(state_path) if state_path.exists() else {
+            "schemaVersion": 1, "nextSequence": 0, "reservations": {},
+        }
+        reservations = state.setdefault("reservations", {})
+        sequence = int(state.get("nextSequence", 0))
+        for item in sorted(items, key=lambda value: int(value["index"])):
+            key = f"{batch_id}:{item['recordId']}"
+            existing = reservations.get(key)
+            if existing:
+                result[int(item["index"])] = copy.deepcopy(existing)
+                continue
+            skipped = []
+            while True:
+                layout = LAYOUTS[sequence % len(LAYOUTS)]
+                allowed, reason = _layout_allowed(layout, str(item.get("title") or ""))
+                current_sequence = sequence
+                sequence += 1
+                if allowed:
+                    break
+                skipped.append({
+                    "sequence": current_sequence, "layout": layout, "reason": reason,
+                })
+            reservation = {
+                "key": key,
+                "sequence": current_sequence,
+                "layout": layout,
+                "skipped": skipped,
+                "reservedAt": _now(),
+            }
+            reservations[key] = reservation
+            result[int(item["index"])] = copy.deepcopy(reservation)
+        state["nextSequence"] = sequence
+        state["updatedAt"] = _now()
+        write_json(state_path, state)
+    return result
+
+
+def _approved_items(batch_id: str) -> tuple[Path, list[dict]]:
+    directory = job_dir(batch_id)
+    path = directory / "subtitle-approved-plan.json"
+    if not path.is_file():
+        raise XingzuoCoverError("缺少 subtitle-approved-plan.json")
+    items = read_json(path)
+    if not isinstance(items, list) or not items:
+        raise XingzuoCoverError("字幕批准计划必须是非空数组")
+    return directory, items
+
+
+def _content_evidence(item: dict) -> str:
+    explicit = str(item.get("approvedContent") or item.get("content") or "").strip()
+    if explicit:
+        return explicit
+    return "\n".join(
+        str(line.get("text") or "").strip()
+        for line in item.get("approvedSubtitles") or []
+        if str(line.get("text") or "").strip()
+    )
+
+
+def _approved_reference_asset(item: dict) -> bool:
+    qa = item.get("qa") if isinstance(item.get("qa"), dict) else {}
+    return (
+        item.get("status") == "approved"
+        and qa.get("referenceReview") == "approved"
+    )
+
+
+def _catalog() -> tuple[Path, dict, dict[str, dict]]:
+    path = (config.ROOT / "素材" / "老师写真照片封面素材" /
+            "封面素材库" / "catalog.json")
+    if not path.is_file():
+        raise XingzuoCoverError(f"缺少封面素材编目：{path}")
+    payload = read_json(path)
+    assets = payload.get("assets") if isinstance(payload, dict) else None
+    if not isinstance(assets, list) or not assets:
+        raise XingzuoCoverError("封面素材 catalog.json 没有 assets")
+    by_id = {str(item.get("assetId") or ""): item for item in assets}
+    if "" in by_id or len(by_id) != len(assets):
+        raise XingzuoCoverError("封面素材 assetId 为空或重复")
+    hashes = [str(item.get("sourceSha256") or "") for item in assets]
+    if "" in hashes or len(set(hashes)) != len(hashes):
+        raise XingzuoCoverError("封面素材 sourceSha256 为空或重复")
+    if not any(_approved_reference_asset(item) for item in assets):
+        raise XingzuoCoverError("封面素材没有已批准的参考图")
+    return path, payload, by_id
+
+
+def _cover_policy(manifest: dict) -> bool:
+    policy = manifest.get("coverPipeline") or {}
+    return (
+        policy.get("enabled") is True
+        and policy.get("provider") == PROVIDER
+        and int(policy.get("contractVersion", 0)) == CONTRACT_VERSION
+    )
+
+
+def prepare_task(batch_id: str) -> dict:
+    manifest = read_manifest(batch_id)
+    if manifest.get("stage") != "rendered":
+        raise XingzuoCoverError(
+            f"封面规划要求 rendered，当前为 {manifest.get('stage')}")
+    if not _cover_policy(manifest):
+        raise XingzuoCoverError("该批次未启用 xingzuo-cover v1")
+    directory, approved = _approved_items(batch_id)
+    skill = skill_snapshot()
+    catalog_path, catalog, catalog_by_id = _catalog()
+    approved_assets = [item for item in catalog["assets"]
+                       if _approved_reference_asset(item)]
+    task_items = []
+    for item in approved:
+        accounts = list(item.get("account") or [])
+        if len(accounts) != 1:
+            raise XingzuoCoverError(
+                f"D{item.get('index')} 必须且只能有一个适用账号")
+        record_id = str(item.get("recordId") or "").strip()
+        if not record_id:
+            raise XingzuoCoverError(f"D{item.get('index')} 缺少 recordId")
+        task_items.append({
+            "index": int(item["index"]),
+            "recordId": record_id,
+            "account": accounts[0],
+            "title": str(item.get("title") or "").strip(),
+            "coreViewpoint": str(item.get("coreViewpoint") or "").strip(),
+            "approvedContent": _content_evidence(item),
+            "auxiliaryAssets": list(item.get("coverAuxiliaryAssets") or []),
+        })
+    reservations = reserve_layouts(batch_id, task_items)
+    for item in task_items:
+        item["layoutReservation"] = reservations[item["index"]]
+    source_fp = _fingerprint({
+        "items": task_items,
+        "skill": skill["fingerprint"],
+        "catalog": _sha256(catalog_path),
+    })
+    task = {
+        "schemaVersion": 1,
+        "batchId": batch_id,
+        "provider": PROVIDER,
+        "contractVersion": CONTRACT_VERSION,
+        "sourceFingerprint": source_fp,
+        "skill": skill,
+        "catalog": {
+            "path": str(catalog_path),
+            "sha256": _sha256(catalog_path),
+            "assetIds": [str(item["assetId"]) for item in approved_assets],
+            "assets": [{
+                key: catalog_by_id[str(item["assetId"])].get(key)
+                for key in (
+                    "assetId", "tier", "outfit", "shot", "expression", "pose",
+                    "moods", "recommendedUses", "preferredTextSide", "accountFit",
+                )
+            } for item in approved_assets],
+        },
+        "instructions": {
+            "authority": "完整读取 skill.root/SKILL.md 及其要求的参考文件",
+            "grounding": "每个画面文案都提供逐字来自标题或批准正文的 sourceQuote",
+            "layout": "必须使用 layoutReservation.layout，不得自行改版式",
+            "photoSelection": (
+                "只从 catalog.assets 选择；按账号、内容气质、姿势和留白匹配，"
+                "可选素材数量足够时同批不得重复"
+            ),
+            "output": "只填写 cover-planning-proposals.json，不生成图片",
+        },
+        "items": task_items,
+        "generatedAt": _now(),
+    }
+    existing_by_index: dict[int, dict] = {}
+    existing_path = directory / PLANNING_PROPOSALS_JSON
+    if existing_path.is_file():
+        existing = read_json(existing_path)
+        if existing.get("sourceFingerprint") == source_fp:
+            existing_by_index = {
+                int(item["index"]): item for item in existing.get("items") or []}
+    proposals = {
+        "schemaVersion": 1,
+        "batchId": batch_id,
+        "provider": PROVIDER,
+        "contractVersion": CONTRACT_VERSION,
+        "sourceFingerprint": source_fp,
+        "skillFingerprint": skill["fingerprint"],
+        "items": [],
+    }
+    for item in task_items:
+        saved = existing_by_index.get(item["index"], {})
+        proposals["items"].append({
+            "index": item["index"],
+            "recordId": item["recordId"],
+            "layout": item["layoutReservation"]["layout"],
+            "mainTitle": saved.get("mainTitle", ""),
+            "mainTitleSourceQuote": saved.get("mainTitleSourceQuote", ""),
+            "subtitle": saved.get("subtitle", ""),
+            "subtitleSourceQuote": saved.get("subtitleSourceQuote", ""),
+            "informationCards": saved.get("informationCards", []),
+            "scene": saved.get("scene", ""),
+            "visualMetaphor": saved.get("visualMetaphor", ""),
+            "photoAssetId": saved.get("photoAssetId", ""),
+            "prompt": saved.get("prompt", ""),
+            "reason": saved.get("reason", ""),
+        })
+    write_json(directory / PLANNING_TASK_JSON, task)
+    write_json(directory / PLANNING_PROPOSALS_JSON, proposals)
+    lines = [
+        f"# 自动封面规划任务｜{batch_id}", "",
+        f"- Skill：`{skill['root']}`", f"- 契约版本：{CONTRACT_VERSION}",
+        f"- 任务指纹：`{source_fp}`", "",
+        "完整读取 Skill 与其要求的版式参考后填写提案。不要调用旧 CP/SH/BG 模板。",
+        "每段封面文案都必须附一段逐字存在于标题或批准正文的 sourceQuote。", "",
+    ]
+    for item in task_items:
+        lines += [
+            f"## D{item['index']}｜{item['title']}", "",
+            f"- recordId：`{item['recordId']}`",
+            f"- 账号：{item['account']}",
+            f"- 固定版式：{item['layoutReservation']['layout']}",
+            f"- 核心观点：{item['coreViewpoint'] or '无'}", "",
+        ]
+    atomic_write(directory / PLANNING_TASK_MD, "\n".join(lines))
+    update_manifest(batch_id, artifacts={
+        "coverPlanningTask": PLANNING_TASK_JSON,
+        "coverPlanningTaskReview": PLANNING_TASK_MD,
+        "coverPlanningProposals": PLANNING_PROPOSALS_JSON,
+    })
+    return task
+
+
+def _validate_quote(quote: str, haystack: str, label: str) -> str:
+    value = str(quote or "").strip()
+    if not value or value not in haystack:
+        raise XingzuoCoverError(f"{label} 的 sourceQuote 必须逐字来自标题或批准正文")
+    return value
+
+
+def _validate_proposals(task: dict, payload: dict) -> list[dict]:
+    for key in ("batchId", "provider", "contractVersion", "sourceFingerprint"):
+        if payload.get(key) != task.get(key):
+            raise XingzuoCoverError(f"封面规划提案 {key} 不匹配")
+    if payload.get("skillFingerprint") != task["skill"]["fingerprint"]:
+        raise XingzuoCoverError("封面规划使用的 Skill 版本与任务不一致")
+    expected = {int(item["index"]): item for item in task["items"]}
+    _, _, assets = _catalog()
+    seen, result = set(), []
+    for raw in payload.get("items") or []:
+        try:
+            index = int(raw["index"])
+        except (KeyError, TypeError, ValueError):
+            raise XingzuoCoverError("封面规划包含无效 index") from None
+        if index in seen or index not in expected:
+            raise XingzuoCoverError(f"封面规划 D{index} 无效或重复")
+        base = expected[index]
+        if str(raw.get("recordId") or "") != base["recordId"]:
+            raise XingzuoCoverError(f"D{index} recordId 不匹配")
+        layout = str(raw.get("layout") or "").strip()
+        if layout != base["layoutReservation"]["layout"]:
+            raise XingzuoCoverError(f"D{index} 必须使用已保留版式 {base['layoutReservation']['layout']}")
+        main = str(raw.get("mainTitle") or "").strip()
+        if not main:
+            raise XingzuoCoverError(f"D{index} 缺少主标题")
+        subtitle = str(raw.get("subtitle") or "").strip()
+        if not subtitle:
+            raise XingzuoCoverError(f"D{index} 缺少副标题")
+        haystack = f"{base['title']}\n{base['coreViewpoint']}\n{base['approvedContent']}"
+        main_quote = _validate_quote(
+            raw.get("mainTitleSourceQuote"), haystack, f"D{index} 主标题")
+        subtitle_quote = _validate_quote(
+            raw.get("subtitleSourceQuote"), haystack, f"D{index} 副标题")
+        cards = raw.get("informationCards")
+        if not isinstance(cards, list) or len(cards) > 6:
+            raise XingzuoCoverError(f"D{index} informationCards 必须是最多6项的数组")
+        normalized_cards = []
+        for number, card in enumerate(cards, 1):
+            if not isinstance(card, dict):
+                raise XingzuoCoverError(f"D{index} 信息卡{number}必须是对象")
+            text = str(card.get("text") or "").strip()
+            if not text:
+                raise XingzuoCoverError(f"D{index} 信息卡{number}缺少文字")
+            normalized_cards.append({
+                "text": text,
+                "sourceQuote": _validate_quote(
+                    card.get("sourceQuote"), haystack, f"D{index} 信息卡{number}"),
+            })
+        asset_id = str(raw.get("photoAssetId") or "").strip()
+        asset = assets.get(asset_id)
+        if not asset or not _approved_reference_asset(asset):
+            raise XingzuoCoverError(
+                f"D{index} photoAssetId 不在已批准参考图目录：{asset_id}")
+        catalog_root = Path(task["catalog"]["path"]).parent
+        master = (catalog_root / str(asset.get("masterPath") or "")).resolve()
+        if not master.is_file() or _sha256(master) != asset.get("sourceSha256"):
+            raise XingzuoCoverError(f"D{index} 照片源文件缺失或哈希不一致：{asset_id}")
+        scene = str(raw.get("scene") or "").strip()
+        metaphor = str(raw.get("visualMetaphor") or "").strip()
+        prompt = str(raw.get("prompt") or "").strip()
+        reason = str(raw.get("reason") or "").strip()
+        if not scene or not metaphor or len(prompt) < 100 or len(reason) < 4:
+            raise XingzuoCoverError(f"D{index} 场景、隐喻、提示词或理由不完整")
+        if main not in prompt or subtitle not in prompt:
+            raise XingzuoCoverError(f"D{index} 提示词必须包含主标题和副标题原文")
+        result.append({
+            "index": index,
+            "recordId": base["recordId"],
+            "account": base["account"],
+            "videoTitle": MANAGEMENT_PREFIX.sub("", base["title"]),
+            "layout": layout,
+            "layoutReservation": copy.deepcopy(base["layoutReservation"]),
+            "mainTitle": main,
+            "mainTitleSourceQuote": main_quote,
+            "subtitle": subtitle,
+            "subtitleSourceQuote": subtitle_quote,
+            "informationCards": normalized_cards,
+            "scene": scene,
+            "visualMetaphor": metaphor,
+            "photoAssetId": asset_id,
+            "sourcePhoto": str(master),
+            "sourcePhotoSha256": asset["sourceSha256"],
+            "auxiliaryAssets": copy.deepcopy(base.get("auxiliaryAssets") or []),
+            "prompt": prompt,
+            "reason": reason,
+        })
+        seen.add(index)
+    missing = sorted(set(expected) - seen)
+    selected_assets = [item["photoAssetId"] for item in result]
+    eligible_count = len(task.get("catalog", {}).get("assetIds") or [])
+    if (len(expected) > 1 and eligible_count >= len(expected)
+            and len(set(selected_assets)) != len(selected_assets)):
+        raise XingzuoCoverError(
+            "已批准参考图数量足够时，同一批次不得重复使用 photoAssetId")
+    if missing:
+        raise XingzuoCoverError("封面规划缺少：" + "、".join(f"D{x}" for x in missing))
+    return sorted(result, key=lambda item: item["index"])
+
+
+def apply_proposals(batch_id: str, *, dry_run: bool = False) -> dict:
+    manifest = read_manifest(batch_id)
+    if manifest.get("stage") != "rendered" or not _cover_policy(manifest):
+        raise XingzuoCoverError("封面方案只能应用到已启用新流程的 rendered 批次")
+    directory = job_dir(batch_id)
+    task_path = directory / PLANNING_TASK_JSON
+    proposal_path = directory / PLANNING_PROPOSALS_JSON
+    if not task_path.is_file() or not proposal_path.is_file():
+        raise XingzuoCoverError("缺少封面规划任务或提案")
+    task = read_json(task_path)
+    items = _validate_proposals(task, read_json(proposal_path))
+    plan = {
+        "schemaVersion": 1,
+        "batchId": batch_id,
+        "provider": PROVIDER,
+        "contractVersion": CONTRACT_VERSION,
+        "sourceFingerprint": task["sourceFingerprint"],
+        "skill": task["skill"],
+        "items": items,
+        "generatedAt": _now(),
+    }
+    plan_fp = _fingerprint(plan)
+    summary = {"batchId": batch_id, "items": len(items),
+               "creativePlanFingerprint": plan_fp, "dryRun": dry_run}
+    production_path = directory / PRODUCTION_TASK_JSON
+    state_path = directory / PRODUCTION_STATE_JSON
+    if production_path.exists():
+        creative_path = directory / CREATIVE_PLAN_JSON
+        if not creative_path.is_file() or not state_path.is_file():
+            raise XingzuoCoverError(
+                "封面生产任务已存在但方案或状态缺失，拒绝覆盖不可变任务")
+        existing_plan = read_json(creative_path)
+        existing_contract = copy.deepcopy(existing_plan)
+        candidate_contract = copy.deepcopy(plan)
+        existing_contract.pop("generatedAt", None)
+        candidate_contract.pop("generatedAt", None)
+        if existing_contract != candidate_contract:
+            raise XingzuoCoverError(
+                "封面生产任务已经冻结；方案变化时不得覆盖或重复付费生成")
+        existing_production = read_json(production_path)
+        existing_state = read_json(state_path)
+        existing_fp = _fingerprint(existing_production)
+        if existing_state.get("productionFingerprint") != existing_fp:
+            raise XingzuoCoverError("既有封面生产状态不属于不可变任务")
+        return {
+            "batchId": batch_id,
+            "items": len(items),
+            "creativePlanFingerprint": existing_production.get(
+                "creativePlanFingerprint", _fingerprint(existing_plan)),
+            "dryRun": dry_run,
+            "reused": True,
+        }
+    if dry_run:
+        return summary
+    production_items = []
+    state_items = []
+    for ordinal, item in enumerate(items, 1):
+        folder = Path("covers") / f"D{item['index']}"
+        upload_name = f"{_safe_title(item['videoTitle'])}+IMG_{ordinal:04d}.JPG"
+        paths = {
+            "outputDir": folder.as_posix(),
+            "masterPath": (folder / "master.png").as_posix(),
+            "uploadPath": (folder / upload_name).as_posix(),
+            "provenancePath": (folder / f"{upload_name}.provenance.json").as_posix(),
+            "visualQaPath": (folder / "visual-qa.json").as_posix(),
+        }
+        production_items.append({**copy.deepcopy(item), **paths})
+        state_items.append({
+            "index": item["index"], "recordId": item["recordId"],
+            "status": "pending", "attempts": [], "finalDecision": "", **paths,
+        })
+    production = {
+        "schemaVersion": 1,
+        "batchId": batch_id,
+        "provider": PROVIDER,
+        "contractVersion": CONTRACT_VERSION,
+        "creativePlanFingerprint": plan_fp,
+        "skill": task["skill"],
+        "runtimeScript": str(Path(task["skill"]["root"]) / "scripts" /
+                             "liveclip_cover_runtime.py"),
+        "requestPolicy": {
+            "maximumSubmissionsPerItem": MAX_ATTEMPTS,
+            "persistTaskIdBeforePolling": True,
+            "timeoutAction": "recover existing task-id; never resubmit",
+            "thirdVisualFailure": "accepted_after_max_attempts",
+            "technicalFailure": "stop without upload",
+        },
+        "items": production_items,
+        "generatedAt": _now(),
+    }
+    production_fp = _fingerprint(production)
+    state = {
+        "schemaVersion": 1,
+        "batchId": batch_id,
+        "provider": PROVIDER,
+        "contractVersion": CONTRACT_VERSION,
+        "productionFingerprint": production_fp,
+        "items": state_items,
+        "updatedAt": _now(),
+    }
+    write_json(directory / CREATIVE_PLAN_JSON, plan)
+    write_json(directory / PRODUCTION_TASK_JSON, production)
+    write_json(directory / PRODUCTION_STATE_JSON, state)
+    lines = [
+        f"# 自动封面生产任务｜{batch_id}", "",
+        f"- Skill：`{task['skill']['root']}`",
+        f"- 生产任务：`{directory / PRODUCTION_TASK_JSON}`",
+        f"- 运行状态：`{directory / PRODUCTION_STATE_JSON}`", "",
+        "完整读取 Skill。逐条使用 runtimeScript 生成或恢复结果，并查看每张成图。",
+        "第1/2次视觉失败时记录原因、改提示词再重试；第3次视觉失败标记",
+        "accepted_after_max_attempts。技术失败不得强制通过。", "",
+    ]
+    for item in production_items:
+        lines += [
+            f"## D{item['index']}｜{item['videoTitle']}", "",
+            f"- recordId：`{item['recordId']}`",
+            f"- 版式：{item['layout']}",
+            f"- 人物素材：{item['photoAssetId']}",
+            f"- 最终 JPG：`{item['uploadPath']}`", "",
+        ]
+    atomic_write(directory / PRODUCTION_TASK_MD, "\n".join(lines))
+    update_manifest(batch_id, artifacts={
+        "coverCreativePlan": CREATIVE_PLAN_JSON,
+        "coverCreativePlanFingerprint": plan_fp,
+        "coverProductionTask": PRODUCTION_TASK_JSON,
+        "coverProductionState": PRODUCTION_STATE_JSON,
+        "coverProductionTaskReview": PRODUCTION_TASK_MD,
+    })
+    return summary
+
+
+def _verify_image(path: Path, label: str) -> tuple[int, int, str]:
+    if not path.is_file() or path.stat().st_size == 0:
+        raise XingzuoCoverError(f"缺少{label}：{path}")
+    try:
+        with Image.open(path) as image:
+            image.verify()
+        with Image.open(path) as image:
+            width, height = image.size
+    except Exception as error:
+        raise XingzuoCoverError(f"{label}无法解码：{path}：{error}") from None
+    if height <= 0 or abs(width / height - 0.75) > 0.002:
+        raise XingzuoCoverError(f"{label}不是3:4：{width}x{height}")
+    return width, height, _sha256(path)
+
+
+def finalize(batch_id: str) -> dict:
+    manifest = read_manifest(batch_id)
+    if manifest.get("stage") not in {"rendered", "cover_generated"}:
+        raise XingzuoCoverError(
+            f"封面终稿要求 rendered/cover_generated，当前为 {manifest.get('stage')}")
+    if not _cover_policy(manifest):
+        raise XingzuoCoverError("该批次未启用 xingzuo-cover v1")
+    directory = job_dir(batch_id)
+    task = read_json(directory / PRODUCTION_TASK_JSON)
+    state = read_json(directory / PRODUCTION_STATE_JSON)
+    if state.get("productionFingerprint") != _fingerprint(task):
+        raise XingzuoCoverError("封面生产状态不属于当前不可变任务")
+    expected = {int(item["index"]): item for item in task.get("items") or []}
+    states = {int(item["index"]): item for item in state.get("items") or []}
+    if set(states) != set(expected):
+        raise XingzuoCoverError("封面生产状态未完整覆盖任务")
+    approved = read_json(directory / "subtitle-approved-plan.json")
+    selected_records = {
+        int(item["index"]): str(item.get("recordId") or "") for item in approved
+    }
+    task_records = {index: item["recordId"] for index, item in expected.items()}
+    if selected_records != task_records:
+        raise XingzuoCoverError("当前选中记录或 recordId 已变化，拒绝封面终稿")
+    completed = []
+    for index in sorted(expected):
+        item, progress = expected[index], states[index]
+        if str(progress.get("recordId") or "") != item["recordId"]:
+            raise XingzuoCoverError(f"D{index} 生产状态 recordId 不匹配")
+        decision = str(progress.get("finalDecision") or "")
+        if decision not in {"passed", "accepted_after_max_attempts"}:
+            raise XingzuoCoverError(f"D{index} 尚未形成可发布的自动质检结论")
+        attempts = progress.get("attempts") or []
+        if not 1 <= len(attempts) <= MAX_ATTEMPTS:
+            raise XingzuoCoverError(f"D{index} 尝试次数必须为1~{MAX_ATTEMPTS}")
+        if decision == "accepted_after_max_attempts" and len(attempts) != MAX_ATTEMPTS:
+            raise XingzuoCoverError(f"D{index} 只有第3次才能带视觉告警强制接受")
+        for number, attempt in enumerate(attempts, 1):
+            if int(attempt.get("attempt", 0)) != number:
+                raise XingzuoCoverError(f"D{index} 第{number}次尝试序号不连续")
+            if not attempt.get("promptSha256") or not attempt.get("outputSha256"):
+                raise XingzuoCoverError(f"D{index} 第{number}次尝试缺少提示词或输出哈希")
+            visual = attempt.get("visualQa") or {}
+            if number < len(attempts):
+                if (attempt.get("status") != "visual_rejected"
+                        or visual.get("decision") != "retry"
+                        or not str(visual.get("reason") or "").strip()):
+                    raise XingzuoCoverError(
+                        f"D{index} 第{number}次并非有理由的视觉失败，不能计入重试")
+            elif (attempt.get("status") != "accepted"
+                  or visual.get("decision") != decision):
+                raise XingzuoCoverError(f"D{index} 最终尝试缺少自动视觉接受记录")
+        master = _resolve_job_path(directory, progress.get("masterPath"))
+        upload = _resolve_job_path(directory, progress.get("uploadPath"))
+        provenance_path = _resolve_job_path(directory, progress.get("provenancePath"))
+        qa_path = _resolve_job_path(directory, progress.get("visualQaPath"))
+        master_size = _verify_image(master, f"D{index} PNG母版")
+        upload_size = _verify_image(upload, f"D{index} JPG发布件")
+        final_attempt = attempts[-1]
+        if final_attempt.get("outputSha256") != master_size[2]:
+            raise XingzuoCoverError(f"D{index} 最终尝试哈希与PNG母版不一致")
+        if not provenance_path.is_file():
+            raise XingzuoCoverError(f"D{index} 缺少 provenance JSON")
+        provenance = read_json(provenance_path)
+        if provenance.get("record_id") != item["recordId"]:
+            raise XingzuoCoverError(f"D{index} provenance record_id 不匹配")
+        if provenance.get("output_sha256") != upload_size[2]:
+            raise XingzuoCoverError(f"D{index} provenance JPG 哈希失效")
+        capture = provenance.get("source_capture") or {}
+        if capture.get("source_file_sha256") != item["sourcePhotoSha256"]:
+            raise XingzuoCoverError(f"D{index} provenance 来源照片哈希不匹配")
+        if capture.get("source_asset_id") != item["photoAssetId"]:
+            raise XingzuoCoverError(f"D{index} provenance assetId 不匹配")
+        if not qa_path.is_file():
+            raise XingzuoCoverError(f"D{index} 缺少 visual-qa.json")
+        qa = read_json(qa_path)
+        if (qa.get("recordId") != item["recordId"]
+                or qa.get("decision") != decision
+                or qa.get("masterSha256") != master_size[2]
+                or qa.get("reviewerRole") != "pipeline-ai"):
+            raise XingzuoCoverError(f"D{index} 自动视觉质检审计不匹配")
+        completed.append({
+            "index": index,
+            "recordId": item["recordId"],
+            "provider": PROVIDER,
+            "layout": item["layout"],
+            "photoAssetId": item["photoAssetId"],
+            "masterPath": _relative_job_path(directory, master),
+            "uploadPath": _relative_job_path(directory, upload),
+            "provenancePath": _relative_job_path(directory, provenance_path),
+            "visualQaPath": _relative_job_path(directory, qa_path),
+            "masterSha256": master_size[2],
+            "uploadSha256": upload_size[2],
+            "attempts": len(attempts),
+            "visualQaDecision": decision,
+            "visualWarnings": list(qa.get("warnings") or []),
+        })
+    report = {
+        "schemaVersion": 1,
+        "batchId": batch_id,
+        "provider": PROVIDER,
+        "contractVersion": CONTRACT_VERSION,
+        "productionFingerprint": state["productionFingerprint"],
+        "completedAt": _now(),
+        "items": completed,
+    }
+    write_json(directory / PRODUCTION_COMPLETE_JSON, report)
+    artifacts = {
+        "coverProductionComplete": PRODUCTION_COMPLETE_JSON,
+        "covers": len(completed),
+        "coverVisualWarnings": sum(
+            item["visualQaDecision"] == "accepted_after_max_attempts"
+            for item in completed),
+    }
+    if manifest.get("stage") == "rendered":
+        advance_stage(batch_id, "cover_generated", artifacts=artifacts)
+    else:
+        update_manifest(batch_id, artifacts=artifacts)
+    return report
+
+
+def main() -> int:
+    config.ensure_utf8_stdout()
+    parser = argparse.ArgumentParser(
+        description="xingzuo-cover 的 liveclip 任务契约与技术终稿校验")
+    sub = parser.add_subparsers(dest="command", required=True)
+    prepare = sub.add_parser("prepare")
+    prepare.add_argument("--job", required=True)
+    apply = sub.add_parser("apply")
+    apply.add_argument("--job", required=True)
+    apply.add_argument("--dry-run", action="store_true")
+    final = sub.add_parser("finalize")
+    final.add_argument("--job", required=True)
+    args = parser.parse_args()
+    try:
+        if args.command == "prepare":
+            result = prepare_task(args.job)
+        elif args.command == "apply":
+            result = apply_proposals(args.job, dry_run=args.dry_run)
+        else:
+            result = finalize(args.job)
+    except Exception as error:
+        print(f"[xingzuo-cover] ERROR: {error}", file=os.sys.stderr)
+        return 1
+    print(json.dumps(result, ensure_ascii=False, indent=2))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

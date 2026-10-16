@@ -1,0 +1,400 @@
+#!/usr/bin/env python
+# -*- coding: utf-8 -*-
+"""本地标题 Agent：为每条语义候选生成唯一正式标题。
+
+标题 Agent 在选题候选完成后运行。它读取每条最终片段和 75 公式库，内部可以
+比较多个公式，但输出契约只允许每条一个标题。完成后才生成 semantic-plan、
+feishu-rows 和完整审阅稿，并把 stage 推进到 planned。
+"""
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import sys
+import time
+from pathlib import Path
+
+from .config import ROOT, ensure_utf8_stdout
+from .core.chinese import contains_emoji, is_simplified_or_protected
+from .core.job import advance_stage, job_dir, read_manifest, update_manifest
+from .core.utils import ms_to_clock, read_json, write_json
+from .topic_agent import (ACCOUNT_FIXED_TAGS, ACCOUNTS, CANDIDATES_JSON,
+                          source_fingerprint)
+from .topics_local import build_feishu_rows, material_type_from_manifest
+
+
+TASK_JSON = "title-task.json"
+TASK_MD = "title-task.md"
+PROPOSALS_JSON = "title-proposals.json"
+PLAN_JSON = "semantic-plan.json"
+FEISHU_ROWS_JSON = "feishu-rows.json"
+REVIEW_MD = "选题审阅稿.md"
+FORMULA_LIBRARY = ROOT / ".claude" / "skills" / "topic" / "dbs-xhs-title.md"
+
+FORMULA_TYPES = (
+    (1, 6, "认知冲突"),
+    (7, 12, "好奇缺口"),
+    (13, 20, "恐惧/损失"),
+    (21, 25, "身份代入"),
+    (26, 32, "数字锚定"),
+    (33, 40, "结果承诺"),
+    (41, 47, "社会证明"),
+    (48, 55, "争议/挑衅"),
+    (56, 60, "场景/条件"),
+    (61, 66, "行动号召"),
+    (67, 71, "权威借力"),
+    (72, 75, "互动/测试"),
+)
+
+
+class TitleProposalError(ValueError):
+    pass
+
+
+def build_publish_tags(candidate: dict) -> list[str]:
+    """Build the exact five ordered hashtags for one single-account topic."""
+    accounts = candidate.get("account") or []
+    if len(accounts) != 1 or accounts[0] not in ACCOUNT_FIXED_TAGS:
+        raise TitleProposalError("每条选题必须且只能有一个有效发布账号")
+    ai_tags = candidate.get("aiTags") or []
+    if len(ai_tags) != 2:
+        raise TitleProposalError("每条选题必须包含两个AI主题Tag")
+    bare_tags = [*ACCOUNT_FIXED_TAGS[accounts[0]], *ai_tags]
+    if len(set(bare_tags)) != 5:
+        raise TitleProposalError("最终五个Tag必须互不重复")
+    return [f"#{tag}" for tag in bare_tags]
+
+
+def formula_type(formula_id: int) -> str:
+    for start, end, name in FORMULA_TYPES:
+        if start <= formula_id <= end:
+            return name
+    raise TitleProposalError(f"公式编号必须为 1~75：{formula_id}")
+
+
+def formula_library_fingerprint(path: Path = FORMULA_LIBRARY) -> str:
+    if not path.exists():
+        raise TitleProposalError(f"找不到标题公式库：{path}")
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def _clip_text(utterances: list, candidate: dict) -> str:
+    start = candidate["startUtteranceIndex"]
+    end = candidate["endUtteranceIndex"]
+    return "".join(row["text"] for row in utterances[start:end + 1])
+
+
+def _content_lines(utterances: list, candidate: dict) -> list[str]:
+    start = candidate["startUtteranceIndex"]
+    end = candidate["endUtteranceIndex"]
+    return [
+        f"[{ms_to_clock(row['start_time'], with_ms=False)}] {row['text']}"
+        for row in utterances[start:end + 1]
+    ]
+
+
+def validate_title_payload(payload: dict, candidates: list, utterances: list, *,
+                           batch_id: str, source_fp: str, formula_fp: str) -> list[dict]:
+    if payload.get("batchId") != batch_id:
+        raise TitleProposalError("batchId 不匹配")
+    if payload.get("sourceFingerprint") != source_fp:
+        raise TitleProposalError("转录指纹不匹配")
+    if payload.get("formulaLibraryFingerprint") != formula_fp:
+        raise TitleProposalError("75公式库在 prepare 后发生变化，请重新 prepare")
+    raw = payload.get("proposals")
+    if not isinstance(raw, list):
+        raise TitleProposalError("proposals 必须是数组")
+    if len(raw) != len(candidates):
+        raise TitleProposalError(
+            f"每条选题必须且只能有一个标题：候选 {len(candidates)}，标题 {len(raw)}")
+
+    by_index = {item["topicIndex"]: item for item in candidates}
+    results = []
+    seen_indexes = set()
+    seen_titles = set()
+    for position, item in enumerate(raw, 1):
+        if not isinstance(item, dict):
+            raise TitleProposalError(f"第 {position} 条标题必须是对象")
+        if "candidates" in item or "alternativeTitles" in item:
+            raise TitleProposalError("标题 Agent 禁止输出多个候选标题")
+        try:
+            topic_index = int(item["topicIndex"])
+            formula_id = int(item["formulaId"])
+        except (KeyError, TypeError, ValueError):
+            raise TitleProposalError(f"第 {position} 条 topicIndex/formulaId 无效") from None
+        if topic_index not in by_index:
+            raise TitleProposalError(f"标题引用不存在的选题 D{topic_index}")
+        if topic_index in seen_indexes:
+            raise TitleProposalError(f"D{topic_index} 出现多个标题")
+        seen_indexes.add(topic_index)
+        title = str(item.get("title") or "").strip()
+        if not title or "\n" in title or "\r" in title:
+            raise TitleProposalError(f"D{topic_index} 标题不能为空或换行")
+        if title.startswith(f"D{topic_index}") or "｜" in title:
+            raise TitleProposalError(f"D{topic_index} 标题只填正文，不要包含编号前缀")
+        if len(title) > 20:
+            raise TitleProposalError(f"D{topic_index} 标题超过20字：{title}")
+        if contains_emoji(title):
+            raise TitleProposalError(f"D{topic_index} 标题不能包含Emoji：{title}")
+        if not is_simplified_or_protected(title):
+            raise TitleProposalError(f"D{topic_index} 标题必须为简体中文")
+        if title in seen_titles:
+            raise TitleProposalError(f"标题重复：{title}")
+        seen_titles.add(title)
+        kind = formula_type(formula_id)
+        evidence = str(item.get("evidence") or "").strip()
+        clip_text = _clip_text(utterances, by_index[topic_index])
+        if len(evidence) < 2 or evidence not in clip_text:
+            raise TitleProposalError(
+                f"D{topic_index} evidence 必须是片段原文中的连续摘录")
+        reason = str(item.get("reason") or "").strip()
+        if len(reason) < 6:
+            raise TitleProposalError(f"D{topic_index} reason 不能为空或过短")
+        if not is_simplified_or_protected(reason):
+            raise TitleProposalError(f"D{topic_index} reason 必须为简体中文")
+        short_title = str(item.get("shortTitle") or "").strip()
+        if not short_title or "\n" in short_title or "\r" in short_title:
+            raise TitleProposalError(f"D{topic_index} 短标题不能为空或换行")
+        if (short_title.startswith(f"D{topic_index}") or "｜" in short_title
+                or len(short_title) > 8):
+            raise TitleProposalError(
+                f"D{topic_index} 短标题必须去掉编号且不超过8字：{short_title}")
+        if contains_emoji(short_title):
+            raise TitleProposalError(
+                f"D{topic_index} 短标题不能包含Emoji：{short_title}")
+        if not is_simplified_or_protected(short_title):
+            raise TitleProposalError(f"D{topic_index} 短标题必须为简体中文")
+        results.append({
+            "topicIndex": topic_index,
+            "title": title,
+            "shortTitle": short_title,
+            "formulaId": formula_id,
+            "formulaType": kind,
+            "evidence": evidence,
+            "reason": reason,
+        })
+    if seen_indexes != set(by_index):
+        missing = sorted(set(by_index) - seen_indexes)
+        raise TitleProposalError(f"以下选题缺少标题：{missing}")
+    return sorted(results, key=lambda item: item["topicIndex"])
+
+
+def prepare_task(batch_id: str) -> dict:
+    manifest = read_manifest(batch_id)
+    if manifest.get("stage") != "topic_candidates":
+        raise SystemExit(
+            f"标题 prepare 要求 stage=topic_candidates，当前为 {manifest.get('stage')}")
+    directory = job_dir(batch_id)
+    source = read_json(directory / "semantic-source.json")
+    utterances = source["result"]["utterances"]
+    source_fp = source_fingerprint(utterances)
+    candidate_payload = read_json(directory / CANDIDATES_JSON)
+    if candidate_payload.get("sourceFingerprint") != source_fp:
+        raise SystemExit("选题候选与当前纠错字幕指纹不一致")
+    candidates = candidate_payload.get("candidates") or []
+    if not candidates:
+        raise SystemExit("topic-candidates.json 没有候选")
+    formula_fp = formula_library_fingerprint()
+    items = []
+    for candidate in candidates:
+        items.append({
+            **candidate,
+            "content": _content_lines(utterances, candidate),
+        })
+    task = {
+        "version": 1,
+        "batchId": batch_id,
+        "sourceFingerprint": source_fp,
+        "formulaLibraryPath": str(FORMULA_LIBRARY.relative_to(ROOT)).replace("\\", "/"),
+        "formulaLibraryFingerprint": formula_fp,
+        "topicCount": len(candidates),
+        "policy": {
+            "output": "每条选题只输出一个最终标题和一个8字内短标题",
+            "formula": "内部匹配多个公式后只提交最合适的一个；必须标注 1~75 的公式编号",
+            "quality": [
+                "标题不超过20字（含标点）",
+                "标题必须能由片段原文支持，不虚构数字、结果或身份",
+                "保留悬念、扩大话题、击中真实痛点，至少具备两项张力",
+                "标题正文不带 D 编号，编号由程序统一添加",
+                "标题和短标题均不得包含Emoji",
+                "短标题根据最终标题提炼，正文不超过8字且不带D编号",
+            ],
+        },
+        "items": items,
+    }
+    write_json(directory / TASK_JSON, task)
+    write_json(directory / PROPOSALS_JSON, {
+        "version": 1,
+        "batchId": batch_id,
+        "sourceFingerprint": source_fp,
+        "formulaLibraryFingerprint": formula_fp,
+        "proposals": [],
+    })
+    lines = [
+        f"# 本地标题任务：{batch_id}", "",
+        f"- 选题：{len(candidates)} 条", "- 每条只提交一个最终标题，不输出备选。",
+        "- 同时提交一个根据标题提炼的短标题，短标题≤8字。",
+        "- 标题与短标题均禁止Emoji；标题必须匹配75公式之一并提供原文证据。", "",
+    ]
+    for item in items:
+        lines += [
+            f"## D{item['topicIndex']}｜{item['coreViewpoint']}",
+            f"- 账号：{'、'.join(item['account'])}",
+            f"- AI主题Tag：{' '.join('#' + tag for tag in item['aiTags'])}",
+            f"- 时长：{item['durationMs'] / 1000:.1f} 秒",
+            f"- 入选理由：{item['selectionReason']}", "",
+            *item["content"], "",
+        ]
+    lines += ["# 75公式库", "", FORMULA_LIBRARY.read_text(encoding="utf-8")]
+    (directory / TASK_MD).write_text("\n".join(lines) + "\n", encoding="utf-8")
+    update_manifest(batch_id, artifacts={
+        "titleTask": TASK_JSON,
+        "titleTaskReview": TASK_MD,
+        "titleProposals": PROPOSALS_JSON,
+        "titleFormulaLibraryFingerprint": formula_fp,
+    })
+    return task
+
+
+def _final_plan(candidates: list, titles: list) -> list[dict]:
+    title_by_index = {item["topicIndex"]: item for item in titles}
+    plan = []
+    for candidate in candidates:
+        index = candidate["topicIndex"]
+        title = title_by_index[index]
+        publish_tags = build_publish_tags(candidate)
+        video_description = f"{title['title']}\n{' '.join(publish_tags)}"
+        plan.append({
+            "index": index,
+            "title": f"D{index}｜{title['title']}",
+            "titleLines": [title["title"]],
+            "shortTitle": title["shortTitle"],
+            "videoDescription": video_description,
+            "publishTags": publish_tags,
+            "coreViewpoint": candidate["coreViewpoint"],
+            "account": candidate["account"],
+            "keywords": candidate["keywords"],
+            "startUtteranceIndex": candidate["startUtteranceIndex"],
+            "endUtteranceIndex": candidate["endUtteranceIndex"],
+            "hook": candidate.get("hook"),
+            "selectionAudit": {
+                "openingReason": candidate["openingReason"],
+                "closingReason": candidate["closingReason"],
+                "completenessReason": candidate["completenessReason"],
+                "selectionReason": candidate["selectionReason"],
+            },
+            "titleAudit": {
+                "formulaId": title["formulaId"],
+                "formulaType": title["formulaType"],
+                "evidence": title["evidence"],
+                "reason": title["reason"],
+            },
+        })
+    return plan
+
+
+def _write_final_review(batch_id: str, plan: list, utterances: list) -> None:
+    lines = [f"# 完整选题审阅稿：{batch_id}", "", f"完整选题：{len(plan)} 条"]
+    for item in plan:
+        start, end = item["startUtteranceIndex"], item["endUtteranceIndex"]
+        title_audit = item["titleAudit"]
+        lines += [
+            "", f"## {item['title']}",
+            f"- 核心观点：{item['coreViewpoint']}",
+            f"- 账号：{'、'.join(item['account'])}",
+            f"- 短标题：{item['shortTitle']}",
+            f"- 视频描述：{item['videoDescription'].replace(chr(10), ' / ')}",
+            f"- 范围：U{start:04d}-U{end:04d}",
+            f"- 时间：{ms_to_clock(utterances[start]['start_time'], with_ms=False)} - "
+            f"{ms_to_clock(utterances[end]['end_time'], with_ms=False)}",
+            f"- 标题公式：#{title_audit['formulaId']} {title_audit['formulaType']}",
+            f"- 标题依据：{title_audit['reason']}", "",
+            *_content_lines(utterances, {
+                "startUtteranceIndex": start,
+                "endUtteranceIndex": end,
+            }),
+        ]
+    (job_dir(batch_id) / REVIEW_MD).write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+
+def apply_proposals(batch_id: str, proposals_path: str | None = None,
+                    dry_run: bool = False) -> dict:
+    manifest = read_manifest(batch_id)
+    if manifest.get("stage") != "topic_candidates":
+        raise SystemExit(
+            f"标题 apply 要求 stage=topic_candidates，当前为 {manifest.get('stage')}")
+    directory = job_dir(batch_id)
+    source = read_json(directory / "semantic-source.json")
+    utterances = source["result"]["utterances"]
+    source_fp = source_fingerprint(utterances)
+    candidate_payload = read_json(directory / CANDIDATES_JSON)
+    if candidate_payload.get("sourceFingerprint") != source_fp:
+        raise SystemExit("选题候选对应的字幕版本已变化，请重新执行 topic_agent prepare/apply")
+    candidates = candidate_payload.get("candidates") or []
+    formula_fp = formula_library_fingerprint()
+    payload = read_json(proposals_path or str(directory / PROPOSALS_JSON))
+    try:
+        titles = validate_title_payload(
+            payload, candidates, utterances, batch_id=batch_id,
+            source_fp=source_fp, formula_fp=formula_fp)
+    except TitleProposalError as ex:
+        raise SystemExit(f"标题提案校验失败，未写入任何结果：{ex}") from None
+    plan = _final_plan(candidates, titles)
+    report = {
+        "batchId": batch_id,
+        "sourceFingerprint": source_fp,
+        "formulaLibraryFingerprint": formula_fp,
+        "topicCount": len(candidates),
+        "titleCount": len(titles),
+        "titles": titles,
+    }
+    if dry_run:
+        return report
+    manifest = read_manifest(batch_id)
+    material_type = material_type_from_manifest(manifest)
+    rows = build_feishu_rows(
+        plan, utterances, manifest.get("sourcePath", ""),
+        material_type)
+    write_json(directory / PLAN_JSON, plan)
+    write_json(directory / FEISHU_ROWS_JSON, {"batchId": batch_id, "rows": rows})
+    _write_final_review(batch_id, plan, utterances)
+    advance_stage(batch_id, "planned", artifacts={
+        "plan": PLAN_JSON,
+        "feishuRows": FEISHU_ROWS_JSON,
+        "reviewDoc": REVIEW_MD,
+        "topics": len(plan),
+        "titles": len(titles),
+        "topicMethod": "local_semantic_agent",
+        "titleMethod": "local_formula_agent_single_best",
+    })
+    return report
+
+
+def main() -> int:
+    ensure_utf8_stdout()
+    parser = argparse.ArgumentParser(description="本地标题 Agent 任务与校验器")
+    sub = parser.add_subparsers(dest="command", required=True)
+    prepare = sub.add_parser("prepare")
+    prepare.add_argument("--job", required=True)
+    apply_cmd = sub.add_parser("apply")
+    apply_cmd.add_argument("--job", required=True)
+    apply_cmd.add_argument("--proposals", default=None)
+    apply_cmd.add_argument("--dry-run", action="store_true")
+    args = parser.parse_args()
+    if args.command == "prepare":
+        task = prepare_task(args.job)
+        print(f"[标题准备完成] {task['topicCount']} 条，每条只输出一个标题")
+        print(f"                 任务 → {job_dir(args.job) / TASK_MD}")
+        print(f"                 提案 → {job_dir(args.job) / PROPOSALS_JSON}")
+        return 0
+    report = apply_proposals(args.job, args.proposals, args.dry_run)
+    label = "校验通过" if args.dry_run else "标题完成"
+    print(f"[{label}] {report['titleCount']}/{report['topicCount']} 条唯一标题")
+    if not args.dry_run:
+        print(f"           完整飞书行 → {job_dir(args.job) / FEISHU_ROWS_JSON}")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

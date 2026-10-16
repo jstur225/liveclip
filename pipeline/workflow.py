@@ -1,0 +1,1517 @@
+# -*- coding: utf-8 -*-
+"""Stable, resumable controller used by an external Hermes executor.
+
+This module does not listen to Feishu and does not run a daemon.  It emits one
+bounded action at a time; the caller executes it and calls ``next`` again.
+"""
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import os
+import shlex
+import shutil
+import socket
+import sys
+import time
+import uuid
+from contextlib import contextmanager
+from pathlib import Path
+
+from . import config
+from .config import ROOT, ensure_utf8_stdout, feishu_configured
+from .core.job import (JobStateError, advance_stage, create_job, job_dir,
+                       read_manifest, update_manifest)
+from .core.utils import read_json, write_json
+
+SCHEMA_VERSION = 1
+LOCK_STALE_SECONDS = 2 * 60 * 60
+ACTIONS = {"command", "agent_task", "wait_human", "complete", "incident"}
+MATERIAL_TYPES = ("现场素材", "口播素材", "直播素材")
+STATE_LABELS = {
+    "ingested": "素材已登记", "transcribing": "转录中", "correcting": "纠错中",
+    "selecting_topics": "选题中", "writing_titles": "标题生成中",
+    "pushing_feishu": "推送飞书中", "selecting_highlights": "高光审核中",
+    "waiting_topic_review": "等待老师选题",
+    "waiting_subtitle_edit": "等待真人剪辑精修字幕",
+    "validating_subtitles": "终稿校验中", "laying_out_titles": "标题排版中",
+    "detecting_pauses": "无语音停顿检测中",
+    "planning_teacher_stickers": "老师介绍贴片布局中",
+    "rendering": "视频渲染中", "cover_pipeline_paused": "视频已完成·封面暂停",
+    "planning_covers": "封面方案生成中", "selecting_covers": "封面模板选择中",
+    "generating_covers": "封面生成中", "writing_back": "结果回写中",
+    "completed": "已完成", "paused": "已停止", "needs_codex": "需 Codex 处理",
+}
+
+CLOUD_PROGRESS_BY_STATE = {
+    "waiting_topic_review": "待老师选题",
+    "waiting_subtitle_edit": "待真人剪辑审字幕",
+    "validating_subtitles": "终稿校验中",
+    "laying_out_titles": "标题排版中",
+    "detecting_pauses": "视频渲染中",
+    "planning_teacher_stickers": "视频渲染中",
+    "rendering": "视频渲染中",
+    "cover_pipeline_paused": "视频已完成·封面暂停",
+    "planning_covers": "封面生成中",
+    "selecting_covers": "封面生成中",
+    "generating_covers": "封面生成中",
+    "writing_back": "结果回写中",
+    "completed": "已完成",
+    "needs_codex": "需人工处理",
+}
+
+
+class WorkflowError(RuntimeError):
+    pass
+
+
+class WorkflowLocked(WorkflowError):
+    pass
+
+
+def _now() -> str:
+    return time.strftime("%Y-%m-%d %H:%M:%S")
+
+
+def _orchestration(manifest: dict) -> dict:
+    value = dict(manifest.get("orchestration") or {})
+    value.setdefault("version", SCHEMA_VERSION)
+    value.setdefault("runId", uuid.uuid4().hex)
+    value.setdefault("state", "ingested")
+    value.setdefault("pausedFrom", None)
+    value.setdefault("origin", {})
+    value.setdefault("processedEventIds", [])
+    value.setdefault("processedEvents", [])
+    value.setdefault("acceptedSignals", {})
+    value.setdefault("selectedIndexes", [])
+    value.setdefault("lastAction", None)
+    value.setdefault("incidentId", None)
+    value.setdefault("updatedAt", _now())
+    return value
+
+
+def _feishu_record_batch_id(batch_id: str, orchestration: dict) -> str:
+    """Return the batch key that owns the pinned Feishu record rows."""
+    retest = orchestration.get("retest") or {}
+    if retest.get("active") and retest.get("sourceBatchId"):
+        return str(retest["sourceBatchId"])
+    return batch_id
+
+
+def _record_event(orchestration: dict, event: str, event_id: str,
+                  outcome: str, state_before: str) -> None:
+    """Keep a bounded, human-readable signal ledger in addition to ID dedupe."""
+    if event_id:
+        orchestration["processedEventIds"] = (
+            orchestration["processedEventIds"] + [event_id])[-500:]
+    orchestration["processedEvents"] = (orchestration["processedEvents"] + [{
+        "event": event,
+        "eventId": event_id or None,
+        "outcome": outcome,
+        "stateBefore": state_before,
+        "stateAfter": orchestration["state"],
+        "at": _now(),
+    }])[-500:]
+
+
+def _resume_after_signal(batch_id: str, orchestration: dict, step: str,
+                         reply: str, **extra) -> dict:
+    """Return the action appropriate for the current state without advancing it."""
+    state = orchestration["state"]
+    if state == "needs_codex":
+        result = _incident_result(batch_id, orchestration.get("incidentId"), step)
+        result.update(extra)
+        return result
+    if state == "completed":
+        return _result("complete", batch_id, state, step, reply, **extra)
+    waiting_for = {
+        "waiting_topic_review": "teacher",
+        "waiting_subtitle_edit": "human_editor",
+        "cover_pipeline_paused": "controller",
+        "selecting_covers": "controller",
+        "paused": "controller",
+    }.get(state)
+    if waiting_for:
+        return _result("wait_human", batch_id, state, step, reply,
+                       waitingFor=waiting_for, **extra)
+    return _result(
+        "command", batch_id, state, step, reply,
+        command={"argv": [sys.executable, "-m", "pipeline.workflow", "next",
+                          "--job", batch_id, "--json"]},
+        **extra,
+    )
+
+
+def _ignore_signal(batch_id: str, orchestration: dict, event: str,
+                   event_id: str, reason: str, state_before: str) -> dict:
+    _record_event(orchestration, event, event_id, "ignored", state_before)
+    _save(batch_id, orchestration)
+    return _result(
+        "wait_human", batch_id, orchestration["state"], "signal_ignored",
+        f"批次 {batch_id} {reason}；信号已忽略，未改变流程状态。",
+        ignored=True,
+        event=event,
+        waitingFor={
+            "waiting_topic_review": "teacher",
+            "waiting_subtitle_edit": "human_editor",
+            "paused": "controller",
+            "needs_codex": "codex",
+        }.get(orchestration["state"]),
+    )
+
+
+def _save(batch_id: str, orchestration: dict, **kwargs) -> dict:
+    orchestration["updatedAt"] = _now()
+    return update_manifest(batch_id, orchestration=orchestration, **kwargs)
+
+
+@contextmanager
+def workflow_lock(batch_id: str):
+    """Cross-process lock with bounded stale-lock recovery."""
+    directory = job_dir(batch_id)
+    directory.mkdir(parents=True, exist_ok=True)
+    path = directory / ".workflow.lock"
+    payload = {
+        "pid": os.getpid(), "host": socket.gethostname(), "createdAt": _now(),
+        "epoch": time.time(),
+    }
+    for attempt in range(2):
+        try:
+            fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+            with os.fdopen(fd, "w", encoding="utf-8") as handle:
+                json.dump(payload, handle, ensure_ascii=False)
+            break
+        except FileExistsError:
+            try:
+                existing = read_json(path)
+                stale = time.time() - float(existing.get("epoch", 0)) > LOCK_STALE_SECONDS
+            except Exception:
+                stale = time.time() - path.stat().st_mtime > LOCK_STALE_SECONDS
+            if stale and attempt == 0:
+                path.unlink(missing_ok=True)
+                continue
+            raise WorkflowLocked(f"批次 {batch_id} 正由另一进程执行")
+    try:
+        yield
+    finally:
+        try:
+            current = read_json(path)
+            if int(current.get("pid", -1)) == os.getpid():
+                path.unlink(missing_ok=True)
+        except FileNotFoundError:
+            pass
+
+
+def _source_fingerprint(path: Path) -> dict:
+    if path.is_file():
+        digest = hashlib.sha256()
+        with path.open("rb") as handle:
+            for chunk in iter(lambda: handle.read(1024 * 1024), b""):
+                digest.update(chunk)
+        return {"kind": "file", "sizeBytes": path.stat().st_size,
+                "sha256": digest.hexdigest()}
+    files = sorted(p for p in path.rglob("*") if p.is_file())
+    digest = hashlib.sha256()
+    for item in files:
+        relative = item.relative_to(path).as_posix()
+        digest.update(relative.encode("utf-8"))
+        digest.update(str(item.stat().st_size).encode("ascii"))
+    return {"kind": "directory", "files": len(files), "sha256": digest.hexdigest()}
+
+
+def _normalize_origin(value: dict) -> dict:
+    """Normalize optional material metadata while preserving transport fields."""
+    result = dict(value)
+    declared = str(result.get("materialType") or "").strip().replace("|", "｜")
+    searchable = "\n".join(str(result.get(key) or "") for key in (
+        "instructionText", "remark", "note", "raw"))
+    inferred = [name for name in MATERIAL_TYPES if name in searchable]
+    category = next((name for name in MATERIAL_TYPES
+                     if declared == name or declared.startswith(f"{name}｜")), "")
+    if declared and not category:
+        raise WorkflowError(
+            f"素材类型必须以{'、'.join(MATERIAL_TYPES)}之一开头，实际为：{declared}")
+    if not declared and len(inferred) == 1:
+        category = inferred[0]
+        declared = category
+    elif not declared and len(inferred) > 1:
+        raise WorkflowError(f"素材说明同时包含多个类型：{'、'.join(inferred)}")
+
+    # Fold the short-lived split-field format into the one canonical value.
+    legacy_note = str(result.pop("materialNote", "") or "").strip()
+    if declared and declared == category and legacy_note:
+        suffix = legacy_note
+        for ending in (f"的{category}", category):
+            if suffix.endswith(ending):
+                suffix = suffix[:-len(ending)].rstrip("的 ：:｜|")
+                break
+        if suffix:
+            declared = f"{category}｜{suffix}"
+    if declared:
+        result["materialType"] = declared
+    instruction_text = str(result.get("instructionText") or "").strip()
+    if instruction_text and not declared:
+        raise WorkflowError(
+            "下载/跑选题指令缺少可识别的素材类型；请明确现场素材、口播素材或直播素材")
+    return result
+
+
+def _parse_origin(raw: str) -> dict:
+    """Accept inline JSON or a JSON metadata-file path from the executor."""
+    if not raw:
+        return {}
+    try:
+        value = json.loads(raw)
+        return _normalize_origin(value if isinstance(value, dict) else {"raw": raw})
+    except json.JSONDecodeError:
+        try:
+            origin_path = Path(raw).expanduser().resolve()
+            if origin_path.is_file():
+                value = read_json(origin_path)
+                if not isinstance(value, dict):
+                    raise WorkflowError(f"素材元数据必须是 JSON 对象：{origin_path}")
+                return _normalize_origin(value)
+        except OSError:
+            pass
+        return _normalize_origin({"raw": raw})
+
+
+def _result(action: str, batch_id: str, state: str, step: str,
+            reply: str, **extra) -> dict:
+    if action not in ACTIONS:
+        raise AssertionError(action)
+    return {
+        "schemaVersion": SCHEMA_VERSION, "ok": action != "incident",
+        "action": action, "batchId": batch_id, "state": state,
+        "stateLabel": STATE_LABELS.get(state, state), "step": step,
+        "replyText": reply, **extra,
+    }
+
+
+def _command(batch_id: str, state: str, step: str, argv: list[str], reply: str = "") -> dict:
+    return _result("command", batch_id, state, step, reply,
+                   command={"argv": argv, "display": shlex.join(argv)},
+                   postSuccessCommand={"argv": [sys.executable, "-m", "pipeline.workflow",
+                                                "reconcile", "--job", batch_id, "--json"]})
+
+
+def _agent(batch_id: str, state: str, step: str, module: str,
+           task: str, proposals: str, reply: str = "") -> dict:
+    directory = job_dir(batch_id)
+    return _result(
+        "agent_task", batch_id, state, step, reply,
+        prepareCommand={"argv": [sys.executable, "-m", module, "prepare", "--job", batch_id]},
+        taskFile=str(directory / task), proposalFile=str(directory / proposals),
+        dryRunCommand={"argv": [sys.executable, "-m", module, "apply", "--job", batch_id,
+                                "--dry-run"]},
+        applyCommand={"argv": [sys.executable, "-m", module, "apply", "--job", batch_id]},
+        postSuccessCommand={"argv": [sys.executable, "-m", "pipeline.workflow",
+                                     "reconcile", "--job", batch_id, "--json"]},
+    )
+
+
+def ingest(source: str, origin: str = "") -> dict:
+    path = Path(source).expanduser().resolve()
+    if not path.exists():
+        raise WorkflowError(f"素材路径不存在：{path}")
+    if path.is_dir() and not any(p.is_file() for p in path.rglob("*")):
+        raise WorkflowError(f"素材目录为空：{path}")
+    parsed_origin = _parse_origin(origin)
+    manifest = create_job(str(path))
+    batch_id = manifest["batchId"]
+    orchestration = _orchestration(manifest)
+    orchestration.update({
+        "state": "transcribing", "origin": parsed_origin,
+        "sourceFingerprint": _source_fingerprint(path),
+    })
+    from .xingzuo_cover import POLICY as cover_policy
+    _save(batch_id, orchestration, cover_pipeline=cover_policy)
+    return _result(
+        "command", batch_id, "transcribing", "ingest",
+        f"素材已登记，批次 {batch_id}，开始执行转录。",
+        command={"argv": [sys.executable, "-m", "pipeline.transcribe", str(path),
+                          "--job", batch_id]},
+        postSuccessCommand={"argv": [sys.executable, "-m", "pipeline.workflow",
+                                     "reconcile", "--job", batch_id, "--json"]},
+    )
+
+
+def _set_action(batch_id: str, orchestration: dict, state: str, action: dict) -> dict:
+    orchestration["state"] = state
+    orchestration["lastAction"] = {
+        "action": action["action"], "step": action["step"], "at": _now(),
+    }
+    _save(batch_id, orchestration)
+    action["state"] = state
+    action["stateLabel"] = STATE_LABELS[state]
+    return action
+
+
+def _require_real_source(manifest: dict) -> Path:
+    raw = str(manifest.get("sourcePath") or "").strip()
+    if not raw or raw.startswith("feishu-legacy:"):
+        raise WorkflowError(
+            "legacy 镜像没有真实源视频路径；请先确认素材并写回 manifest.sourcePath")
+    source = Path(raw).expanduser().resolve()
+    if not source.is_file():
+        raise WorkflowError(f"源视频路径不存在或不是文件：{source}")
+    return source
+
+
+def next_action(batch_id: str) -> dict:
+    with workflow_lock(batch_id):
+        manifest = read_manifest(batch_id)
+        orchestration = _orchestration(manifest)
+        state = orchestration["state"]
+        if state == "paused":
+            return _result("wait_human", batch_id, state, "paused",
+                           f"批次 {batch_id} 已停止，发送“继续”后从断点恢复。",
+                           waitingFor="controller")
+        if state == "needs_codex":
+            return _incident_result(batch_id, orchestration.get("incidentId"))
+        stage = manifest.get("stage", "created")
+        directory = job_dir(batch_id)
+
+        if stage == "created":
+            action = _command(batch_id, "transcribing", "transcribe", [
+                sys.executable, "-m", "pipeline.transcribe", manifest["sourcePath"],
+                "--job", batch_id])
+            return _set_action(batch_id, orchestration, "transcribing", action)
+        if stage == "transcribed":
+            action = _agent(batch_id, "correcting", "correct", "pipeline.correct_agent",
+                            "correction-task.md", "correction-proposals.json")
+            return _set_action(batch_id, orchestration, "correcting", action)
+        if stage in {"corrected", "sanitized"} and not (
+                directory / "correction-audit-report.json").exists():
+            action = _agent(
+                batch_id, "correcting", "correction_audit",
+                "pipeline.correction_audit_agent",
+                "correction-audit-task.md", "correction-audit-proposals.json")
+            return _set_action(batch_id, orchestration, "correcting", action)
+        if stage in {"corrected", "sanitized"}:
+            action = _agent(batch_id, "selecting_topics", "topics", "pipeline.topic_agent",
+                            "topic-task.md", "topic-proposals.json")
+            return _set_action(batch_id, orchestration, "selecting_topics", action)
+        if stage == "topic_candidates":
+            action = _agent(batch_id, "writing_titles", "titles", "pipeline.title_agent",
+                            "title-task.md", "title-proposals.json")
+            return _set_action(batch_id, orchestration, "writing_titles", action)
+        if stage == "planned":
+            action = _command(batch_id, "pushing_feishu", "push_feishu", [
+                sys.executable, "-m", "pipeline.feishu_sync", "push", "--job", batch_id])
+            return _set_action(batch_id, orchestration, "pushing_feishu", action)
+        active_retest = (orchestration.get("retest") or {}).get("active")
+        if (stage == "awaiting_selection" and not active_retest
+                and not (directory / "highlight-selection-audit.json").exists()):
+            action = _agent(batch_id, "selecting_highlights", "highlights",
+                            "pipeline.highlight_agent", "highlight-task.md",
+                            "highlight-proposals.json")
+            return _set_action(batch_id, orchestration, "selecting_highlights", action)
+        if stage == "awaiting_selection" and not orchestration.get("selectedIndexes"):
+            orchestration["state"] = "waiting_topic_review"
+            _save(batch_id, orchestration)
+            count = int((manifest.get("artifacts") or {}).get("topics", 0))
+            return _result(
+                "wait_human", batch_id, "waiting_topic_review", "teacher_selection",
+                f"批次 {batch_id} 已完成 {count} 条选题和高光，请老师在飞书选题；完成后发送“选题好了”。",
+                waitingFor="teacher", feishuUrl=_feishu_url(),
+                syncCommand={"argv": [sys.executable, "-m", "pipeline.workflow",
+                                      "reconcile", "--job", batch_id, "--json"]})
+        if stage in {"awaiting_selection", "selected"}:
+            if orchestration.get("state") == "waiting_subtitle_edit":
+                return _result(
+                    "wait_human", batch_id, "waiting_subtitle_edit", "subtitle_edit",
+                    f"批次 {batch_id} 已冻结 {len(orchestration['selectedIndexes'])} 条选题，等待真人剪辑精修字幕。",
+                    waitingFor="human_editor",
+                    syncCommand={"argv": [sys.executable, "-m", "pipeline.workflow",
+                                          "reconcile", "--job", batch_id, "--json"]})
+            if orchestration.get("state") != "validating_subtitles":
+                raise WorkflowError("选题已冻结，但尚未收到“字幕精修好了”信号")
+            _require_real_source(manifest)
+            from .speech_activity import artifact_is_current
+            if not artifact_is_current(batch_id, manifest):
+                action = _command(batch_id, "validating_subtitles", "speech_activity", [
+                    sys.executable, "-m", "pipeline.speech_activity", "--job", batch_id],
+                    f"批次 {batch_id} 正在字幕批准前检测无语音区间；此步骤不生成成片。")
+                return _set_action(
+                    batch_id, orchestration, "validating_subtitles", action)
+            action = _command(batch_id, "validating_subtitles", "subtitle_readback", [
+                sys.executable, "-m", "pipeline.subtitle_reader", "--job", batch_id,
+                "--selected-only"])
+            return _set_action(batch_id, orchestration, "validating_subtitles", action)
+        if stage == "subtitle_approved":
+            _require_real_source(manifest)
+            action = _agent(batch_id, "laying_out_titles", "title_layout",
+                            "pipeline.title_layout", "title-layout-task.md",
+                            "title-layout-proposals.json")
+            return _set_action(batch_id, orchestration, "laying_out_titles", action)
+        if stage == "layout_ready":
+            _require_real_source(manifest)
+            from .speech_activity import artifact_is_current
+            if not artifact_is_current(batch_id, manifest):
+                action = _command(batch_id, "detecting_pauses", "speech_activity", [
+                    sys.executable, "-m", "pipeline.speech_activity", "--job", batch_id],
+                    f"批次 {batch_id} 正在检测超过1秒的无语音停顿；此步骤不生成成片。")
+                return _set_action(
+                    batch_id, orchestration, "detecting_pauses", action)
+            from .teacher_sticker import artifact_is_current as sticker_layout_is_current
+            if not sticker_layout_is_current(batch_id, manifest):
+                action = _agent(
+                    batch_id, "planning_teacher_stickers", "teacher_sticker_layout",
+                    "pipeline.teacher_sticker", "teacher-sticker-task.md",
+                    "teacher-sticker-proposals.json",
+                    f"批次 {batch_id} 正在根据代表帧判断人物位置，并生成反侧固定贴片布局。")
+                return _set_action(
+                    batch_id, orchestration, "planning_teacher_stickers", action)
+            orchestration["state"] = "rendering"
+            _save(batch_id, orchestration)
+            action = _command(batch_id, "rendering", "render_full", [
+                sys.executable, "-m", "pipeline.render", "--job", batch_id,
+                "--workflow-full", "--run-id", orchestration["runId"]])
+            return action
+        retest = orchestration.get("retest") or {}
+        if (stage == "rendered" and retest.get("active")
+                and retest.get("mode") == "video_only"):
+            indexes = [int(value) for value in retest.get("indexes") or []]
+            if not indexes:
+                raise WorkflowError("单条重测缺少锁定序号")
+            if feishu_configured():
+                from .feishu_sync import update_production_progress
+                update_production_progress(
+                    _feishu_record_batch_id(batch_id, orchestration),
+                    "已完成", "单条成片重测完成，沿用原封面", indexes)
+            retest["active"] = False
+            retest["completedAt"] = _now()
+            orchestration["retest"] = retest
+            orchestration["state"] = "completed"
+            update_manifest(batch_id, stage="completed", status="ok", error=None,
+                            artifacts={"videoRetestCompletedAt": retest["completedAt"]},
+                            orchestration=orchestration)
+            audit_path = directory / "active-retest.json"
+            if audit_path.exists():
+                audit = read_json(audit_path)
+                audit.update({"completedAt": retest["completedAt"], "completed": True})
+                write_json(audit_path, audit)
+            return _result(
+                "complete", batch_id, "completed", "video_retest_complete",
+                f"批次 {batch_id} 的 D{indexes[0]} 单条成片重测已完成并回写路径；原封面保持不变。",
+                indexes=indexes, feishuUrl=_feishu_url())
+        cover_policy = manifest.get("coverPipeline") or {}
+        new_cover_enabled = (
+            config.AUTO_COVER_PIPELINE_ENABLED
+            and cover_policy.get("enabled") is True
+            and cover_policy.get("provider") == "xingzuo-cover"
+            and int(cover_policy.get("contractVersion", 0)) == 1
+        )
+        if (stage == "rendered" and not new_cover_enabled) or (
+                stage == "cover_generated"
+                and not config.AUTO_COVER_PIPELINE_ENABLED):
+            orchestration["state"] = "cover_pipeline_paused"
+            _save(batch_id, orchestration)
+            return _result(
+                "wait_human", batch_id, "cover_pipeline_paused",
+                "cover_pipeline_paused",
+                f"批次 {batch_id} 的视频已全部渲染完成；当前封面流水线已暂停，"
+                "执行器到此停止，不规划、生成或上传封面。",
+                waitingFor="controller",
+                syncCommand={"argv": [sys.executable, "-m", "pipeline.workflow",
+                                      "reconcile", "--job", batch_id, "--json"]})
+        if stage == "rendered":
+            from .xingzuo_cover import (
+                PLANNING_PROPOSALS_JSON, PLANNING_TASK_MD,
+                PRODUCTION_STATE_JSON, PRODUCTION_TASK_JSON,
+                PRODUCTION_TASK_MD,
+            )
+            if not (directory / PRODUCTION_TASK_JSON).exists():
+                action = _agent(
+                    batch_id, "planning_covers", "cover_planning",
+                    "pipeline.xingzuo_cover", PLANNING_TASK_MD,
+                    PLANNING_PROPOSALS_JSON,
+                    f"批次 {batch_id} 正在按 xingzuo-cover Skill 制订封面方案。")
+                action["taskKind"] = "cover_planning"
+                action["skill"] = {
+                    "name": "xingzuo-cover", "contractVersion": 1,
+                }
+                return _set_action(batch_id, orchestration, "planning_covers", action)
+            production = read_json(directory / PRODUCTION_TASK_JSON)
+            orchestration["state"] = "generating_covers"
+            _save(batch_id, orchestration)
+            return _result(
+                "agent_task", batch_id, "generating_covers", "cover_generation",
+                f"批次 {batch_id} 正在自动生成并质检 {len(production['items'])} 张封面。",
+                taskKind="cover_production",
+                skill={"name": "xingzuo-cover", "contractVersion": 1,
+                       "root": production["skill"]["root"],
+                       "fingerprint": production["skill"]["fingerprint"]},
+                taskFile=str(directory / PRODUCTION_TASK_MD),
+                proposalFile=str(directory / PRODUCTION_STATE_JSON),
+                runnerCommand={"argv": [
+                    sys.executable, production["runtimeScript"], "run",
+                    "--task", str(directory / PRODUCTION_TASK_JSON),
+                    "--state", str(directory / PRODUCTION_STATE_JSON),
+                ]},
+                finalizeCommand={"argv": [sys.executable, "-m", "pipeline.xingzuo_cover",
+                                          "finalize", "--job", batch_id]},
+                postSuccessCommand={"argv": [sys.executable, "-m", "pipeline.workflow",
+                                             "reconcile", "--job", batch_id, "--json"]})
+        if stage == "cover_generated":
+            orchestration["state"] = "writing_back"
+            _save(batch_id, orchestration)
+            return _command(batch_id, "writing_back", "result_writeback", [
+                sys.executable, "-m", "pipeline.workflow", "writeback", "--job", batch_id])
+        if stage == "completed":
+            orchestration["state"] = "completed"
+            _save(batch_id, orchestration)
+            return _result("complete", batch_id, "completed", "complete",
+                           f"批次 {batch_id} 已完成：成片、封面和飞书结果均已回写。",
+                           feishuUrl=_feishu_url())
+        raise WorkflowError(f"无法识别 stage={stage} 的下一步")
+
+
+def _feishu_url() -> str:
+    from .config import FEISHU_BASE_TOKEN, FEISHU_TABLE_ID
+    if not FEISHU_BASE_TOKEN:
+        return ""
+    table = f"?table={FEISHU_TABLE_ID}" if FEISHU_TABLE_ID else ""
+    return f"https://feishu.cn/base/{FEISHU_BASE_TOKEN}{table}"
+
+
+def _local_freeze(batch_id: str) -> list[int]:
+    path = job_dir(batch_id) / "feishu-rows.json"
+    data = read_json(path)
+    selected = sorted(int(row["index"]) for row in data.get("rows", [])
+                      if row.get("status") == "选中")
+    if not selected:
+        raise WorkflowError("没有任何已选中选题，不能冻结批次")
+    for row in data["rows"]:
+        if int(row["index"]) in selected:
+            row["productionProgress"] = "待真人剪辑审字幕"
+            row["progressNote"] = "选题已冻结，等待真人精修字幕"
+        else:
+            row["status"] = "弃选"
+            row["productionProgress"] = "未选中·不制作"
+            row["progressNote"] = "本轮未选中，已终止生产"
+    write_json(path, data)
+    return selected
+
+
+def signal(batch_id: str, event: str, event_id: str = "") -> dict:
+    with workflow_lock(batch_id):
+        manifest = read_manifest(batch_id)
+        orchestration = _orchestration(manifest)
+        state_before = orchestration["state"]
+        if event_id and event_id in orchestration["processedEventIds"]:
+            return _resume_after_signal(
+                batch_id, orchestration, "duplicate_event",
+                f"批次 {batch_id} 已处理过这条群消息，未重复执行。",
+                duplicate=True, event=event)
+        if event == "selection_done":
+            if (event in orchestration["acceptedSignals"]
+                    or orchestration.get("selectedIndexes")):
+                orchestration["acceptedSignals"].setdefault(event, {
+                    "eventId": event_id or None, "at": _now(), "recovered": True,
+                })
+                _record_event(orchestration, event, event_id,
+                              "semantic_duplicate", state_before)
+                _save(batch_id, orchestration)
+                return _resume_after_signal(
+                    batch_id, orchestration, "duplicate_signal",
+                    f"批次 {batch_id} 的老师选题早已冻结，本次重复信号未再次操作飞书。",
+                    duplicate=True, semanticDuplicate=True, event=event)
+            if orchestration["state"] not in {"waiting_topic_review", "selecting_highlights"}:
+                return _ignore_signal(
+                    batch_id, orchestration, event, event_id,
+                    "当前不在等待老师选题节点", state_before)
+            if feishu_configured():
+                from .feishu_sync import freeze_selection
+                selected = freeze_selection(batch_id)
+            else:
+                selected = _local_freeze(batch_id)
+            orchestration["selectedIndexes"] = selected
+            orchestration["state"] = "waiting_subtitle_edit"
+            orchestration["acceptedSignals"][event] = {
+                "eventId": event_id or None, "at": _now(),
+            }
+            reply = (f"批次 {batch_id} 已冻结 {len(selected)} 条选题；其余条目已标记为未选中·不制作。"
+                     "请真人剪辑精修字幕，完成后发送“字幕精修好了”。")
+        elif event == "subtitles_done":
+            subtitle_already_accepted = (
+                event in orchestration["acceptedSignals"]
+                or orchestration["state"] in {
+                    "validating_subtitles", "laying_out_titles", "detecting_pauses",
+                    "planning_teacher_stickers", "rendering",
+                    "cover_pipeline_paused", "planning_covers",
+                    "selecting_covers", "generating_covers", "writing_back", "completed",
+                }
+            )
+            if subtitle_already_accepted:
+                orchestration["acceptedSignals"].setdefault(event, {
+                    "eventId": event_id or None, "at": _now(), "recovered": True,
+                })
+                _record_event(orchestration, event, event_id,
+                              "semantic_duplicate", state_before)
+                _save(batch_id, orchestration)
+                return _resume_after_signal(
+                    batch_id, orchestration, "duplicate_signal",
+                    f"批次 {batch_id} 的字幕终稿信号早已接收，本次重复信号未重新执行。",
+                    duplicate=True, semanticDuplicate=True, event=event)
+            if orchestration["state"] != "waiting_subtitle_edit":
+                return _ignore_signal(
+                    batch_id, orchestration, event, event_id,
+                    "当前不在等待字幕精修节点", state_before)
+            orchestration["state"] = "validating_subtitles"
+            orchestration["acceptedSignals"][event] = {
+                "eventId": event_id or None, "at": _now(),
+            }
+            reply = f"批次 {batch_id} 收到字幕终稿，开始严格回读校验。"
+        elif event == "stop":
+            if orchestration["state"] != "paused":
+                orchestration["pausedFrom"] = orchestration["state"]
+                orchestration["state"] = "paused"
+            reply = f"批次 {batch_id} 已停止，所有产物和断点均已保留。"
+        elif event == "continue":
+            if orchestration["state"] != "paused":
+                return _ignore_signal(
+                    batch_id, orchestration, event, event_id,
+                    "当前没有停止，无需继续", state_before)
+            orchestration["state"] = orchestration.get("pausedFrom") or "ingested"
+            orchestration["pausedFrom"] = None
+            reply = f"批次 {batch_id} 已从断点继续。"
+        else:
+            raise WorkflowError(f"未知事件：{event}")
+        _record_event(orchestration, event, event_id, "accepted", state_before)
+        _save(batch_id, orchestration)
+        if event in {"selection_done", "stop"}:
+            return _result("wait_human", batch_id, orchestration["state"], event, reply)
+        return _result(
+            "command", batch_id, orchestration["state"], event, reply,
+            command={"argv": [sys.executable, "-m", "pipeline.workflow", "next",
+                              "--job", batch_id, "--json"]})
+
+
+def status(batch_id: str) -> dict:
+    manifest = read_manifest(batch_id)
+    orchestration = _orchestration(manifest)
+    rows_path = job_dir(batch_id) / "feishu-rows.json"
+    rows = (read_json(rows_path).get("rows", []) if rows_path.exists() else [])
+    selected = orchestration.get("selectedIndexes") or [
+        int(row["index"]) for row in rows if row.get("status") == "选中"]
+    return {
+        "schemaVersion": SCHEMA_VERSION, "ok": True, "batchId": batch_id,
+        "state": orchestration["state"], "stateLabel": STATE_LABELS.get(orchestration["state"]),
+        "stage": manifest.get("stage"), "status": manifest.get("status"),
+        "totalTopics": len(rows), "selected": len(selected),
+        "waitingFor": {
+            "waiting_topic_review": "teacher", "waiting_subtitle_edit": "human_editor",
+            "cover_pipeline_paused": "controller",
+            "selecting_covers": "controller", "paused": "controller",
+            "needs_codex": "codex",
+        }.get(orchestration["state"]),
+        "incidentId": orchestration.get("incidentId"),
+        "replyText": (f"批次 {batch_id}：{STATE_LABELS.get(orchestration['state'], orchestration['state'])}；"
+                      f"选题 {len(rows)} 条，已冻结 {len(selected)} 条。"),
+    }
+
+
+def create_incident(batch_id: str, step: str, message: str, command: str = "",
+                    exit_code: int | None = None, retry_safe: bool = False) -> dict:
+    manifest = read_manifest(batch_id)
+    orchestration = _orchestration(manifest)
+    incident_id = f"inc-{time.strftime('%Y%m%d-%H%M%S')}-{uuid.uuid4().hex[:6]}"
+    directory = job_dir(batch_id) / "incidents" / incident_id
+    logs = directory / "logs"
+    logs.mkdir(parents=True, exist_ok=True)
+    recent_logs = []
+    source_logs = job_dir(batch_id) / "logs"
+    if source_logs.exists():
+        for path in sorted(source_logs.glob("*.log"), key=lambda p: p.stat().st_mtime)[-5:]:
+            text = path.read_text(encoding="utf-8", errors="replace")[-12000:]
+            target = logs / path.name
+            target.write_text(text, encoding="utf-8")
+            recent_logs.append(str(target.relative_to(directory)))
+    artifact_fingerprints = {}
+    for name, value in (manifest.get("artifacts") or {}).items():
+        if not isinstance(value, str):
+            continue
+        candidate = Path(value)
+        path = candidate if candidate.is_absolute() else job_dir(batch_id) / candidate
+        if path.is_file():
+            digest = hashlib.sha256()
+            with path.open("rb") as handle:
+                for chunk in iter(lambda: handle.read(1024 * 1024), b""):
+                    digest.update(chunk)
+            artifact_fingerprints[name] = {
+                "path": value, "sizeBytes": path.stat().st_size,
+                "sha256": digest.hexdigest(),
+            }
+    incident = {
+        "schemaVersion": 1, "incidentId": incident_id, "batchId": batch_id,
+        "runId": orchestration["runId"], "failedStep": step,
+        "message": message, "command": command, "exitCode": exit_code,
+        "createdAt": _now(), "inputFingerprint": orchestration.get("sourceFingerprint"),
+        "artifacts": manifest.get("artifacts") or {},
+        "artifactFingerprints": artifact_fingerprints, "logFiles": recent_logs,
+        "safeRetriesTried": [], "retrySafe": bool(retry_safe),
+        "resumeState": orchestration.get("state"),
+        "reproduce": command or f"{sys.executable} -m pipeline.workflow next --job {batch_id} --json",
+    }
+    write_json(directory / "incident.json", incident)
+    handoff = (
+        f"# Codex 诊断交接：{incident_id}\n\n"
+        f"- 批次：`{batch_id}`\n- run-id：`{orchestration['runId']}`\n"
+        f"- 失败步骤：`{step}`\n- 退出码：`{exit_code}`\n"
+        f"- 可从当前步骤恢复：`{'是' if retry_safe else '否，需先诊断'}`\n\n"
+        f"## 错误\n\n{message}\n\n## 复现命令\n\n```text\n{incident['reproduce']}\n```\n"
+    )
+    (directory / "handoff.md").write_text(handoff, encoding="utf-8")
+    orchestration["state"] = "needs_codex"
+    orchestration["incidentId"] = incident_id
+    _save(batch_id, orchestration, status="failed", error=message,
+          artifacts={"latestIncident": str(directory.relative_to(job_dir(batch_id)))})
+    if feishu_configured():
+        try:
+            from .feishu_sync import cmd_mirror, update_production_progress
+            selected = orchestration.get("selectedIndexes") or None
+            update_production_progress(
+                _feishu_record_batch_id(batch_id, orchestration),
+                "需人工处理", f"诊断编号 {incident_id}：{step}", selected)
+            cmd_mirror(batch_id, "")
+            incident["cloudStatusSynced"] = True
+        except Exception as sync_error:
+            incident["cloudStatusSynced"] = False
+            incident["cloudStatusSyncError"] = str(sync_error)[:300]
+        write_json(directory / "incident.json", incident)
+    return _incident_result(batch_id, incident_id, step)
+
+
+def _incident_result(batch_id: str, incident_id: str | None, step: str = "unknown") -> dict:
+    return _result(
+        "incident", batch_id, "needs_codex", step,
+        f"批次 {batch_id} 卡在 {step}，流程已停止且未修改脚本。诊断编号 {incident_id}，请交给 Codex 处理。",
+        incidentId=incident_id,
+        incidentPath=str(job_dir(batch_id) / "incidents" / str(incident_id)))
+
+
+def retry(batch_id: str) -> dict:
+    with workflow_lock(batch_id):
+        manifest = read_manifest(batch_id)
+        orchestration = _orchestration(manifest)
+        incident_id = orchestration.get("incidentId")
+        if orchestration["state"] != "needs_codex" or not incident_id:
+            raise WorkflowError("当前没有可重试的异常")
+        incident = read_json(job_dir(batch_id) / "incidents" / incident_id / "incident.json")
+        if not incident.get("retrySafe"):
+            raise WorkflowError("该异常未标记为安全重试，必须交给 Codex")
+        orchestration["state"] = incident.get("resumeState") or "ingested"
+        orchestration["incidentId"] = None
+        _save(batch_id, orchestration, status="ok", error=None)
+        return _result("command", batch_id, orchestration["state"], "retry",
+                       f"批次 {batch_id} 已恢复到安全断点，请继续调用 next。")
+
+
+def _archive_retest_artifacts(directory: Path, retest_id: str) -> tuple[Path, list[str]]:
+    """Move superseded machine outputs into a recoverable, batch-local archive."""
+    archive = (directory / "retests" / retest_id / "previous").resolve()
+    root = directory.resolve()
+    try:
+        archive.relative_to(root)
+    except ValueError:
+        raise WorkflowError("重测归档目录越出当前批次") from None
+    archive.mkdir(parents=True, exist_ok=False)
+    names = [
+        "feishu-approved-snapshot.json",
+        "subtitle-readback-report.json",
+        "subtitle-approved-plan.json",
+        "highlight-selection.json",
+        "title-layout-task.md",
+        "title-layout-task.json",
+        "title-layout-proposals.json",
+        "title-layout-selection.json",
+        "render-layout-plan.json",
+        "render-plan.json",
+        "render-report.json",
+        "sample-render-plan.json",
+        "sample-render-report.json",
+        "sample-approval.json",
+        "result-writeback-audit.json",
+        "workflow-render-plans",
+        "workflow-render-receipts",
+        "sample-out",
+        "debug-out",
+        "out",
+    ]
+    moved = []
+    for name in names:
+        source = directory / name
+        if not source.exists():
+            continue
+        target = archive / name
+        target.parent.mkdir(parents=True, exist_ok=True)
+        shutil.move(str(source), str(target))
+        moved.append(name)
+    return archive, moved
+
+
+def prepare_record_retest(batch_id: str, record_id: str) -> dict:
+    """Prepare one existing Feishu record for a Hermes-owned video-only retest.
+
+    This command never renders and never writes Feishu. It rotates the run-id,
+    archives superseded local machine outputs, and pins subtitle readback to one
+    exact record so other selected rows cannot leak into the retest.
+    """
+    record_id = str(record_id or "").strip()
+    if not record_id:
+        raise WorkflowError("单条重测必须提供飞书 record-id")
+    with workflow_lock(batch_id):
+        manifest = read_manifest(batch_id)
+        if manifest.get("stage") not in {
+                "subtitle_approved", "layout_ready", "rendered",
+                "cover_generated", "completed"}:
+            raise WorkflowError(
+                f"批次当前 stage={manifest.get('stage')}，尚未到可安全重测的阶段")
+        directory = job_dir(batch_id)
+        if feishu_configured():
+            from .feishu_sync import fetch_remote_rows
+            rows = fetch_remote_rows(batch_id)
+        else:
+            rows = (read_json(directory / "feishu-rows.json") or {}).get("rows", [])
+        matches = [row for row in rows if str(row.get("recordId") or "") == record_id]
+        if len(matches) != 1:
+            raise WorkflowError(
+                f"record-id {record_id} 在批次 {batch_id} 中匹配到 {len(matches)} 条，拒绝重测")
+        row = matches[0]
+        if row.get("status") != "选中":
+            raise WorkflowError(
+                f"record-id {record_id} 当前状态是 {row.get('status') or '空'}，必须先在飞书设为选中")
+        index = int(row["index"])
+        retest_id = f"retest-{time.strftime('%Y%m%d-%H%M%S')}-{uuid.uuid4().hex[:6]}"
+        archive, moved = _archive_retest_artifacts(directory, retest_id)
+
+        artifacts = dict(manifest.get("artifacts") or {})
+        stale_artifact_keys = {
+            "feishuApprovedSnapshot", "subtitleReadbackReport",
+            "subtitleApprovedPlan", "subtitleApprovedPlanFingerprint",
+            "highlightSelection", "highlightSelectionFingerprint",
+            "titleLayoutTask", "titleLayoutSelection",
+            "titleLayoutSelectionFingerprint", "renderLayoutPlan",
+            "renderLayoutPlanFingerprint", "titleLayoutPolicyVersion",
+            "out", "publishOut", "renderReport", "rendered",
+            "sampleApproval", "resultWritebackAt", "resultWritebackAudit",
+        }
+        for key in stale_artifact_keys:
+            artifacts.pop(key, None)
+        artifacts.update({
+            "activeRetest": "active-retest.json",
+            "activeRetestId": retest_id,
+            "selected": 1,
+        })
+        orchestration = _orchestration(manifest)
+        orchestration.update({
+            "runId": uuid.uuid4().hex,
+            "state": "validating_subtitles",
+            "pausedFrom": None,
+            "selectedIndexes": [index],
+            "incidentId": None,
+            "retest": {
+                "id": retest_id,
+                "active": True,
+                "mode": "video_only",
+                "recordIds": [record_id],
+                "indexes": [index],
+                "archive": str(archive.relative_to(directory)),
+                "preparedAt": _now(),
+            },
+        })
+        orchestration["acceptedSignals"] = {
+            **orchestration.get("acceptedSignals", {}),
+            "selection_done": {"eventId": None, "at": _now(), "retest": True},
+            "subtitles_done": {"eventId": None, "at": _now(), "retest": True},
+        }
+        audit = {
+            "schemaVersion": 1,
+            "batchId": batch_id,
+            "retestId": retest_id,
+            "mode": "video_only",
+            "recordId": record_id,
+            "index": index,
+            "preparedAt": orchestration["retest"]["preparedAt"],
+            "archive": orchestration["retest"]["archive"],
+            "archivedArtifacts": moved,
+            "renderedBy": "Hermes",
+        }
+        write_json(directory / "active-retest.json", audit)
+        manifest.update({
+            "stage": "awaiting_selection",
+            "status": "ok",
+            "error": None,
+            "artifacts": artifacts,
+            "orchestration": orchestration,
+        })
+        write_json(directory / "manifest.json", manifest)
+        return _result(
+            "command", batch_id, "validating_subtitles", "retest_prepared",
+            f"批次 {batch_id} 已锁定 D{index}（{record_id}）进行单条成片重测；旧产物已归档，尚未渲染。",
+            recordId=record_id, index=index, retestId=retest_id,
+            archivePath=str(archive),
+            command={"argv": [sys.executable, "-m", "pipeline.workflow", "next",
+                              "--job", batch_id, "--json"]},
+        )
+
+
+def prepare_fresh_record_retest(batch_id: str, source_batch_id: str,
+                                record_id: str,
+                                start_utterance_index: int | None = None,
+                                end_utterance_index: int | None = None) -> dict:
+    """Bind one existing Feishu record to a freshly transcribed compatible batch.
+
+    This never pushes topics or changes Feishu. It also refuses the handoff
+    unless the source media and complete utterance timing topology are equal.
+    """
+    record_id = str(record_id or "").strip()
+    source_batch_id = str(source_batch_id or "").strip()
+    if not record_id or not source_batch_id or source_batch_id == batch_id:
+        raise WorkflowError("新转录单条重测需要不同的来源批次和有效 record-id")
+    with workflow_lock(batch_id):
+        manifest = read_manifest(batch_id)
+        if manifest.get("stage") not in {"corrected", "sanitized"}:
+            raise WorkflowError(
+                f"新批次当前 stage={manifest.get('stage')}，必须先完成两遍纠错")
+        directory = job_dir(batch_id)
+        if not (directory / "correction-audit-report.json").exists():
+            raise WorkflowError("新批次缺少独立字词复核报告")
+
+        source_manifest = read_manifest(source_batch_id)
+        current_sha = ((_orchestration(manifest).get("sourceFingerprint") or {})
+                       .get("sha256"))
+        source_sha = ((_orchestration(source_manifest).get("sourceFingerprint") or {})
+                      .get("sha256"))
+        if not current_sha:
+            raise WorkflowError("新批次缺少素材 SHA256，拒绝复用飞书记录")
+        source_match_mode = "sha256"
+        if source_sha:
+            if current_sha != source_sha:
+                raise WorkflowError("新旧批次素材指纹不一致，拒绝复用飞书记录")
+        else:
+            current_path = Path(str(manifest.get("sourcePath") or ""))
+            legacy_path = Path(str(source_manifest.get("sourcePath") or ""))
+            try:
+                same_resolved_path = (
+                    current_path.is_file() and legacy_path.is_file()
+                    and current_path.resolve() == legacy_path.resolve()
+                )
+            except OSError:
+                same_resolved_path = False
+            if not same_resolved_path:
+                raise WorkflowError(
+                    "来源旧批次缺少素材 SHA256，且不能证明两批指向同一源文件")
+            source_match_mode = "legacy-same-resolved-source-path"
+
+        current_source = read_json(directory / "semantic-source.json")
+        old_source = read_json(job_dir(source_batch_id) / "semantic-source.json")
+        current_utterances = ((current_source.get("result") or {}).get("utterances") or [])
+        old_utterances = ((old_source.get("result") or {}).get("utterances") or [])
+        current_timing = [
+            (int(item.get("start_time", -1)), int(item.get("end_time", -1)))
+            for item in current_utterances
+        ]
+        old_timing = [
+            (int(item.get("start_time", -1)), int(item.get("end_time", -1)))
+            for item in old_utterances
+        ]
+        timing_mismatch = current_timing != old_timing
+        source_range = (current_source.get("result") or {}).get("sourceRange") or {}
+        if timing_mismatch and not source_range.get("targeted"):
+            raise WorkflowError("新旧转录的逐句时间轴不一致，拒绝无歧义映射")
+        if feishu_configured():
+            from .feishu_sync import fetch_remote_rows
+            rows = fetch_remote_rows(source_batch_id)
+        else:
+            rows = ((read_json(job_dir(source_batch_id) / "feishu-rows.json") or {})
+                    .get("rows", []))
+        matches = [row for row in rows if str(row.get("recordId") or "") == record_id]
+        if len(matches) != 1:
+            raise WorkflowError(
+                f"record-id {record_id} 在来源批次中匹配到 {len(matches)} 条，拒绝重测")
+        row = dict(matches[0])
+        if row.get("status") != "选中":
+            raise WorkflowError(
+                f"record-id {record_id} 当前状态是 {row.get('status') or '空'}，必须先设为选中")
+        index = int(row["index"])
+        old_plan = read_json(job_dir(source_batch_id) / "semantic-plan.json") or []
+        plan_matches = [item for item in old_plan if int(item.get("index", -1)) == index]
+        if len(plan_matches) != 1:
+            raise WorkflowError(f"来源批次 D{index} 计划不唯一，拒绝重测")
+        plan_item = dict(plan_matches[0])
+        explicit_range = (start_utterance_index is not None
+                          or end_utterance_index is not None)
+        if ((start_utterance_index is None)
+                != (end_utterance_index is None)):
+            raise WorkflowError("显式新时间轴边界必须同时提供起止 U 索引")
+        if explicit_range and not source_range.get("targeted"):
+            raise WorkflowError("只有定向重转录批次允许显式指定新时间轴边界")
+        mapping_mode = "identical-utterance-topology"
+        if not current_timing:
+            raise WorkflowError("新转录没有有效逐句时间轴")
+        if explicit_range:
+            explicit_start = int(start_utterance_index)
+            explicit_end = int(end_utterance_index)
+            if not (0 <= explicit_start <= explicit_end < len(current_utterances)):
+                raise WorkflowError("显式新时间轴 U 区间越界")
+            plan_item["startUtteranceIndex"] = explicit_start
+            plan_item["endUtteranceIndex"] = explicit_end
+            mapping_mode = "targeted-explicit-utterance-range"
+        elif timing_mismatch:
+            old_start_index = int(plan_item["startUtteranceIndex"])
+            old_end_index = int(plan_item["endUtteranceIndex"])
+            if not (0 <= old_start_index <= old_end_index < len(old_utterances)):
+                raise WorkflowError(f"来源批次 D{index} 的 U 区间越界")
+            old_start_ms = int(old_utterances[old_start_index]["start_time"])
+            old_end_ms = int(old_utterances[old_end_index]["end_time"])
+            range_start_ms = int(source_range.get("startMs", -1))
+            raw_range_end = source_range.get("endMs")
+            range_end_ms = (int(raw_range_end) if raw_range_end is not None
+                            else max(item[1] for item in current_timing))
+            if range_start_ms > old_start_ms or range_end_ms < old_end_ms:
+                raise WorkflowError(
+                    f"新转录区间未完整覆盖来源批次 D{index}：需要 "
+                    f"{old_start_ms}-{old_end_ms}ms")
+            overlapping = [
+                position for position, utterance in enumerate(current_utterances)
+                if (int(utterance["end_time"]) > old_start_ms
+                    and int(utterance["start_time"]) < old_end_ms)
+            ]
+            if not overlapping:
+                raise WorkflowError(f"新转录在来源批次 D{index} 区间内没有可用句子")
+            plan_item["startUtteranceIndex"] = overlapping[0]
+            plan_item["endUtteranceIndex"] = overlapping[-1]
+            mapping_mode = "targeted-absolute-source-time"
+        elif not (0 <= int(plan_item["startUtteranceIndex"])
+                  <= int(plan_item["endUtteranceIndex"]) < len(current_utterances)):
+            raise WorkflowError(f"来源批次 D{index} 的 U 区间越界")
+
+        retest_id = f"fresh-retest-{time.strftime('%Y%m%d-%H%M%S')}-{uuid.uuid4().hex[:6]}"
+        write_json(directory / "semantic-plan.json", [plan_item])
+        write_json(directory / "feishu-rows.json", {
+            "batchId": batch_id,
+            "sourceBatchId": source_batch_id,
+            "rows": [row],
+        })
+        orchestration = _orchestration(manifest)
+        orchestration.update({
+            "runId": uuid.uuid4().hex,
+            "state": "waiting_subtitle_edit",
+            "pausedFrom": None,
+            "selectedIndexes": [index],
+            "incidentId": None,
+            "retest": {
+                "id": retest_id,
+                "active": True,
+                "mode": "video_only",
+                "sourceBatchId": source_batch_id,
+                "recordIds": [record_id],
+                "indexes": [index],
+                "preparedAt": _now(),
+            },
+        })
+        orchestration["acceptedSignals"] = {
+            **orchestration.get("acceptedSignals", {}),
+            "selection_done": {"eventId": None, "at": _now(), "retest": True},
+        }
+        audit = {
+            "schemaVersion": 1,
+            "batchId": batch_id,
+            "sourceBatchId": source_batch_id,
+            "retestId": retest_id,
+            "mode": "video_only",
+            "recordId": record_id,
+            "index": index,
+            "preparedAt": orchestration["retest"]["preparedAt"],
+            "renderedBy": "Codex local retest",
+            "timelineMapping": mapping_mode,
+            "sourceMatch": source_match_mode,
+            "newUtteranceRange": {
+                "start": int(plan_item["startUtteranceIndex"]),
+                "end": int(plan_item["endUtteranceIndex"]),
+            },
+        }
+        write_json(directory / "active-retest.json", audit)
+        artifacts = dict(manifest.get("artifacts") or {})
+        artifacts.update({
+            "plan": "semantic-plan.json",
+            "feishuRows": "feishu-rows.json",
+            "activeRetest": "active-retest.json",
+            "activeRetestId": retest_id,
+            "selected": 1,
+        })
+        manifest.update({
+            "stage": "awaiting_selection",
+            "status": "ok",
+            "error": None,
+            "artifacts": artifacts,
+            "orchestration": orchestration,
+        })
+        write_json(directory / "manifest.json", manifest)
+        return _result(
+            "wait_human", batch_id, "waiting_subtitle_edit", "fresh_retest_prepared",
+            f"新批次 {batch_id} 已锁定来源批次 D{index}（{record_id}）；"
+            "请基于新转录再次精修这条字幕，完成前不会回读或渲染。",
+            recordId=record_id, index=index, sourceBatchId=source_batch_id,
+            retestId=retest_id, waitingFor="human_editor",
+        )
+
+
+def resolve_incident(batch_id: str, incident_id: str, resolution: str) -> dict:
+    """Codex-only audited recovery; never guesses a state or removes evidence."""
+    with workflow_lock(batch_id):
+        manifest = read_manifest(batch_id)
+        orchestration = _orchestration(manifest)
+        current_id = orchestration.get("incidentId")
+        if orchestration["state"] != "needs_codex" or current_id != incident_id:
+            raise WorkflowError(
+                f"当前活动诊断是 {current_id or '无'}，与 {incident_id} 不匹配")
+        incident_path = job_dir(batch_id) / "incidents" / incident_id / "incident.json"
+        incident = read_json(incident_path)
+        if incident.get("batchId") != batch_id or incident.get("incidentId") != incident_id:
+            raise WorkflowError("诊断包身份校验失败，拒绝恢复")
+        resume_state = incident.get("resumeState")
+        if not resume_state or resume_state == "needs_codex":
+            raise WorkflowError("诊断包没有可信的恢复断点")
+        orchestration["state"] = resume_state
+        orchestration["incidentId"] = None
+        if orchestration.get("selectedIndexes"):
+            orchestration["acceptedSignals"].setdefault("selection_done", {
+                "eventId": None, "at": _now(), "recovered": True,
+            })
+        if resume_state in {
+                "validating_subtitles", "laying_out_titles", "detecting_pauses",
+                "planning_teacher_stickers", "rendering",
+                "planning_covers", "selecting_covers", "generating_covers",
+                "writing_back", "completed"}:
+            orchestration["acceptedSignals"].setdefault("subtitles_done", {
+                "eventId": None, "at": _now(), "recovered": True,
+            })
+        incident["resolvedAt"] = _now()
+        incident["resolvedBy"] = "Codex"
+        incident["resolution"] = resolution
+        incident["resolvedState"] = resume_state
+        write_json(incident_path, incident)
+        handoff = incident_path.with_name("handoff.md")
+        with handoff.open("a", encoding="utf-8") as handle:
+            handle.write(
+                f"\n\n## 处理结果\n\n- 时间：`{incident['resolvedAt']}`\n"
+                f"- 恢复状态：`{resume_state}`\n- 结论：{resolution}\n")
+        _save(batch_id, orchestration, status="ok", error=None)
+        return _result(
+            "command", batch_id, resume_state, "incident_resolved",
+            f"诊断 {incident_id} 已解决，批次恢复到{STATE_LABELS.get(resume_state, resume_state)}。",
+            command={"argv": [sys.executable, "-m", "pipeline.workflow", "next",
+                              "--job", batch_id, "--json"]},
+            postSuccessCommand={"argv": [sys.executable, "-m", "pipeline.workflow",
+                                         "reconcile", "--job", batch_id, "--json"]},
+        )
+
+
+def writeback(batch_id: str) -> dict:
+    if not config.AUTO_COVER_PIPELINE_ENABLED:
+        raise WorkflowError("自动封面流水线当前暂停，拒绝执行飞书封面回写")
+    if not feishu_configured():
+        raise WorkflowError("结果回写需要配置飞书选题表凭据")
+    directory = job_dir(batch_id)
+    report = read_json(directory / "cover-production-complete.json")
+    if (report.get("batchId") != batch_id
+            or report.get("provider") != "xingzuo-cover"
+            or int(report.get("contractVersion", 0)) != 1
+            or not report.get("items")):
+        raise WorkflowError("封面完成报告与当前批次或 xingzuo-cover v1 契约不匹配")
+    from .feishu_sync import (fetch_remote_rows, update_production_progress,
+                              update_record_cover, upload_cover_for_record)
+    rows = {int(row["index"]): row for row in fetch_remote_rows(batch_id)}
+    audit_path = directory / "result-writeback-audit.json"
+    audit = read_json(audit_path) if audit_path.exists() else {
+        "batchId": batch_id, "covers": {}, "completed": False,
+    }
+    uploaded_tokens = {int(index): token for index, token in
+                       (audit.get("covers") or {}).items()}
+    for item in report.get("items") or []:
+        index = int(item["index"])
+        row = rows.get(index)
+        if not row or row.get("status") != "选中":
+            raise WorkflowError(f"D{index} 不是当前飞书已选中项，拒绝回写")
+        expected_record_id = str(item.get("recordId") or "").strip()
+        if expected_record_id and str(row.get("recordId") or "") != expected_record_id:
+            raise WorkflowError(f"D{index} recordId 与飞书当前选中项不一致，拒绝回写")
+        existing_token = uploaded_tokens.get(index)
+        remote_tokens = {attachment.get("file_token") for attachment in row.get("cover") or []
+                         if isinstance(attachment, dict)}
+        if existing_token in remote_tokens:
+            continue
+        if existing_token:
+            update_record_cover(row["recordId"], existing_token)
+        else:
+            relative_upload = item.get("uploadPath") or item.get("path")
+            if not relative_upload:
+                raise WorkflowError(f"D{index} 完成报告缺少 uploadPath")
+            upload_path = (directory / relative_upload).resolve()
+            try:
+                upload_path.relative_to(directory.resolve())
+            except ValueError:
+                raise WorkflowError(f"D{index} uploadPath 越出批次目录") from None
+            if not upload_path.is_file():
+                raise WorkflowError(f"D{index} 待上传 JPG 不存在")
+            digest = hashlib.sha256(upload_path.read_bytes()).hexdigest()
+            if digest != item.get("uploadSha256"):
+                raise WorkflowError(f"D{index} 待上传 JPG 哈希与完成报告不一致")
+            uploaded_tokens[index] = upload_cover_for_record(
+                row["recordId"], str(upload_path))
+            audit["covers"] = {str(key): value for key, value in uploaded_tokens.items()}
+            write_json(audit_path, audit)
+    after_upload = {int(row["index"]): row for row in fetch_remote_rows(batch_id)}
+    for index, token in uploaded_tokens.items():
+        attachments = after_upload.get(index, {}).get("cover") or []
+        if not any(isinstance(item, dict) and item.get("file_token") == token
+                   for item in attachments):
+            raise WorkflowError(f"D{index} 封面写后回读不一致")
+    selected = sorted(int(item["index"]) for item in report.get("items") or [])
+    warning_count = sum(
+        item.get("visualQaDecision") == "accepted_after_max_attempts"
+        for item in report.get("items") or [])
+    note = "成片、封面和路径均已回写"
+    if warning_count:
+        note += f"；{warning_count} 张封面在第3次自动质检后带视觉告警发布"
+    update_production_progress(batch_id, "已完成", note, selected)
+    audit["completed"] = True
+    audit["completedAt"] = _now()
+    write_json(audit_path, audit)
+    manifest = read_manifest(batch_id)
+    if manifest.get("stage") == "cover_generated":
+        advance_stage(batch_id, "completed", artifacts={
+            "resultWritebackAt": _now(), "resultWritebackAudit": audit_path.name})
+    orchestration = _orchestration(read_manifest(batch_id))
+    orchestration["state"] = "completed"
+    _save(batch_id, orchestration)
+    return _result("complete", batch_id, "completed", "result_writeback",
+                   f"批次 {batch_id} 已完成：{len(selected)} 条成片、封面和路径均已回写。",
+                   feishuUrl=_feishu_url())
+
+
+def reconcile(batch_id: str) -> dict:
+    """Push only machine-owned progress fields; never overwrite human content."""
+    manifest = read_manifest(batch_id)
+    orchestration = _orchestration(manifest)
+    if not feishu_configured():
+        return _result("wait_human", batch_id, orchestration["state"], "reconcile",
+                       "未配置飞书凭据，本地 manifest 保持唯一机器状态；未执行云端同步。")
+    progress = CLOUD_PROGRESS_BY_STATE.get(orchestration["state"])
+    if progress:
+        from .feishu_sync import update_production_progress
+        indexes = orchestration.get("selectedIndexes") or None
+        update_production_progress(_feishu_record_batch_id(batch_id, orchestration), progress,
+                                   STATE_LABELS[orchestration["state"]], indexes)
+    from .feishu_sync import cmd_mirror
+    cmd_mirror(batch_id, "")
+    return _result("command", batch_id, orchestration["state"], "reconcile",
+                   f"批次 {batch_id} 已按 manifest 增量同步飞书状态。")
+
+
+def preflight() -> dict:
+    """Read-only portability and runtime check; never prints secret values."""
+    from . import config
+    from .teacher_sticker import TeacherStickerError, resolve_account_asset
+    from .transcribe import _resolve_modelscope_snapshot
+    from .xingzuo_cover import XingzuoCoverError, resolve_skill_dir
+
+    def executable_ok(value: str | Path) -> bool:
+        path = Path(str(value))
+        return path.is_file() if path.parent != Path(".") else bool(shutil.which(str(value)))
+
+    model_checks = []
+    for model_id, env_name in (
+        ("iic/SenseVoiceSmall", "SENSEVOICE_MODEL_DIR"),
+        ("iic/speech_fsmn_vad_zh-cn-16k-common-pytorch", "SENSEVOICE_VAD_MODEL_DIR"),
+    ):
+        try:
+            resolved = _resolve_modelscope_snapshot(model_id, env_name)
+            local = Path(resolved).is_dir()
+            model_checks.append({"name": model_id, "ok": local,
+                                 "detail": "local cache" if local else "local cache missing"})
+        except SystemExit as error:
+            model_checks.append({"name": model_id, "ok": False, "detail": str(error)})
+    sticker_checks = []
+    for account in ("商学院商业号", "研究院星座号"):
+        try:
+            asset = resolve_account_asset([account])
+            sticker_checks.append({
+                "name": f"teacher-sticker-{asset['assetId']}", "ok": True,
+                "detail": asset["assetPath"],
+            })
+        except TeacherStickerError as error:
+            sticker_checks.append({
+                "name": f"teacher-sticker-{account}", "ok": False,
+                "detail": str(error),
+            })
+    try:
+        cover_skill = resolve_skill_dir()
+        cover_skill_check = {
+            "name": "xingzuo-cover-skill", "ok": True, "detail": str(cover_skill),
+            "required": config.AUTO_COVER_PIPELINE_ENABLED,
+        }
+    except XingzuoCoverError as error:
+        cover_skill_check = {
+            "name": "xingzuo-cover-skill", "ok": False, "detail": str(error),
+            "required": config.AUTO_COVER_PIPELINE_ENABLED,
+        }
+    checks = [
+        {"name": "python", "ok": sys.version_info >= (3, 10),
+         "detail": sys.version.split()[0]},
+        {"name": "node", "ok": executable_ok(config.NODE_EXE),
+         "detail": "resolved" if executable_ok(config.NODE_EXE) else "missing"},
+        {"name": "ffmpeg", "ok": config.FFMPEG_BIN.is_file(),
+         "detail": str(config.FFMPEG_BIN.relative_to(ROOT))},
+        {"name": "ffprobe", "ok": config.FFPROBE_BIN.is_file(),
+         "detail": str(config.FFPROBE_BIN.relative_to(ROOT))},
+        *sticker_checks,
+        cover_skill_check,
+        *model_checks,
+        {"name": "feishu-selection-table", "ok": config.feishu_configured(),
+         "detail": "configured" if config.feishu_configured() else "missing configuration"},
+        {"name": "feishu-batch-table", "ok": bool(config.FEISHU_BATCH_TABLE_ID),
+         "detail": "configured" if config.FEISHU_BATCH_TABLE_ID else "run feishu_sync init"},
+        {"name": "correction-lexicon", "ok": bool(
+            config.CORRECTION_LEXICON_BASE_TOKEN and config.CORRECTION_LEXICON_TABLE_ID),
+         "detail": "configured" if (
+             config.CORRECTION_LEXICON_BASE_TOKEN and config.CORRECTION_LEXICON_TABLE_ID
+         ) else "missing configuration"},
+        {"name": "correction-lexicon-transport",
+         "ok": bool(shutil.which(config.LARK_CLI)
+                    or (config.FEISHU_APP_ID and config.FEISHU_APP_SECRET)),
+         "detail": ("lark-cli" if shutil.which(config.LARK_CLI)
+                    else "project Feishu OpenAPI fallback" if (
+                        config.FEISHU_APP_ID and config.FEISHU_APP_SECRET)
+                    else "no available transport")},
+        {"name": "cover-api", "ok": bool(config.FLUXPORT_API_KEY),
+         "required": config.AUTO_COVER_PIPELINE_ENABLED,
+         "detail": "configured" if config.FLUXPORT_API_KEY else "missing configuration"},
+        {"name": "cover-rotation-state", "ok": bool(config.XINGZUO_COVER_STATE_DIR),
+         "required": config.AUTO_COVER_PIPELINE_ENABLED,
+         "detail": (str(config.XINGZUO_COVER_STATE_DIR)
+                    if config.XINGZUO_COVER_STATE_DIR else "missing configuration")},
+    ]
+    required_failed = [item["name"] for item in checks
+                       if not item.get("ok") and item.get("required", True)]
+    return {
+        "schemaVersion": SCHEMA_VERSION, "ok": not required_failed,
+        "action": "complete" if not required_failed else "incident",
+        "batchId": "", "state": "ready" if not required_failed else "needs_setup",
+        "step": "preflight", "checks": checks, "failed": required_failed,
+        "replyText": ("环境预检通过。" if not required_failed else
+                      f"环境预检未通过：{'、'.join(required_failed)}。"),
+    }
+
+
+def _emit(result: dict, as_json: bool) -> int:
+    if as_json:
+        print(json.dumps(result, ensure_ascii=False, indent=2))
+    else:
+        print(result.get("replyText") or json.dumps(result, ensure_ascii=False))
+    return 0 if result.get("ok", True) else 3
+
+
+def main() -> int:
+    ensure_utf8_stdout()
+    parser = argparse.ArgumentParser(description="liveclip Hermes 统一工作流控制器")
+    sub = parser.add_subparsers(dest="command", required=True)
+    p = sub.add_parser("ingest")
+    p.add_argument("--source", required=True)
+    p.add_argument("--origin", default="")
+    p.add_argument("--json", action="store_true")
+    for name in ("next", "status", "retry", "reconcile", "writeback"):
+        item = sub.add_parser(name)
+        item.add_argument("--job", required=True)
+        item.add_argument("--json", action="store_true")
+    pf = sub.add_parser("preflight")
+    pf.add_argument("--json", action="store_true")
+    s = sub.add_parser("signal")
+    s.add_argument("--job", required=True)
+    s.add_argument("--event", required=True,
+                   choices=("selection_done", "subtitles_done", "stop", "continue"))
+    s.add_argument("--event-id", default="")
+    s.add_argument("--json", action="store_true")
+    i = sub.add_parser("incident")
+    i.add_argument("--job", required=True)
+    i.add_argument("--step", required=True)
+    i.add_argument("--message", required=True)
+    i.add_argument("--command", default="")
+    i.add_argument("--exit-code", type=int, default=None)
+    i.add_argument("--retry-safe", action="store_true")
+    i.add_argument("--json", action="store_true")
+    ri = sub.add_parser("resolve-incident")
+    ri.add_argument("--job", required=True)
+    ri.add_argument("--incident-id", required=True)
+    ri.add_argument("--resolution", required=True)
+    ri.add_argument("--json", action="store_true")
+    pr = sub.add_parser(
+        "prepare-retest", help="归档旧机器产物并锁定一个飞书记录供Hermes重测成片")
+    pr.add_argument("--job", required=True)
+    pr.add_argument("--record-id", required=True)
+    pr.add_argument("--json", action="store_true")
+    pfr = sub.add_parser(
+        "prepare-fresh-retest",
+        help="把旧批次的一条飞书记录安全绑定到已重新转录的新批次")
+    pfr.add_argument("--job", required=True)
+    pfr.add_argument("--source-job", required=True)
+    pfr.add_argument("--record-id", required=True)
+    pfr.add_argument("--start-utterance", type=int, default=None)
+    pfr.add_argument("--end-utterance", type=int, default=None)
+    pfr.add_argument("--json", action="store_true")
+    args = parser.parse_args()
+    try:
+        if args.command == "ingest":
+            result = ingest(args.source, args.origin)
+        elif args.command == "preflight":
+            result = preflight()
+        elif args.command == "next":
+            result = next_action(args.job)
+        elif args.command == "status":
+            result = status(args.job)
+        elif args.command == "signal":
+            result = signal(args.job, args.event, args.event_id)
+        elif args.command == "incident":
+            result = create_incident(args.job, args.step, args.message, args.command,
+                                     args.exit_code, args.retry_safe)
+        elif args.command == "resolve-incident":
+            result = resolve_incident(args.job, args.incident_id, args.resolution)
+        elif args.command == "prepare-retest":
+            result = prepare_record_retest(args.job, args.record_id)
+        elif args.command == "prepare-fresh-retest":
+            result = prepare_fresh_record_retest(
+                args.job, args.source_job, args.record_id,
+                args.start_utterance, args.end_utterance)
+        elif args.command == "retry":
+            result = retry(args.job)
+        elif args.command == "reconcile":
+            result = reconcile(args.job)
+        else:
+            result = writeback(args.job)
+    except WorkflowLocked as error:
+        result = _result("wait_human", getattr(args, "job", ""), "paused", "run_lock",
+                         str(error), waitingFor="running_process")
+    except Exception as error:
+        if args.command not in {
+                "ingest", "incident", "prepare-retest", "prepare-fresh-retest"
+        } and getattr(args, "job", None):
+            try:
+                result = create_incident(args.job, args.command, str(error))
+            except Exception:
+                result = {"schemaVersion": 1, "ok": False, "action": "incident",
+                          "batchId": getattr(args, "job", ""), "state": "needs_codex",
+                          "step": args.command, "replyText": str(error)}
+        else:
+            result = {"schemaVersion": 1, "ok": False, "action": "incident",
+                      "batchId": "", "state": "needs_codex", "step": args.command,
+                      "replyText": str(error)}
+    return _emit(result, getattr(args, "json", False))
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

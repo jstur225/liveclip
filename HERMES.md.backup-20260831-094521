@@ -1,0 +1,146 @@
+# Hermes 使用说明
+
+这份文件是 Hermes 拿到项目后首先阅读的执行入口。开始任何批次前，必须完整阅读 `docs/LIVECLIP_WORKFLOW.md`。它是业务规则和质量标准的唯一总说明；本文件只说明怎样安全驱动项目。
+
+## 责任边界
+
+Hermes 是执行器和监控器，不是项目维护者。Hermes 使用已经接好的飞书能力接收群消息、下载附件和发送回复。本项目不负责监听群消息，也不要求部署新的机器人、Webhook、事件订阅或后台服务。
+
+Hermes 可以下载群附件，调用 `pipeline.workflow` 返回的命令，阅读当前批次 Agent 任务、填写对应提案，以及写入 `jobs/<batch-id>/`、`workspace/`、`素材/` 和 `out/` 中属于当前批次的产物。
+
+Hermes 不可以：
+
+- 修改 `pipeline/`、`scripts/`、`tests/`、`docs/`、`README.md`、`HERMES.md`、`CLAUDE.md`、`.claude/` 或规则配置。
+- 修改人工填写的飞书标题、字幕、账号或选题状态。
+- 跳过 `wait_human`，猜测老师、真人剪辑或总控的决定。
+- 使用 BG-01 进入生产，或在封面置信度低于 0.75 时擅自决定。
+- 付费封面超时后重复提交；只能使用已保存的 task-id 查询恢复。
+- 遇到异常后尝试改脚本“自修复”。
+
+## 群命令对应关系
+
+首次交接或换机器后，先做只读预检：
+
+```text
+python -m pipeline.workflow preflight --json
+```
+
+必需项未通过时不要开始批次，也不要自行安装或改项目，将缺失项交给总控/Codex。
+
+### 跑一轮素材
+
+1. 用现有飞书连接下载消息里的视频附件。
+2. 保留消息元数据，至少包含消息 ID、群 ID、发送人、附件名和下载时间。
+3. 登记批次：
+
+```text
+python -m pipeline.workflow ingest --source <本地路径> --origin <JSON消息元数据> --json
+```
+
+4. 保存返回的 `batchId` 和原群映射。
+5. 执行返回动作。成功后执行 `postSuccessCommand`（若存在），再循环调用：
+
+```text
+python -m pipeline.workflow next --job <batch-id> --json
+```
+
+### 选题好了
+
+```text
+python -m pipeline.workflow signal --job <batch-id> --event selection_done --event-id <群消息ID> --json
+```
+
+这会冻结已选中项，把其余待选项改为弃选及“未选中·不制作”，然后等待真人剪辑。
+
+### 字幕精修好了
+
+```text
+python -m pipeline.workflow signal --job <batch-id> --event subtitles_done --event-id <群消息ID> --json
+```
+
+执行返回命令后继续调用 `next`。Hermes 工作流会直接整批渲染；不要插入样片人工闸门。旧的手工 `pipeline.render` 命令仍需样片验收，不能用它绕过统一入口。
+
+### 状态、停止、继续、重试
+
+```text
+python -m pipeline.workflow status --job <batch-id> --json
+python -m pipeline.workflow signal --job <batch-id> --event stop --event-id <群消息ID> --json
+python -m pipeline.workflow signal --job <batch-id> --event continue --event-id <群消息ID> --json
+python -m pipeline.workflow retry --job <batch-id> --json
+```
+
+`重试` 只对诊断包明确标记为安全重试的当前步骤生效，其他异常必须交给 Codex。
+
+## 五类动作怎么执行
+
+- `command`：按 `command.argv` 原样执行。退出码为 0 后运行 `postSuccessCommand`（如有），再调用 `next`。
+- `agent_task`：普通任务先运行 `prepareCommand`（任务文件不存在时），完整阅读 `taskFile`，只填写 `proposalFile`，再依次运行 `dryRunCommand`、`applyCommand` 和 `postSuccessCommand`。`taskKind=cover_production` 是特例：按任务产出封面、持久化付费 task-id，然后运行 `finalizeCommand` 和 `postSuccessCommand`。全部成功后调用 `next`。
+- `wait_human`：如有 `syncCommand` 先执行一次，再停止循环，按 `waitingFor` 等待老师、真人剪辑或总控的新群命令。
+- `complete`：发送 `replyText`，关闭本批次主动执行，但保留全部产物。
+- `incident`：发送 `replyText`，停止本批次，不修改脚本，把 `incidentPath` 交给 Codex。
+
+动作 JSON 的 `schemaVersion` 当前为 `1`。未知版本、未知动作或缺少必需字段都按异常处理，不能猜。
+
+封面选择返回 `waitingFor=controller` 时，必须把低置信度序号和候选发给总控。总控逐条明确选择后一次性确认：
+
+```text
+python -m pipeline.cover_selector confirm --job <batch-id> --choice D1=CP-01 --choice D3=SH-01
+```
+
+`--choice` 必须覆盖本次全部低置信度项，然后继续调用 `next`。
+
+## Agent 任务文件
+
+| 环节 | 任务文件 | 提案文件 |
+| --- | --- | --- |
+| 纠错 | `correction-task.md` | `correction-proposals.json` |
+| 选题 | `topic-task.md` | `topic-proposals.json` |
+| 标题 | `title-task.md` | `title-proposals.json` |
+| 高光 | `highlight-task.md` | `highlight-proposals.json` |
+| 标题排版 | `title-layout-task.md` | `title-layout-proposals.json` |
+| 封面选择 | `cover-selector-task.md` | `cover-selector-proposals.json` |
+| 封面生产 | `cover-production-task.md` | `cover-production-task.json` |
+
+所有任务与提案都在 `jobs/<batch-id>/`。必须先 dry-run，再 apply。校验失败时不要自行放宽门槛。
+
+## 重复消息和断点
+
+- 所有群信号都传 `--event-id`。重复消息不会重复推进。
+- 每批同一时间只能有一个执行者；遇到运行锁时等待当前进程，不删除新鲜锁文件。
+- `manifest.json` 决定下一步，不根据群里的旧回复猜阶段。
+- 机器退出或重启后先运行 `reconcile`，再运行 `next`：
+
+```text
+python -m pipeline.workflow reconcile --job <batch-id> --json
+python -m pipeline.workflow next --job <batch-id> --json
+```
+
+## 异常交给 Codex
+
+外部命令非零退出、产物缺失、飞书回读不一致、未知状态或非预期卡点时，记录脱敏命令并生成诊断包：
+
+```text
+python -m pipeline.workflow incident --job <batch-id> --step <步骤> --message <错误摘要> --command <脱敏命令> --exit-code <退出码> --json
+```
+
+诊断包位于：
+
+```text
+jobs/<batch-id>/incidents/<incident-id>/
+  incident.json
+  handoff.md
+  logs/
+```
+
+标准群回复使用返回的 `replyText`：
+
+> 批次 `<batch-id>` 卡在 `<step>`，流程已停止且未修改脚本。诊断编号 `<incident-id>`，请交给 Codex 处理。
+
+## 标准群回复
+
+- 登记：`素材已登记，批次 <batch-id>，开始执行转录。`
+- 待选题：`批次 <batch-id> 已完成 <数量> 条选题和高光，请老师在飞书选题；完成后发送“选题好了”。`
+- 待字幕：`批次 <batch-id> 已冻结 <数量> 条选题；请真人剪辑精修字幕，完成后发送“字幕精修好了”。`
+- 完成：`批次 <batch-id> 已完成：成片、封面和飞书结果均已回写。`
+
+优先使用控制器返回的 `replyText`，避免文案与真实状态不一致。

@@ -33,7 +33,7 @@ function doctor() {
     ["ffprobe", commandExists("ffprobe")],
     ["runtime", (() => {
       try {
-        accessSync(join(runtimeRoot, "cli", "newcut.mjs"), constants.R_OK);
+        accessSync(join(runtimeRoot, "cli", "render-semantic-plan.mjs"), constants.R_OK);
         return true;
       } catch {
         return false;
@@ -41,8 +41,6 @@ function doctor() {
     })()],
   ];
   for (const [name, passed] of checks) console.log(`${passed ? "OK" : "MISSING"} ${name}`);
-  console.log(`${process.env.DOUBAO_API_KEY ? "OK" : "OPTIONAL"} Doubao credential configured`);
-  console.log(`${process.env.TOS_BUCKET ? "OK" : "OPTIONAL"} TOS bucket configured`);
   if (checks.some(([, passed]) => !passed)) process.exitCode = 1;
 }
 
@@ -51,13 +49,11 @@ if (command === "doctor") {
   doctor();
 } else {
   const targets = {
-    process: ["newcut.mjs", args],
     render: ["render-semantic-plan.mjs", args],
-    "prepare-url": ["prepare-asr-url.mjs", args],
   };
   const target = targets[command];
   if (!target) {
-    console.error("Usage: newcut.mjs <doctor|process|render|prepare-url> [...args]");
+    console.error("Usage: newcut.mjs <doctor|render> [...args]");
     process.exit(1);
   }
   const result = spawnSync(process.execPath, [join(runtimeRoot, "cli", target[0]), ...target[1]], {

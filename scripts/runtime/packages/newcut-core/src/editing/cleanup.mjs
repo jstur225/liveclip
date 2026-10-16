@@ -1,17 +1,10 @@
 const DEFAULTS = Object.freeze({
-  maxPauseMs: 520,
-  keepPauseMs: 180,
+  // 正式流程会关闭此旧字词-gap检测，改为注入独立 FSMN-VAD 区间。
+  // 默认值仍与生产阈值一致，避免手工调用恢复已废弃的 400ms 气口。
+  maxPauseMs: 1000,
+  keepPauseMs: 0,
   minRemovalMs: 80,
-  repeatGapMs: 260,
 });
-
-const REPEATABLE_SINGLE_TOKENS = new Set([
-  "我", "你", "他", "她", "它", "这", "那", "就", "是", "对", "嗯", "啊", "呃", "也", "还",
-]);
-
-const REPEATABLE_PHRASES = new Set([
-  "然后", "就是", "这个", "那个", "其实", "因为", "所以", "但是", "可以", "对对",
-]);
 
 function mergeRanges(ranges) {
   const sorted = ranges
@@ -30,6 +23,96 @@ function mergeRanges(ranges) {
   return merged;
 }
 
+function bridgesConfirmedNoSpeech(range) {
+  return (range.reasons || []).some(reason => (
+    String(reason || "").includes("无语音停顿")
+    || String(reason || "").includes("低能量边界")
+  ));
+}
+
+function bridgeTinyRemovalIslands(ranges, maxGapMs = 150, protectedSpans = []) {
+  const bridged = [];
+  for (const raw of ranges) {
+    const current = { ...raw, reasons: [...(raw.reasons || [])] };
+    const previous = bridged.at(-1);
+    const gapMs = previous ? current.startMs - previous.endMs : Number.POSITIVE_INFINITY;
+    const gapContainsVerifiedSpeech = previous && protectedSpans.some(span => (
+      Math.min(current.startMs, span.endMs) > Math.max(previous.endMs, span.startMs)
+    ));
+    // Endpoint padding can leave a one-to-seven-frame silent flash between a
+    // human deletion and an acoustically confirmed pause. Bridge only tiny
+    // islands adjacent to no-speech evidence; never bridge two ordinary
+    // content deletions merely because they are close.
+    if (previous && gapMs >= 0 && gapMs <= maxGapMs
+      && !gapContainsVerifiedSpeech
+      && (bridgesConfirmedNoSpeech(previous) || bridgesConfirmedNoSpeech(current))) {
+      previous.endMs = Math.max(previous.endMs, current.endMs);
+      previous.reasons.push(...current.reasons.filter(reason => !previous.reasons.includes(reason)));
+      previous.residualIslandCleanup = {
+        bridgedGapMs: gapMs,
+        thresholdMs: maxGapMs,
+        requiresNoSpeechEvidence: true,
+      };
+    } else bridged.push(current);
+  }
+  return bridged;
+}
+
+export function closeManualRemovalSeams(words, ranges, maxPauseMs = 1000) {
+  const merged = mergeRanges(ranges).map(range => ({
+    ...range,
+    reason: range.reasons.join("；"),
+  }));
+  if (!merged.length) return [];
+
+  const timedWords = words
+    .filter(word => Number.isFinite(Number(word.startMs))
+      && Number.isFinite(Number(word.endMs))
+      && Number(word.endMs) > Number(word.startMs))
+    .map(word => ({
+      ...word,
+      startMs: Number(word.startMs),
+      endMs: Number(word.endMs),
+    }))
+    .sort((left, right) => left.startMs - right.startMs);
+  const isRemovedWord = word => {
+    const midpoint = (word.startMs + word.endMs) / 2;
+    return merged.some(range => midpoint >= range.startMs && midpoint < range.endMs);
+  };
+  const keptWords = timedWords.filter(word => !isRemovedWord(word));
+  const threshold = Number(maxPauseMs);
+
+  return merged.map(range => {
+    const previous = keptWords
+      .filter(word => word.endMs <= range.startMs)
+      .at(-1);
+    const next = keptWords.find(word => word.startMs >= range.endMs);
+    if (!previous || !next) return range;
+
+    const leftNoSpeechMs = Math.max(0, range.startMs - previous.endMs);
+    const rightNoSpeechMs = Math.max(0, next.startMs - range.endMs);
+    const stitchedNoSpeechMs = leftNoSpeechMs + rightNoSpeechMs;
+    if (stitchedNoSpeechMs <= threshold) return range;
+
+    return {
+      ...range,
+      startMs: previous.endMs,
+      endMs: next.startMs,
+      reason: `${range.reason}；人工删除后拼接静默 ${stitchedNoSpeechMs}ms（>${threshold}ms），边界收口`,
+      seamCleanup: {
+        originalStartMs: range.startMs,
+        originalEndMs: range.endMs,
+        leftNoSpeechMs,
+        rightNoSpeechMs,
+        stitchedNoSpeechMs,
+        thresholdMs: threshold,
+        comparison: "strictly_greater",
+        keepNoSpeechMs: 0,
+      },
+    };
+  });
+}
+
 function detectPauseRemovals(words, options) {
   const removals = [];
   for (let index = 0; index < words.length - 1; index += 1) {
@@ -46,62 +129,10 @@ function detectPauseRemovals(words, options) {
       startMs,
       endMs,
       removedMs: endMs - startMs,
-      reason: `将 ${gap}ms 气口压缩为 ${options.keepPauseMs}ms`,
+      reason: options.keepPauseMs > 0
+        ? `将 ${gap}ms 气口压缩为 ${options.keepPauseMs}ms`
+        : `删除 ${gap}ms 字词间隔`,
     });
-  }
-  return removals;
-}
-
-function detectSingleTokenRepeats(words, options) {
-  const removals = [];
-  let index = 0;
-  while (index < words.length - 1) {
-    const token = words[index].text.trim();
-    if (!REPEATABLE_SINGLE_TOKENS.has(token)) {
-      index += 1;
-      continue;
-    }
-    let end = index;
-    while (
-      end + 1 < words.length
-      && words[end + 1].text.trim() === token
-      && words[end + 1].startMs - words[end].endMs <= options.repeatGapMs
-    ) {
-      end += 1;
-    }
-    if (end > index) {
-      removals.push({
-        type: "repeat",
-        startMs: words[index].startMs,
-        endMs: words[end].startMs,
-        removedMs: words[end].startMs - words[index].startMs,
-        reason: `清理连续口吃式重复“${token}”`,
-      });
-    }
-    index = Math.max(index + 1, end + 1);
-  }
-  return removals;
-}
-
-function detectPhraseRepeats(words, options) {
-  const removals = [];
-  for (let size = 2; size <= 4; size += 1) {
-    for (let index = 0; index + size * 2 <= words.length; index += 1) {
-      const first = words.slice(index, index + size);
-      const second = words.slice(index + size, index + size * 2);
-      const firstText = first.map(word => word.text.trim()).join("");
-      const secondText = second.map(word => word.text.trim()).join("");
-      if (firstText !== secondText || !REPEATABLE_PHRASES.has(firstText)) continue;
-      if (second[0].startMs - first.at(-1).endMs > options.repeatGapMs) continue;
-      removals.push({
-        type: "repeat",
-        startMs: first[0].startMs,
-        endMs: second[0].startMs,
-        removedMs: second[0].startMs - first[0].startMs,
-        reason: `清理口吃式重复短语“${firstText}”`,
-      });
-      index += size * 2 - 1;
-    }
   }
   return removals;
 }
@@ -111,19 +142,27 @@ export function buildCleanupPlan(words, range, config = {}) {
   const scopedWords = words
     .filter(word => word.endMs > range.startMs && word.startMs < range.endMs)
     .sort((a, b) => a.startMs - b.startMs);
-  const autoRemovals = [
-    ...detectPauseRemovals(scopedWords, options),
-    ...detectSingleTokenRepeats(scopedWords, options),
-    ...detectPhraseRepeats(scopedWords, options),
-  ];
+  // 自动层只允许删除纯无声区间。任何“嗯、啊、就就、就是就是”等有声内容
+  // 都必须保留，除非人工在飞书终稿中明确删除并作为 manual range 传入。
+  const autoRemovals = config.autoDetect === false
+    ? []
+    : detectPauseRemovals(scopedWords, options);
   const manualRemovals = (config.removeSourceRangesMs || []).map(rangeItem => ({
+    ...rangeItem,
     type: "manual",
     startMs: Number(rangeItem.startMs),
     endMs: Number(rangeItem.endMs),
     removedMs: Number(rangeItem.endMs) - Number(rangeItem.startMs),
-    reason: rangeItem.reason || "模型确认的重复或口误",
+    reason: rangeItem.reason || "人工确认的媒体删除区间",
   }));
-  const removals = mergeRanges([...autoRemovals, ...manualRemovals])
+  const removals = bridgeTinyRemovalIslands(
+    mergeRanges([...autoRemovals, ...manualRemovals]),
+    Number(config.maxResidualIslandMs ?? 150),
+    (config.protectedSpeechIslands || []).map(span => ({
+      startMs: Number(span.startMs),
+      endMs: Number(span.endMs),
+    })),
+  )
     .map(item => ({
       ...item,
       startMs: Math.max(range.startMs, item.startMs),

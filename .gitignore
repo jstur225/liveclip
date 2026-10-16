@@ -25,8 +25,23 @@ workspace/
 .env
 models/
 ffmpeg/
+/.venv-cover/
+/.venv-sensevoice/
+/.python311/
+/.runtime-cache/
+/素材/
+/out/
+
+# 历史飞书临时导出（正式状态在 jobs/ 与飞书 Base）
+/all_records.json
+/records.json
+/feishu-rows.json
+/feishu_batch_*.json
+/fields.json
+/chengdu_topics*.json
+/test_push.json
 
 # Python 缓存
 __pycache__/
-__pycache__/
 *.pyc
+.pytest_cache/

@@ -1,56 +1,63 @@
 ---
 name: topic
-description: DeepSeek 选题手册（审阅稿 U 编号契约、plan 结构、keywords 要求、preflight 校验）。选题 agent 用。
+description: 本地语义选题操作手册：30条候选、40秒硬门槛、完整语义边界、重复校验以及与标题 Agent 的交接。
 ---
 
-# 选题手册
+# 本地语义选题 Agent
 
-## 产出契约（三个文件）
+## 流程
 
-- `semantic-plan.json` —— 机器可读计划（渲染用）
-- `选题审阅稿.md` —— 本地存档；**审核台在飞书文档**（`feishu_sync doc`）：
-  `## D{N}｜主标题：结论` + 来源行（集数/时间范围/时长/字数）+ 逐句 `[HH:MM:SS] 内容`
-  ；内容行重点词**背景色高亮**（黄色，`text_element_style.background_color = 3`，数字枚举码，
-  嵌在 text_run 内；不是加粗、不是 RGB——详见 docs/archive/feishu-docx-notes.md）
-  ；人工读文档回复「选 1,3,5…」完成筛选
-- `feishu-rows.json` —— 表格行快照（audit，人工可选在表格里勾）
-
-## 输入契约：语义审阅稿.md
-
-- 每行一句：`- [U0000] [HH:MM:SS.mmm - HH:MM:SS.mmm] 文本`
-- **U 编号是最终计划唯一允许引用的边界标识**（0 基，U0000 = 第 0 句）
-- plan 只准引用 U 区间，不许引用具体时间
-
-## 输出契约：semantic-plan.json
-
-每个元素：
-```json
-{
-  "index": 1,
-  "title": "短视频标题，中文 15 字以内",
-  "titleLines": ["完整的话题行", "完整的结论行"],
-  "coreViewpoint": "一句话核心观点",
-  "keywords": ["重点词1", "重点词2"],   // 2~6 个，必须逐字出现在该片段原文，用于字幕高亮
-  "startUtteranceIndex": 0,
-  "endUtteranceIndex": 12,
-  "hook": {"startUtteranceIndex": 5, "endUtteranceIndex": 6, "appeal": [...], "reason": "..."}
-}
+```powershell
+python -m pipeline.topic_agent prepare --job <batch-id> --target-count 30
+# Agent 通读 topic-task.md，填写 topic-proposals.json
+python -m pipeline.topic_agent apply --job <batch-id> --dry-run
+python -m pipeline.topic_agent apply --job <batch-id>
 ```
 
-## keywords 规则（驱动字幕高亮）
+输入必须是 `corrected` 或 `sanitized`，正式应用后进入 `topic_candidates`。
 
-- 2~6 个重点词/词组，每个 2~12 字，不含标点
-- **必须逐字出现在该片段 U 区间原文中**（preflight 会过滤掉原文没有的词，保证高亮一定有效）
-- 宁可少给，不要给原文没有的词
-- 注意：飞书审阅文档的高亮比字幕密得多——`build_review_blocks` 在语义 keywords 之外，
-  还会加片段高频实词（jieba 分词，≥3 次且 ≥2 行）并给无命中行兜底选本行实词（基本每句都有黄底）
+`prepare` 会再次检查字幕表面质量。只要存在行首标点、连续异常标点、纯标点句段或文字/时间轴不一致，就必须停止；不得以“后面再清理”为由继续生成选题或写入飞书。
 
-## 选片标准
+## 职责边界
 
-- 每个片段是一个「完整观点」：向前补齐背景，向后读到论证/案例/回扣完成
-- **至少 1 分钟（60 秒以上），最长 3 分钟**；相邻片段不重复；题材/观点尽量多样（preflight 硬过滤 <60s，跳过并警告）
-- 优先：强观点、干货、情绪高潮、互动爆点、金句、反转
+选题 Agent 只完成：内容价值、自然边界、语义完整、唯一适用账号、两个主题Tag、原文关键词、事实性核心观点，以及可选的原话高光范围。
 
-## preflight 校验（模块内）
+选题 Agent 不生成小红书标题、不读取75标题公式、不写 `semantic-plan.json`、不生成飞书行，也不推进 `planned`。
 
-U 区间越界/倒置、title 为空、titleLines 非 1~2 行、hook 落在正文外 → 跳过该条；全部无效则终止。有效 <15 条自动放大重试一次（全量模式）。
+## 完整性标准
+
+- 开头独立可懂，不从悬空表达开始，除非必要指代已经包含在片段中。
+- 开头不得落在口头重启、上一句的机械重复或只有语气词的复述上；相邻完全复述必须人工判断后再定边界。
+- 中间有观点展开、论据、方法、案例进展或问答回应。
+- 结尾完成结论；可直接排除语义不完整或属于下一话题的尾句。
+- 40秒是入选硬门槛，不是机械扩写目标。只有相关上下文才能纳入边界。
+
+## 高光规则
+
+- 每条可不设高光；没有足够强的中后段原话时填 `null`。
+- 高光只能选择正文中连续1~3句，实际时长不得超过5秒，不得改写或跨段拼接。
+- 高光起点必须在正文第5秒以后；渲染器还会按停顿整理后的正文时间二次校验。
+- 正文前5秒内的第一句、第二句不得复制到片头，避免观众误以为剪辑重复。
+
+## 时长与数量
+
+- 恰好30条候选
+- 最短40秒，最长360秒，优先60~120秒
+- 重叠率达到60%的候选视为重复，整批校验失败
+- 字幕中的真实口语复述不得自动删字；需要删掉的口头重复交给后续剪辑清理，并保留真实时间轴审计。
+
+## 发布Tag
+
+- 每条只能选择一个账号：研究院星座号或商学院商业号。
+- `aiTags` 必须恰好两个，与正文、核心观点和关键词相关，可不带 `#`；每个2~4字并优先使用2字词。
+- Tag 必须低敏感、易传播；禁用“佛学”等敏感表达，避免把完整标题短语直接当Tag。
+- 不要填写固定Tag，也不得与其重复：星座号固定 `#陈安逸 #星图深处 #十二星座`；商业号固定 `#陈安逸 #星图深处 #疗愈商业`。
+
+## 产物
+
+- `topic-task.json` / `topic-task.md`
+- `topic-proposals.json`
+- `topic-candidates.json`
+- `选题候选审阅稿.md`
+
+完成后交给标题 Agent：`python -m pipeline.title_agent prepare --job <batch-id>`。

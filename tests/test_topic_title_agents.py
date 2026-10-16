@@ -1,0 +1,415 @@
+import json
+
+import pytest
+
+import pipeline.title_agent as title_module
+import pipeline.topic_agent as topic_module
+from pipeline.core.job import STAGES
+from pipeline.title_agent import (TitleProposalError, build_publish_tags,
+                                  validate_title_payload)
+from pipeline.topic_agent import (
+    TopicProposalError,
+    source_fingerprint,
+    validate_topic_payload,
+)
+
+
+def utterances(count=8, step_ms=15000, duration_ms=4000):
+    rows = []
+    for i in range(count):
+        text = f"第{i + 1}句讨论私域团队和成交方法"
+        chars = list(text)
+        rows.append({
+            "start_time": i * step_ms,
+            "end_time": i * step_ms + duration_ms,
+            "text": text,
+            "words": [
+                {
+                    "text": char,
+                    "start_time": i * step_ms + int(duration_ms * j / len(chars)),
+                    "end_time": i * step_ms + int(duration_ms * (j + 1) / len(chars)),
+                }
+                for j, char in enumerate(chars)
+            ],
+        })
+    return rows
+
+
+def topic(index=1, start=0, end=3):
+    hook_start = min(start + 1, end)
+    return {
+        "topicIndex": index,
+        "startUtteranceIndex": start,
+        "endUtteranceIndex": end,
+        "coreViewpoint": "私域团队需要明确分工才能提高成交",
+        "account": ["商学院商业号"],
+        "aiTags": ["私域经营", "团队管理"],
+        "keywords": ["私域团队", "成交方法"],
+        "openingReason": "从团队问题开始，脱离前文也能理解",
+        "closingReason": "在解决方法和结论说完后结束",
+        "completenessReason": "包含问题、原因、方法和最后结论",
+        "selectionReason": "有具体方法且适合商业账号传播",
+        "hook": {
+            "startUtteranceIndex": hook_start,
+            "endUtteranceIndex": hook_start,
+            "reason": "中段直接提出团队问题",
+        },
+    }
+
+
+def topic_payload(rows, source_rows, target_count):
+    return {
+        "version": 1,
+        "batchId": "b1",
+        "sourceFingerprint": source_fingerprint(source_rows),
+        "targetCount": target_count,
+        "proposals": rows,
+    }
+
+
+def test_stage_flow_places_topic_candidates_before_planned():
+    assert STAGES.index("corrected") < STAGES.index("topic_candidates")
+    assert STAGES.index("topic_candidates") < STAGES.index("planned")
+
+
+def test_topic_agent_stops_before_selection_when_subtitle_surface_is_dirty():
+    rows = utterances(count=1)
+    rows[0]["text"] = f"，{rows[0]['text']}，，"
+
+    with pytest.raises(SystemExit, match="选题已停止.*字幕表面质量未通过"):
+        topic_module._surface_quality_or_exit(rows)
+
+
+def test_topic_agent_accepts_semantic_clip_over_40_seconds_without_title():
+    rows = utterances()
+    checked = validate_topic_payload(
+        topic_payload([topic()], rows, 1), rows,
+        batch_id="b1", fingerprint=source_fingerprint(rows), target_count=1)
+
+    assert checked[0]["durationMs"] == 49000
+    assert checked[0]["coreViewpoint"].startswith("私域团队")
+    assert checked[0]["account"] == ["商学院商业号"]
+    assert checked[0]["aiTags"] == ["私域经营", "团队管理"]
+    assert "title" not in checked[0]
+
+
+@pytest.mark.parametrize("accounts", [[], ["研究院星座号", "商学院商业号"]])
+def test_topic_agent_requires_exactly_one_account(accounts):
+    rows = utterances()
+    proposal = topic()
+    proposal["account"] = accounts
+    with pytest.raises(TopicProposalError, match="必须且只能包含一个"):
+        validate_topic_payload(
+            topic_payload([proposal], rows, 1), rows,
+            batch_id="b1", fingerprint=source_fingerprint(rows), target_count=1)
+
+
+@pytest.mark.parametrize("tags", [
+    ["只有一个"],
+    ["重复主题", "重复主题"],
+    ["疗愈商业", "团队管理"],
+    ["冥王星一宫", "创伤"],
+    ["佛学智慧", "境界"],
+])
+def test_topic_agent_requires_two_unique_nonfixed_ai_tags(tags):
+    rows = utterances()
+    proposal = topic()
+    proposal["aiTags"] = tags
+    with pytest.raises(TopicProposalError, match="aiTags|AI主题Tag"):
+        validate_topic_payload(
+            topic_payload([proposal], rows, 1), rows,
+            batch_id="b1", fingerprint=source_fingerprint(rows), target_count=1)
+
+
+def test_topic_agent_rejects_filler_only_opening():
+    rows = utterances()
+    rows[0]["text"] = "嗯"
+    with pytest.raises(TopicProposalError, match="开头只有语气词"):
+        validate_topic_payload(
+            topic_payload([topic()], rows, 1), rows,
+            batch_id="b1", fingerprint=source_fingerprint(rows), target_count=1)
+
+
+def test_topic_agent_rejects_exact_repeat_at_opening():
+    rows = utterances()
+    rows[1]["text"] = rows[0]["text"]
+    with pytest.raises(TopicProposalError, match="开头连续两句完全重复"):
+        validate_topic_payload(
+            topic_payload([topic()], rows, 1), rows,
+            batch_id="b1", fingerprint=source_fingerprint(rows), target_count=1)
+
+
+def test_topic_agent_accepts_protected_brand_spelling():
+    rows = utterances()
+    rows[0]["text"] += "心礦"
+    proposal = topic()
+    proposal["coreViewpoint"] = "心礦品牌内容需要保持官方写法"
+    proposal["keywords"] = ["心礦", "成交方法"]
+
+    checked = validate_topic_payload(
+        topic_payload([proposal], rows, 1), rows,
+        batch_id="b1", fingerprint=source_fingerprint(rows), target_count=1)
+
+    assert checked[0]["keywords"][0] == "心礦"
+
+
+def test_topic_agent_rejects_short_clip_and_title_leakage():
+    rows = utterances(step_ms=9000)
+    with pytest.raises(TopicProposalError, match="40~600"):
+        validate_topic_payload(
+            topic_payload([topic()], rows, 1), rows,
+            batch_id="b1", fingerprint=source_fingerprint(rows), target_count=1)
+
+
+def test_topic_agent_rejects_hook_in_first_five_seconds_over_three_sentences_or_five_seconds():
+    rows = utterances()
+    early = topic()
+    early["hook"]["startUtteranceIndex"] = 0
+    early["hook"]["endUtteranceIndex"] = 0
+    with pytest.raises(TopicProposalError, match="前5秒"):
+        validate_topic_payload(
+            topic_payload([early], rows, 1), rows,
+            batch_id="b1", fingerprint=source_fingerprint(rows), target_count=1)
+
+    too_long = topic(end=4)
+    too_long["hook"]["startUtteranceIndex"] = 1
+    too_long["hook"]["endUtteranceIndex"] = 4
+    with pytest.raises(TopicProposalError, match="1~3"):
+        validate_topic_payload(
+            topic_payload([too_long], rows, 1), rows,
+            batch_id="b1", fingerprint=source_fingerprint(rows), target_count=1)
+
+    over_five_seconds = topic()
+    over_five_seconds["hook"]["startUtteranceIndex"] = 1
+    over_five_seconds["hook"]["endUtteranceIndex"] = 2
+    with pytest.raises(TopicProposalError, match="不能超过5秒"):
+        validate_topic_payload(
+            topic_payload([over_five_seconds], rows, 1), rows,
+            batch_id="b1", fingerprint=source_fingerprint(rows), target_count=1)
+
+    leaking = topic()
+    leaking["title"] = "不该在这里生成标题"
+    rows = utterances()
+    with pytest.raises(TopicProposalError, match="禁止生成标题"):
+        validate_topic_payload(
+            topic_payload([leaking], rows, 1), rows,
+            batch_id="b1", fingerprint=source_fingerprint(rows), target_count=1)
+
+
+def test_topic_agent_rejects_heavily_overlapping_candidates():
+    rows = utterances(count=10)
+    first = topic(index=1, start=0, end=4)
+    second = topic(index=2, start=1, end=5)
+    with pytest.raises(TopicProposalError, match="重叠"):
+        validate_topic_payload(
+            topic_payload([first, second], rows, 2), rows,
+            batch_id="b1", fingerprint=source_fingerprint(rows), target_count=2)
+
+
+def candidate():
+    rows = utterances()
+    return validate_topic_payload(
+        topic_payload([topic()], rows, 1), rows,
+        batch_id="b1", fingerprint=source_fingerprint(rows), target_count=1)[0]
+
+
+def test_account_specific_publish_tags_are_ordered_and_exact():
+    business = candidate()
+    assert build_publish_tags(business) == [
+        "#陈安逸", "#星图深处", "#疗愈商业", "#私域经营", "#团队管理"]
+
+    astrology = {**business, "account": ["研究院星座号"],
+                 "aiTags": ["情绪疗愈", "关系成长"]}
+    assert build_publish_tags(astrology) == [
+        "#陈安逸", "#星图深处", "#十二星座", "#情绪疗愈", "#关系成长"]
+
+
+def test_title_agent_accepts_exactly_one_formula_title_with_evidence():
+    rows = utterances()
+    payload = {
+        "batchId": "b1",
+        "sourceFingerprint": "source-fp",
+        "formulaLibraryFingerprint": "formula-fp",
+        "proposals": [{
+            "topicIndex": 1,
+            "title": "私域成交的真正关键",
+            "shortTitle": "私域成交关键",
+            "formulaId": 7,
+            "evidence": "私域团队和成交方法",
+            "reason": "内容揭示团队分工背后的成交原因，匹配好奇缺口公式",
+        }],
+    }
+
+    checked = validate_title_payload(
+        payload, [candidate()], rows, batch_id="b1",
+        source_fp="source-fp", formula_fp="formula-fp")
+
+    assert checked == [{
+        "topicIndex": 1,
+        "title": "私域成交的真正关键",
+        "shortTitle": "私域成交关键",
+        "formulaId": 7,
+        "formulaType": "好奇缺口",
+        "evidence": "私域团队和成交方法",
+        "reason": "内容揭示团队分工背后的成交原因，匹配好奇缺口公式",
+    }]
+
+
+def test_title_agent_rejects_multiple_title_candidates():
+    rows = utterances()
+    payload = {
+        "batchId": "b1",
+        "sourceFingerprint": "source-fp",
+        "formulaLibraryFingerprint": "formula-fp",
+        "proposals": [{
+            "topicIndex": 1,
+            "title": "私域成交的真正关键",
+            "shortTitle": "私域成交关键",
+            "formulaId": 7,
+            "evidence": "私域团队和成交方法",
+            "reason": "根据原文内容匹配好奇缺口公式",
+            "alternativeTitles": ["另一个标题"],
+        }],
+    }
+
+    with pytest.raises(TitleProposalError, match="禁止输出多个"):
+        validate_title_payload(
+            payload, [candidate()], rows, batch_id="b1",
+            source_fp="source-fp", formula_fp="formula-fp")
+
+
+def test_title_agent_accepts_protected_brand_spelling():
+    rows = utterances()
+    rows[0]["text"] += "心礦"
+    payload = {
+        "batchId": "b1",
+        "sourceFingerprint": "source-fp",
+        "formulaLibraryFingerprint": "formula-fp",
+        "proposals": [{
+            "topicIndex": 1,
+            "title": "心礦为什么坚持陪伴式教学",
+            "shortTitle": "心礦陪伴教学",
+            "formulaId": 7,
+            "evidence": "心礦",
+            "reason": "品牌写法准确，标题与原文观点一致",
+        }],
+    }
+
+    checked = validate_title_payload(
+        payload, [candidate()], rows, batch_id="b1",
+        source_fp="source-fp", formula_fp="formula-fp")
+
+    assert checked[0]["title"].startswith("心礦")
+
+
+@pytest.mark.parametrize(("field", "value", "message"), [
+    ("title", "私域成交关键😀", "标题不能包含Emoji"),
+    ("shortTitle", "私域成交😀", "短标题不能包含Emoji"),
+    ("shortTitle", "私域成交真正关键点", "不超过8字"),
+])
+def test_title_agent_rejects_emoji_and_overlong_short_title(field, value, message):
+    rows = utterances()
+    proposal = {
+        "topicIndex": 1,
+        "title": "私域成交的真正关键",
+        "shortTitle": "私域成交关键",
+        "formulaId": 7,
+        "evidence": "私域团队和成交方法",
+        "reason": "内容揭示团队分工背后的成交原因，匹配好奇缺口公式",
+    }
+    proposal[field] = value
+    payload = {
+        "batchId": "b1",
+        "sourceFingerprint": "source-fp",
+        "formulaLibraryFingerprint": "formula-fp",
+        "proposals": [proposal],
+    }
+    with pytest.raises(TitleProposalError, match=message):
+        validate_title_payload(
+            payload, [candidate()], rows, batch_id="b1",
+            source_fp="source-fp", formula_fp="formula-fp")
+
+
+def test_two_agent_file_flow_only_builds_feishu_rows_after_title(tmp_path, monkeypatch):
+    directory = tmp_path / "b1"
+    directory.mkdir()
+    source_rows = utterances()
+    (directory / "semantic-source.json").write_text(
+        json.dumps({"result": {"utterances": source_rows}}, ensure_ascii=False),
+        encoding="utf-8")
+    state = {
+        "batchId": "b1",
+        "sourcePath": "E:/video.mp4",
+        "stage": "corrected",
+        "artifacts": {},
+        "orchestration": {"origin": {
+            "materialType": "直播素材｜0910晚间",
+        }},
+    }
+
+    def read_manifest(_):
+        return state
+
+    def update_manifest(_, artifacts=None, **kwargs):
+        state.update({key: value for key, value in kwargs.items() if value is not None})
+        state["artifacts"].update(artifacts or {})
+        return state
+
+    def advance_stage(_, stage, artifacts=None):
+        state["stage"] = stage
+        state["artifacts"].update(artifacts or {})
+        return state
+
+    for module in (topic_module, title_module):
+        monkeypatch.setattr(module, "job_dir", lambda *_: directory)
+        monkeypatch.setattr(module, "read_manifest", read_manifest)
+        monkeypatch.setattr(module, "update_manifest", update_manifest)
+        monkeypatch.setattr(module, "advance_stage", advance_stage)
+
+    task = topic_module.prepare_task("b1", target_count=1)
+    proposal_path = directory / topic_module.PROPOSALS_JSON
+    proposals = json.loads(proposal_path.read_text(encoding="utf-8"))
+    proposals["proposals"] = [topic()]
+    proposal_path.write_text(
+        json.dumps(proposals, ensure_ascii=False), encoding="utf-8")
+
+    topic_module.apply_proposals("b1")
+
+    assert state["stage"] == "topic_candidates"
+    assert not (directory / "feishu-rows.json").exists()
+    assert task["policy"]["agentScope"].startswith("只判断内容价值")
+
+    title_task = title_module.prepare_task("b1")
+    title_path = directory / title_module.PROPOSALS_JSON
+    title_payload = json.loads(title_path.read_text(encoding="utf-8"))
+    title_payload["proposals"] = [{
+        "topicIndex": 1,
+        "title": "私域成交的真正关键",
+        "shortTitle": "私域成交关键",
+        "formulaId": 7,
+        "evidence": "私域团队和成交方法",
+        "reason": "内容揭示团队分工背后的成交原因，匹配好奇缺口公式",
+    }]
+    title_path.write_text(
+        json.dumps(title_payload, ensure_ascii=False), encoding="utf-8")
+
+    title_module.apply_proposals("b1")
+
+    plan = json.loads((directory / "semantic-plan.json").read_text(encoding="utf-8"))
+    rows = json.loads((directory / "feishu-rows.json").read_text(encoding="utf-8"))["rows"]
+    assert state["stage"] == "planned"
+    assert title_task["policy"]["output"] == "每条选题只输出一个最终标题和一个8字内短标题"
+    assert plan[0]["title"] == "D1｜私域成交的真正关键"
+    assert plan[0]["shortTitle"] == "私域成交关键"
+    assert plan[0]["publishTags"] == [
+        "#陈安逸", "#星图深处", "#疗愈商业", "#私域经营", "#团队管理"]
+    assert plan[0]["videoDescription"] == (
+        "私域成交的真正关键\n"
+        "#陈安逸 #星图深处 #疗愈商业 #私域经营 #团队管理")
+    assert plan[0]["titleAudit"]["formulaId"] == 7
+    assert rows[0]["title"] == "D1｜私域成交的真正关键"
+    assert rows[0]["shortTitle"] == "私域成交关键"
+    assert rows[0]["videoDescription"] == plan[0]["videoDescription"]
+    assert rows[0]["materialType"] == "直播素材｜0910晚间"
+    assert "materialNote" not in rows[0]
+    assert "[00:00:00]" in rows[0]["content"]

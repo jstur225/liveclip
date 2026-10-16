@@ -1,75 +1,170 @@
 # liveclip
 
-把直播/访谈/长视频切成可发布的观点短视频：本地转录 → AI 纠错（可选）→ 词义替换 → AI 选题 → 飞书双台审稿 → 渲染成片。各环节独立 agent + skill，中间产物落 `jobs/<batch-id>/`，由 manifest 状态机驱动；manifest 状态可镜像到飞书「批次进度」表远程查看。
+完整业务和质量规则以 `docs/LIVECLIP_WORKFLOW.md` 为唯一总说明。Hermes 执行方式见根目录 `HERMES.md`。
+
+生产统一入口是 `pipeline.workflow`：素材登记后按顺序完成转录、纠错、选题、标题、飞书推送、高光、人工等待、字幕终稿、标题排版、整批渲染、封面和结果回写。`manifest.json` 是机器状态唯一真源；飞书人工标题、字幕、账号和选题状态是内容唯一真源。
+
+Hermes 流程在字幕精修后使用受 run-id 约束的直接整批渲染；手工调用旧 `pipeline.render` 仍保留样片验收闸门。`xingzuo-cover` contract v1 能力保留，但 `AUTO_COVER_PIPELINE_ENABLED=false`，当前所有批次在视频渲染完成后暂停封面，不生图、不上传；既有 manifest 和已完成批次不改写。
 
 ## 触发方式
 
-- **「切 <视频>」**：自动起 transcriber agent，新建 batch 走完整流水线
-- **「继续 batch <id>」**：按 manifest.stage 从下一步继续（各 agent 均从 stage 校验开始）
-- **「渲染 batch <id> --only 1,3」**：跳过选题，直接渲染指定 index 的切片（要求 stage 已过 selected）
+- **「跑一轮素材」**：通过 `pipeline.workflow ingest/next` 新建并推进批次，直到等待老师选题
+- **「纠错 batch <id>」**：准备本地 Agent 任务包、生成提案、干跑验证、正式应用
+- **「选题 batch <id>」**：先运行语义选题 Agent，再运行标题 Agent；两个 Agent 中间不要求用户介入
+- **「选题好了 / 字幕精修好了 / 继续」**：使用 `pipeline.workflow signal`，再按 `next` 返回动作继续
 
-## 环节拓扑
+## Agent 路由
 
+| agent | 当前状态 | 职责 |
+|---|---|---|
+| transcriber | 可用 | 抽取音频并用 SenseVoice 转录，输出简体中文和时间轴 |
+| corrector | 可用 | 通读任务包并生成纠错提案；由 `correct_agent` 校验和应用 |
+| topic-finder | 可用 | 通读整场生成恰好30条40秒以上、语义完整的候选；可选正文第5秒后的1~3句且总长≤5秒的高光；禁止生成标题 |
+| title-writer | 可用 | 读取候选和75公式，每条只生成一个正式标题；完成后组装完整飞书行 |
+| human-selector | 可用 | 推送完整行、等待人工修改、从飞书读回标题/字幕/状态/账号；不再直接生成旧 selected-plan |
+| subtitle-reader | 可用，西安已实跑 | 把飞书人工终稿编译成唯一录制计划；允许删句，严格校验时间轴，不做语义改写 |
+| title-layout | 可用，西安D1已实跑 | 飞书终稿后决定1~2行语义分行和唯一标黄词；不输出字号，生成带指纹的布局计划 |
+| clipper | 可用，西安已出新样片 | 只读取 layout_ready 计划；消费独立FSMN-VAD无语音审计、逐行libass实测80%、高光安全校验、单行语义字幕和机器审计 |
+| cover-designer | `xingzuo-cover` contract v1，当前总入口暂停 | 恢复开关后完整读取外部 Skill，为全部选中记录生成可追溯方案并自动质检；暂停期间不得创建、继续或上传封面 |
+
+## 本地纠错契约
+
+```powershell
+python -m pipeline.correct_agent prepare --job <batch-id>
+# Agent 阅读 correction-task.md 并填写 correction-proposals.json
+python -m pipeline.correct_agent apply --job <batch-id> --dry-run
+python -m pipeline.correct_agent apply --job <batch-id>
 ```
-素材 → [transcriber] 转录 → [corrector] 纠错（可选，默认跳过）→ [sanitizer] 词义替换 → [topic-finder] 选题 → 飞书双台
-      → [human-selector] 人工勾选 → [clipper] 渲染 → out/
+
+`prepare` 只接受 `transcribed`；正式 `apply` 成功后进入 `corrected`。执行程序不做语义判断，也不调用远程模型，只负责以下边界：
+
+1. 校验批次、转录指纹和逐句原文，拒绝陈旧提案。
+2. `prepare` 和 `apply` 都实时读取飞书“纠错词”表；两次词表指纹不同则拒绝陈旧任务。
+3. 第一轮任务只向 Agent 展示词表“识别词”作为保护词，不展示“纠正词”；所有识别词必须原样保留，Agent 只负责结合完整上下文理清语义并修正其他确定的 ASR 错字和断句。
+4. 第一轮通过后先落盘独立语义中间稿和审计；第二轮再由程序按最长识别词优先、非级联规则严格执行 `识别词 → 纠正词`，禁止 Agent 解释、近义改写或提前替换。
+5. 新未知词按原词去重，同时写“识别词”和自动提取的“上下文”（前句 + 原句 + 后句）；“纠正词”留空，永不覆盖已有人工内容。缺少上下文时拒绝创建。
+6. 校验简体、置信度、相似度、长度变化和修改理由；任何删除非标点字符的自动纠错提案整批拒绝，口误和复述必须留给人工终稿。
+7. 等长修改保留原词时间戳；只允许有证据地补回漏识别文字，并在原句区间重建词时间轴。
+8. 应用前保存转录基线，分别落盘第一轮语义稿、第一轮报告、第二轮词表报告和最终总审计。
+9. 任一提案或任一轮校验不合法时整批拒绝，不产生部分写入。
+
+## 选题与标题契约
+
+```powershell
+python -m pipeline.topic_agent prepare --job <batch-id> --target-count 30
+# Agent 填写 topic-proposals.json
+python -m pipeline.topic_agent apply --job <batch-id> --dry-run
+python -m pipeline.topic_agent apply --job <batch-id>
+
+python -m pipeline.title_agent prepare --job <batch-id>
+# Agent 填写 title-proposals.json
+python -m pipeline.title_agent apply --job <batch-id> --dry-run
+python -m pipeline.title_agent apply --job <batch-id>
 ```
 
-| agent | 环节 | 产出 | stage |
-|---|---|---|---|
-| transcriber | 抽音频 + faster-whisper（默认 large-v3-turbo） | semantic-source.json / transcript.json / 语义审阅稿.md | transcribed |
-| corrector | DeepSeek 三轮纠错（普通 + 上下文 few-shot + 整段通读，1:1 字数不变式）——**用户 2026-08-07 拍板：升级 large-v3-turbo 后默认跳过纠错**，转写完直接 `update_manifest(stage="corrected")` 过门；纠错仅作按需回退手段（审阅稿错字太多时再跑 correct.py） | 纠错后 source + 审阅稿 | corrected |
-| sanitizer | 词义替换（`python -m pipeline.sanitize --job <id>`）：通道 A 词表直替 + 通道 B DeepSeek 按 direction 识别词表外风险词；只改句内文本不动时间轴；替换点写 sanitize-report.json，审阅稿**加粗标注**（用户可见可审） | sanitize-report.json + 覆写 source | sanitized |
-| topic-finder | DeepSeek 选题（含 keywords）+ 写表格 + doc 阅读台 | semantic-plan.json + 选题审阅稿.md + feishu-rows.json + 文档 | awaiting_selection |
-| human-selector | 用户在飞书双台审稿（文档通读 + 表格勾选）→ pull 读回 → 过滤 | selected-plan.json | selected |
-| clipper | newcut 引擎渲染 | out/<NN>_*.mp4 + subtitles/ + render-report.json | rendered |
+`topic_agent` 只输出内容与边界，正式应用后进入 `topic_candidates`；`title_agent` 每条只接受一个可追溯到75公式的标题，完成后才生成 `semantic-plan.json`、`feishu-rows.json` 并进入 `planned`。
 
-## 文件契约
+## 字幕回读与录制目标契约（下一阶段）
 
-- **唯一状态源**：`jobs/<batch-id>/manifest.json`（batchId/sourcePath/stage/status/artifacts/error）。所有环节先 `require_stage` 再干活，干完 `advance_stage`；状态机拒绝回退。stage 链：`created → transcribed → corrected → sanitized → planned → awaiting_selection → selected → rendered`（sanitize 与 correct 都在选题前，纠错跳过时 sanitize 直接吃转录产物）。
-- **batch-id**：`b<YYYYMMDD_HHMMSS>_<4hex>`；退出码 0=ok / 1=fail / 2=可重试超时（飞书 pull）/ 3=不完整（0 选中）。
-- **状态镜像**：`feishu_sync mirror --job <id> [--progress "45%"]` 把 manifest 状态 upsert 到飞书「批次进度」表（远程看进度）；transcribe 转写中每 50 段自动上报百分比，未配置凭据时静默跳过。
-- **产物不可变**：上游文件下游只读；改 plan 只能经 `python -m pipeline.plan` 重新生成，不手改 JSON。
-- **U 编号是唯一边界标识**：plan 只引用 `startUtteranceIndex/endUtteranceIndex`（0 基 U 区间），审阅稿/时间轴都从它推导。
-- 每环节命令形态（cwd=项目根）：`python -m pipeline.{transcribe,correct,sanitize,topics,plan,render}` + `feishu_sync {init,push,pull,status,mirror,doc}`。详见各 skill。
-- **高风险词表**：`config/highrisk_words.json`（用户维护：direction=AI 方向规则，pairs=确定性直替词表）——词表不用穷举，AI 通道按 direction + 词表样例识别词表外风险词。
+### subtitle-reader
+
+飞书表格是人工审阅后的唯一真源，必须同时读回：`标题`、`内容`、`状态`、`适用账号`。其中“内容”字段按以下规则编译：
+
+1. 每个非空行必须是 `[HH:MM:SS] 文本`，小时位不得按分钟解析。
+2. 时间戳必须非递减，并能唯一匹配当前批次 `semantic-source.json` 中的原始句；原素材同一秒有多句时按原文相似度和顺序消歧，无法唯一确定就拒绝。
+3. 人工可以修改某行文字；保留原句音频时间，只替换烧录字幕文字。
+4. 人工删掉同一行里的连续文字时，按 SenseVoice 逐字时间剪掉对应音视频；替换文字只改字幕，不剪音频。
+5. 人工可以直接删除一行或连续多行；删除即表示对应音视频区间也不录制，不允许渲染器把本地旧字幕补回来。
+   直播点名沿用现有转录与纠错结果，不增加自动人名识别规则；人工确认某一整行是在点在线学员姓名或昵称时，直接删除整行，由本规则同步删除该行字幕、音频和画面。
+6. 第一行或最后一行被删除时，成片边界随人工稿收缩；中间删行时生成明确的媒体移除区间。
+7. 人工新增了无法匹配的时间戳、时间倒序、同秒行数超出原稿或空文本时整条拒绝，不得静默回退本地稿。
+8. 编译结果写独立审计文件，记录保留行、改字行、行内删除、整行删除、最终时长和飞书记录指纹；成功后才进入目标 stage=`subtitle_approved`。
+
+### title-layout
+
+1. 只接受 `subtitle_approved`，先运行 `python -m pipeline.title_layout prepare --job <batch-id>`。
+2. 行数由程序硬判：竖屏标题1~8个有效字符固定单行，9个及以上固定双行，横屏固定单行；任务逐条写入 `requiredLineCount`。Agent 只决定双行时的语义切点、一个2~8字完整标黄词和理由；双行每行至少4个有效字符、字数差不超过3，拼接必须逐字等于飞书标题。
+3. 禁止输出字号和坐标。正式 apply 校验通过后生成 `title-layout-selection.json`、`render-layout-plan.json` 并进入 `layout_ready`。
+4. 标黄词必须完整落在唯一一行，不得选“为什么/怎么/是否/吗/么/呢”等问句尾巴。
+
+### clipper
+
+1. 只接受 `layout_ready`，只读带字幕终稿与标题布局双重指纹的 `render-layout-plan.json`。
+2. 标题、字幕、账号和删句区间全部来自飞书人工终稿；本地 `semantic-plan.json` 只提供原始时间轴证据。
+3. 第一轮取最少1条、最多3条样片，合计覆盖字幕改字、行内删句、整行删句；同一条同时覆盖三类时只录这一条。
+4. 样片必须检查画面、音频、字幕文字、字幕时序、删句是否真正从音视频移除。
+5. 样片通过后才允许整批录制；缺片或校验失败不得把 stage 标成 `rendered`。
+6. 自动后期消费独立 `speech-activity.json`：FSMN-VAD 判断人声，波形聚合被不超过100ms短杂音打断的同一停顿并精修边界；连续无人讲话严格超过1秒时，音画整段删除且不保留气口。批准字幕只证明文字对应的真实发声应保留，不能把 ASR `sourceSpans` 整段当成连续人声；无语音候选与字幕时间框冲突时，只保护 VAD 已确认的人声小岛及前后150ms边缘，剩余片段各自仍严格超过1秒就删除。人工删除媒体区间后还要复核拼接接缝和不超过150ms的无语音短残留，但任何桥接不得穿过已确认人声小岛；正文切口做20ms音频淡化。人工删除句首重复词时，在后一次正确表达前的低能量区保留最多150ms自然前摇，淡入必须落在前摇而不是辅音起音上；不得生成画面或恢复被删有声内容。不得自动删除“嗯、啊、就就”等检测到的人声。
+7. 高光只能是正文中连续1~3句且最终时长不超过5秒；停顿整理后起点不足5秒则自动取消前置。高光媒体边界严格等于所选句段，不得用前后补边跨入相邻字词。
+8. 1080×1920成片字幕固定85px；每个字幕事件只显示一行、最多13字，超量按标点/词边界/停顿拆成下一个逐字时间轴事件，禁止换行或缩字号。短“嗯/啊/哎”等保留音频但并入相邻语义字幕，所有相邻字幕必须零重叠。标题上下行是两个独立事件，每行分别用libass真实试绘到画布80%±1%，字号允许不同。
+9. 媒体删除穿过保留字幕时必须把整条人工终稿重新映射到剩余语音；渲染前逐条校验去标点字符序列，除人工明确删除外不得丢字。句首删重复词时用后续低能量区修正字符比例切口，并保留其尾部最多150ms无声前摇；低能量建议切口若进入批准 `sourceSpans`，必须自动钳制并留审计，不再要求老师二次判断。
 
 ## 硬性规则
 
-1. **全 ASCII 路径**：新增文件/目录名只用 ASCII；libass 在 Windows 打不开非 ASCII 的 .ass 路径（引擎已把非 ASCII .ass redirect 到 %TEMP%，不要回退）。
-2. **凭据只进 `.env`**（gitignored）：App Secret / API Key 不打印、不写进对话/文档/日志；`.env.example` 只放键名。
-3. **UTF-8 输出**：python 一律 venv 解释器，入口 `ensure_utf8_stdout()`；写文件用 atomic_write。
-4. **python 用 venv**：`C:/Users/Win11/.workbuddy/binaries/python/envs/default/Scripts/python.exe`（有 faster-whisper/openai；系统 PATH python 3.13 是 GBK console，不要用）。node 用 `C:/Users/Win11/.workbuddy/binaries/node/versions/22.22.2/node.exe`（config.NODE_EXE）。
-5. **模型**：`models/faster-whisper-large-v3-turbo`（CPU int8，用户 2026-08-07 拍板升级，small 的识别垃圾纠错救不回来）；回退 `.env` 写 `WHISPER_MODEL=faster-whisper-small`。DeepSeek 三轮纠错（普通 + 上下文 few-shot + 整段通读）兜底同音错字，纯 ASR 垃圾（无实义字组合）纠错无解。
-6. **render 命令形态固定**：`node scripts/newcut.mjs render --video V --transcript T --plan P --output O`，cwd=项目根，不要改参数名。
-7. **不回退渲染 bug 修复**（在 subtitles.mjs / render-semantic-plan.mjs）：音频淡出用 `afade`（不是 fade）；transition 时长取 `clip.transition?.durationMs`；跳过 0 时长黑场段；滤镜路径 escapeFilterPath；**VFR 源绝不在单段上加 fps 滤镜**（会放大 concat 输出时长，149s 计划出 730s 片——fps 只能在 concat 之后统一加）；libass 非 ASCII 临时目录方案；MarginV = 屏高 30% 比例制；keywords 高亮（`{\c&H0038E8FF&}词{\c&H00FAFAFA&}`，结束色=Default 主色）——全部是行为，不是可重构的实现细节。
-8. **输出校验**：clipper 渲染后 mp4 数必须等于计划条数，缺哪个 index 显式列出并失败，绝不静默部分成功。
+1. 转录只用 SenseVoice，不得接回 faster-whisper。
+2. 转录和纠错结果统一为简体中文。
+3. 不复用旧选题、旧人工审核或历史字幕修改结果来冒充本轮纠错。
+4. 纠错提案必须由本地 Agent 结合前后文判断；不得用固定替换表冒充 Agent。
+5. `manifest.json` 是唯一阶段状态源。
+6. 凭据只进入 `.env`，不得输出到日志或文档。
+7. 只有 `planned` 才允许推飞书；只有 `layout_ready` 且覆盖三类修改的样片经用户验收后才允许整批录制。
+8. 纠错词的唯一真源是飞书“纠错词”表；`correction-lexicon.json` 只是本批次审计快照。
+9. 飞书人工修改后的标题、字幕、状态和账号是后续唯一真源；禁止本地旧值覆盖人工值。
+10. 人工从飞书删除行内文字或整行字幕，等同于删除对应逐字/整句音视频区间，不是只隐藏字幕。
+11. 字幕回读解析失败必须整条报错，禁止静默使用本地字幕兜底。
+12. 正式整批录制前必须先通过1~3条样片，并覆盖改字、行内删句、整行删句三类验收。
+13. 人工只负责错别字和明确不要的语义内容；自动录制层不得清理检测到的有声口吃或口头禅，只删除FSMN-VAD确认的超过1秒无语音区间。
+14. 画面标题等于飞书标题去除 `D1｜`/`第一条｜` 等管理序号；文件名可以保留序号。
+15. 标题分行与标黄必须在 `title-layout` 固化；渲染器只执行逐行80%测量。布局或测量审计失败不得渲染。
+16. 高光只能复制人工批准的完整句段，禁止为“自然切点”跨句补入前一个末字或后一个语气词；自然度只用音视频淡入淡出处理。
+17. 相邻字幕必须满足 `当前结束时间 <= 下一条开始时间`；`layoutAudit.subtitles.overlapEvents` 必须为0，否则样片作废且不得登记验收。
 
-## 飞书表格
+以下第 18～29 条是旧 CP-01/BG-01/SH-01 手工模板链路的历史兼容规则，不适用于带 `coverPipeline.provider=xingzuo-cover` 的新自动批次，也不得被新控制器路由。新自动批次只以外部 `xingzuo-cover/SKILL.md`、版式参考和 contract v1 任务为封面规则来源。
 
-- 全局一张「选题表」按批次列过滤；**定稿格式（2026-08-07 固定）**：批次/序号/标题/来源/核心观点/内容/U编号区间/重点词/状态（待选|选中|弃选）。来源=集数+时间轴+时长/字数；内容=逐句带时间戳全文；重点词=语义 keywords 顿号连接。
-- 接线：用户照 `docs/feishu-setup.md` 建应用（app_id/secret → .env）→ 表格加应用为协作者（403 最常见原因）→ `python -m pipeline.feishu_sync init --base-token <token>`（init 幂等补字段，改 FIELDS 后重跑即对齐）。
-- **审稿唯一主线 = 飞书表格勾选**（用户 2026-08-07 拍板，弃用聊天回复编号）：push 后给表格链接 → 用户在表格把所有行状态改为 选中/弃选（不留待选）→ 回复「选好了」→ `pull --wait`（完成条件：选中≥1 且待选==0；超时 exit 2 问用户继续等还是按当前集走）→ 汇总先给用户复核 → `plan.py`（默认读 feishu-rows.json 的 status，无需 --review-json）。
-- **审稿双台（必备，2026-08-07 用户确认）**：飞书**文档**（阅读台）+ 飞书**表格**（勾选台）缺一不可。文档 = `feishu_sync doc --job <id> --create`（无 token 时应用自建；或 `--doc-token <t>` 写已有空白文档），内容 = 完整稿子逐句 `[HH:MM:SS] 文本` 全文，**重点词黄色高亮**（`text_element_style.background_color=3` 整数枚举码，样式必须嵌 text_run 内否则静默失效；词源=该片段语义 keywords（preflight 已保证逐字出现）+ 片段高频实词；标题/来源行不高亮）+ **词义替换点加粗下划线标注**（读 sanitize-report.json）；文档 token 记录在 manifest artifacts.reviewDocUrl。表格 = push 后用户改状态勾选。
-- **批次进度镜像表**：「批次进度」子表（批次/环节/状态/进度/更新时间/说明），`init` 幂等建表，`mirror` upsert；远程看批次进度用。建表后 `.env` 写入 FEISHU_BATCH_TABLE_ID。
-- 未配置凭据时：push 本地标记、pull 用 `--review-json <file>`（`[{"index":1,"selected":true}]`）兜底，等效人工勾选。
+18. CP-01 以首轮认可稿作为视觉母版；人物需要参与一次身份锁定的整体融合重绘。每次重绘必须同时读取授权原视频帧，禁止拿上一代生成封面继续生成，避免脸部累计变形。
+19. CP-01/BG-01 的原像素硬抠图默认只用于结构校准和遮罩；SH-01 例外：其紫色贴纸轮廓本来就是设计语言，正式路径必须使用授权原帧的原像素人物本地合成，禁止 API 重绘人物。
+20. 封面中文必须逐字正确并保持视觉母版的粗重展示字体；禁止程序透明挖孔。做旧只能是细微纸张/油墨颗粒，不能出现大洞、方洞或虚线缺口。
+21. 抠图模型固定为 `models/cover-matting/models/birefnet-portrait/birefnet-portrait.onnx`，字体固定为 `assets/fonts/NotoSansSC-VF.ttf`；缺失时失败，禁止静默下载到用户缓存。
+22. 封面文字越界、出现边框、人物来源无法追溯到原帧、脸手变形或缺少生成审计时不得进入 `cover_generated`。
+23. 当前封面 API 实际输出约1K即可交付：接受精确3:4的 `1086×1448`，归档时等比缩放到 `1080×1440`。西安D1实测 `$0.019/张`；异步轮询异常必须先按 task-id 找回结果，禁止盲目重提并重复扣费。
+24. 封面中的原始演示屏、PPT、墙面标签、数字和场景文字属于环境证据，允许保留；“无额外文字”只禁止模型凭空增加第二套标题、宣传语、Logo或水印。
+25. 三套封面标题契约分别是：CP-01=`leading+rear+connector+frontLines`，BG-01=`topicGlyphs+hookLines+supportingLine`，SH-01=`heroLabel(额外四字主题)+subtitleLines(完整飞书标题)`。CP/BG 的分层拼接及 SH 的 `subtitleLines` 必须逐字等于飞书标题去管理前缀后的正文；SH 的 `heroLabel` 允许由 Agent 基于正文证据提炼，不要求连续出现在原标题中。
+26. BG-01 四宫格主题必须正好4字；SH-01 顶部主题也必须正好4字，占顶部约88%~94%宽度，固定使用项目字体 `assets/fonts/ZCOOLKuaiLe-Regular.ttf`、字形 bbox 内完整深紫到浅紫渐变和粗白描边，禁止回退普通 Noto 黑体；人物整圈加约5px紫色轮廓，下方完整标题1~2行，另加2~4个始终可见的无文字绿色小素材。SH-01 每一行副标题必须独立测量并达到约86%~94%画布宽，短行允许使用显著更大字号，不得共用上一行字号。
+27. SH-01 背景默认保留授权原帧的电视/演示屏和现场空间，只能降饱和、降对比和冷灰蓝统一，禁止清空成纯色背景；原像素人物必须按源坐标叠回场景。绿色装饰必须放在标题区之外的可见负空间，不能生成后再被人物或底部大字完全覆盖。
+28. BG-01 API v2 已于2026-08-26完成一次测试：四宫格与标题通过，但模型借用了参考人物的近景脸和竖指手势，属于身份硬失败，`productionEligible=false`。禁止继续整体人物重绘；下一轮只允许 API 生成无人黑金环境与后层四字，再由本地合成器叠原像素人物和前景钩子。SH-01 已通过人工验收，批准母版固定为 `references/template-1/sh-01-approved-v1.png`。
+29. 风格参考图中的创作者标记、平台水印和伪文字都属于污染，不是模板元素；模型复制、仿造或生成替代标记时直接硬失败。真实视频场景文字允许保留不代表参考图水印也允许保留。
 
-## 目录
+## 主要模块
 
-```
-pipeline/                 # Python 执行层（config.py + core/ + 5 环节模块）
-scripts/                  # newcut 渲染引擎（迁移自旧项目，含 ffmpeg）
-models/faster-whisper-large-v3-turbo/   # 默认；small 保留可回退
-workspace/raw/source-manifest.json   # 源视频登记（重素材原地引用，不复制）
-jobs/<batch-id>/          # 批次产物 + logs/
-docs/feishu-setup.md      # 飞书接线用户手册
-.claude/agents/ .claude/skills/      # 5 agent + 5 skill
-```
+| 模块 | 用途 | 状态 |
+|---|---|---|
+| `pipeline.workflow` | Hermes 统一状态机、锁、去重、断点、同步和诊断交接 | 生产统一入口 |
+| `pipeline.transcribe` | SenseVoice 转录 | 可用 |
+| `pipeline.correct_agent` | 本地纠错 Agent 任务、校验、应用和审计 | 可用 |
+| `pipeline.correction_lexicon` | 飞书纠错词表三字段读取、带上下文补词和指纹校验 | 可用 |
+| `pipeline.topic_agent` | 语义选题任务、30条硬校验、候选审计 | 可用 |
+| `pipeline.title_agent` | 75公式单标题任务、证据校验、完整飞书行组装 | 可用 |
+| `pipeline.topics_local` | 旧启发式兼容与通用飞书行函数 | 非默认入口 |
+| `pipeline.sanitize_local` | 词义替换原型 | 未纳入当前流程 |
+| `pipeline.feishu_sync` | 飞书推送；完整回读人工标题/内容/状态/账号（含清空值） | 可用 |
+| `pipeline.subtitle_reader` | 飞书人工字幕严格解析、同秒消歧、删句编译与审计 | 可用，待西安实跑 |
+| `pipeline.title_layout` | 标题语义分行、精确标黄、指纹与 layout_ready 闸门 | 可用，西安D1已实跑 |
+| `pipeline.speech_activity` | 独立FSMN-VAD无语音区间、素材指纹与删除审计；不渲染 | 可用 |
+| `pipeline.render` | 只消费布局批准计划；手工命令保留样片闸门，workflow 用 run-id 直接整批 | 可用 |
+| `pipeline.xingzuo_cover` | provider-neutral 封面方案契约、全局版式轮换、不可变生产任务、JPG/provenance/视觉QA终检 | 新自动批次生产入口 |
+| `pipeline.cover_selector` | 旧 CP-01/SH-01 选择和低置信度确认 | 仅历史手工兼容，不由新批次路由 |
+| `pipeline.cover_compositor` | 旧模板本地合成 | 仅历史手工兼容 |
+| `pipeline.cover_agent` | 旧三模板生产辅助 | 仅历史手工兼容 |
 
-## 常见任务
+## 环境
 
-- **转录慢**：正常（CPU int8 ~3.8x 实时），日志在 `jobs/<id>/logs/`，可后台跑
-- **选题不足 15 条**：topic-finder 自动放大重试一次；仍不够就按实际条数给用户
-- **pull 超时（exit 2）**：表格里还有「待选」，问用户继续等还是按当前已勾选处理
-- **0 选中（exit 3）**：用户没勾任何行，重新引导勾选
-- **模型损坏**：从 ModelScope 重下 `pengzhendong/faster-whisper-large-v3-turbo`（需 model.bin/config.json/tokenizer.json/vocabulary.txt）
+- Python：项目 `.venv-sensevoice` 或兼容的 Python 环境
+- ASR：`iic/SenseVoiceSmall`
+- VAD：`iic/speech_fsmn_vad_zh-cn-16k-common-pytorch`
+- ffmpeg：项目 `ffmpeg/bin/`
+- 自动封面总开关：`AUTO_COVER_PIPELINE_ENABLED=false`（当前暂停）
+- 封面 Skill：`XINGZUO_COVER_SKILL_DIR`；默认由 `HERMES_HOME/skills/creative/xingzuo-cover` 推导，Skill、参考和脚本只维护一份
+- 封面全局状态：`XINGZUO_COVER_STATE_DIR`；默认由 `HERMES_HOME/state/xingzuo-cover` 推导
+- 封面 Python：项目 `.venv-cover`（换机器可重建）
+- 封面抠图模型：项目 `models/cover-matting/`（必须随项目复制，不需重新下载）
+- 封面字体：项目 `assets/fonts/NotoSansSC-VF.ttf`
