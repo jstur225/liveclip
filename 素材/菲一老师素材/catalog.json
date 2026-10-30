@@ -1,0 +1,549 @@
+{
+  "schemaVersion": 1,
+  "generatedAt": "2026-10-27 16:54:39",
+  "sourceRoot": "素材/菲一老师素材",
+  "policy": {
+    "ipId": "feiyi",
+    "originalsImmutable": true,
+    "runtimeVisionRequired": true,
+    "identityPolicy": "use approved portraits as identity references; preserve recognizable identity; scene, framing, lighting, and pose may be regenerated",
+    "selectionPolicy": "approved assets only; content mood + account fit + layout + no-repeat",
+    "generationMode": "reference_image_edit",
+    "cutoutRequired": false
+  },
+  "assets": [
+    {
+      "source": "2dd6ab183f14641455a138d04348c5cc.jpg",
+      "assetId": "FEIYI-FRONT-HANDS-01",
+      "status": "approved",
+      "generationMode": "reference_image_edit",
+      "tier": "primary",
+      "outfit": "白色西装",
+      "shot": "正面中长景",
+      "expression": "亲和微笑",
+      "pose": "双手自然交叠",
+      "moods": [
+        "四柱八字",
+        "专业",
+        "亲和",
+        "信任"
+      ],
+      "recommendedUses": [
+        "四柱解读",
+        "人生规划",
+        "品牌形象"
+      ],
+      "preferredTextSide": "left_or_right",
+      "accountFit": [
+        "四柱八字号"
+      ],
+      "masterPath": "写真素材/2dd6ab183f14641455a138d04348c5cc.jpg",
+      "sourceSize": [
+        1080,
+        1620
+      ],
+      "sourceSha256": "0e50520139178010027ec1c75cf541ce47d12591d28f1bd9828d705cee0860f0",
+      "qa": {
+        "referenceReview": "approved",
+        "identityReferenceReadable": true,
+        "manualEdgeReview": "not_required",
+        "sourceFormat": "JPEG"
+      }
+    },
+    {
+      "source": "406baef2b0b3c6eaa0b3ed641111140e.jpg",
+      "assetId": "FEIYI-ANGLE-SMILE-01",
+      "status": "approved",
+      "generationMode": "reference_image_edit",
+      "tier": "primary",
+      "outfit": "白色西装",
+      "shot": "侧身近景",
+      "expression": "亲和微笑",
+      "pose": "侧身自然站姿",
+      "moods": [
+        "四柱八字",
+        "亲和",
+        "轻松",
+        "信任"
+      ],
+      "recommendedUses": [
+        "关系解读",
+        "成长建议",
+        "轻量选题"
+      ],
+      "preferredTextSide": "left",
+      "accountFit": [
+        "四柱八字号"
+      ],
+      "masterPath": "写真素材/406baef2b0b3c6eaa0b3ed641111140e.jpg",
+      "sourceSize": [
+        1707,
+        2560
+      ],
+      "sourceSha256": "2df0a01f81c291d2c5d61065e59da32c2079c98d5f201089f54dc62379fa2b82",
+      "qa": {
+        "referenceReview": "approved",
+        "identityReferenceReadable": true,
+        "manualEdgeReview": "not_required",
+        "sourceFormat": "JPEG"
+      }
+    },
+    {
+      "source": "c556f7d037b2965e9d190c195ae4871e.jpg",
+      "assetId": "FEIYI-ANGLE-CALM-01",
+      "status": "approved",
+      "generationMode": "reference_image_edit",
+      "tier": "primary",
+      "outfit": "白色西装",
+      "shot": "侧身中景",
+      "expression": "沉静自然",
+      "pose": "侧身自然站姿",
+      "moods": [
+        "四柱八字",
+        "沉静",
+        "专业",
+        "洞察"
+      ],
+      "recommendedUses": [
+        "命理解读",
+        "趋势分析",
+        "理性观点"
+      ],
+      "preferredTextSide": "left",
+      "accountFit": [
+        "四柱八字号"
+      ],
+      "masterPath": "写真素材/c556f7d037b2965e9d190c195ae4871e.jpg",
+      "sourceSize": [
+        1080,
+        1620
+      ],
+      "sourceSha256": "19931a226b25473bbd6aa386962b7c43b39cd5fea14131ccc1ca2f9af53d45ba",
+      "qa": {
+        "referenceReview": "approved",
+        "identityReferenceReadable": true,
+        "manualEdgeReview": "not_required",
+        "sourceFormat": "JPEG"
+      }
+    },
+    {
+      "source": "d5e84465b753ea309e1d564ad86ffffe.jpg",
+      "assetId": "FEIYI-FRONT-STANDING-01",
+      "status": "approved",
+      "generationMode": "reference_image_edit",
+      "tier": "primary",
+      "outfit": "白色西装",
+      "shot": "正面中长景",
+      "expression": "沉稳自然",
+      "pose": "双手入袋站姿",
+      "moods": [
+        "四柱八字",
+        "沉稳",
+        "权威",
+        "专业"
+      ],
+      "recommendedUses": [
+        "事业分析",
+        "决策建议",
+        "品牌形象"
+      ],
+      "preferredTextSide": "left_or_right",
+      "accountFit": [
+        "四柱八字号"
+      ],
+      "masterPath": "写真素材/d5e84465b753ea309e1d564ad86ffffe.jpg",
+      "sourceSize": [
+        1080,
+        1620
+      ],
+      "sourceSha256": "b83dc9d9464f6168a9430b6de92a2dc0f191e08e8e81296a80fb7b49b1ff67e1",
+      "qa": {
+        "referenceReview": "approved",
+        "identityReferenceReadable": true,
+        "manualEdgeReview": "not_required",
+        "sourceFormat": "JPEG"
+      }
+    },
+    {
+      "source": "f0c33044bb5ad02a0f2748447aa68811.jpg",
+      "assetId": "FEIYI-ANGLE-GESTURE-01",
+      "status": "approved",
+      "generationMode": "reference_image_edit",
+      "tier": "primary",
+      "outfit": "白色西装",
+      "shot": "侧身中长景",
+      "expression": "从容自然",
+      "pose": "单手思考手势",
+      "moods": [
+        "四柱八字",
+        "思考",
+        "洞察",
+        "从容"
+      ],
+      "recommendedUses": [
+        "人生选择",
+        "认知观点",
+        "方法建议"
+      ],
+      "preferredTextSide": "left",
+      "accountFit": [
+        "四柱八字号"
+      ],
+      "masterPath": "写真素材/f0c33044bb5ad02a0f2748447aa68811.jpg",
+      "sourceSize": [
+        1080,
+        1620
+      ],
+      "sourceSha256": "ff4d59b7a845ea3de5fa4054890c0aecc3f9f7a404a397a35f63466c9a75f413",
+      "qa": {
+        "referenceReview": "approved",
+        "identityReferenceReadable": true,
+        "manualEdgeReview": "not_required",
+        "sourceFormat": "JPEG"
+      }
+    },
+    {
+      "source": "exec-051c78d8-782a-46d5-9f16-e15956b00e99.png",
+      "assetId": "FEIYI-GOLD-JINRONG-01",
+      "status": "approved",
+      "generationMode": "reference_image_edit",
+      "tier": "primary",
+      "outfit": "金色织锦立领马甲+白雪纺衬衫+金色缎面长裙",
+      "shot": "全身",
+      "expression": "恬淡微笑",
+      "pose": "双手腹前交叠站姿",
+      "moods": [
+        "四柱八字",
+        "典雅",
+        "华贵",
+        "东方"
+      ],
+      "recommendedUses": [
+        "命理文化",
+        "人生规划",
+        "品牌形象"
+      ],
+      "preferredTextSide": "left_or_right",
+      "accountFit": [
+        "四柱八字号"
+      ],
+      "masterPath": "写真素材/exec-051c78d8-782a-46d5-9f16-e15956b00e99.png",
+      "sourceSize": [
+        1024,
+        1536
+      ],
+      "sourceSha256": "a4184dc649bd59a589120d887932f16d36077b6b23540e8621be1c1d3fe83b4a",
+      "qa": {
+        "referenceReview": "approved",
+        "identityReferenceReadable": true,
+        "manualEdgeReview": "not_required",
+        "note": "全身服装展示照，面部占比约1%，身份参考建议搭配近景或启用骨相保护措辞"
+      }
+    },
+    {
+      "source": "exec-0fdc1a91-1c07-41e1-a198-b36461e54a39.png",
+      "assetId": "FEIYI-PAISLEY-CARDIGAN-01",
+      "status": "approved",
+      "generationMode": "reference_image_edit",
+      "tier": "primary",
+      "outfit": "蓝绿佩斯利纹开衫+黑吊带+黑色缎面长裙",
+      "shot": "全身",
+      "expression": "平和浅笑",
+      "pose": "单手轻捏衣襟站姿",
+      "moods": [
+        "四柱八字",
+        "文艺",
+        "松弛",
+        "内敛"
+      ],
+      "recommendedUses": [
+        "成长建议",
+        "轻量选题",
+        "关系解读"
+      ],
+      "preferredTextSide": "left_or_right",
+      "accountFit": [
+        "四柱八字号"
+      ],
+      "masterPath": "写真素材/exec-0fdc1a91-1c07-41e1-a198-b36461e54a39.png",
+      "sourceSize": [
+        1024,
+        1536
+      ],
+      "sourceSha256": "869f343e131e7e6489926b40aea41eeea5c3ee1b9bdf3d1415e2da0f32710944",
+      "qa": {
+        "referenceReview": "approved",
+        "identityReferenceReadable": true,
+        "manualEdgeReview": "not_required",
+        "note": "全身服装展示照，面部占比约1%，身份参考建议搭配近景或启用骨相保护措辞"
+      }
+    },
+    {
+      "source": "exec-54f78dc5-c9e3-4e09-8a9a-0f66b3b24b5e.png",
+      "assetId": "FEIYI-YELLOW-VEST-01",
+      "status": "approved",
+      "generationMode": "reference_image_edit",
+      "tier": "primary",
+      "outfit": "鹅黄盘扣印花马甲+白灯笼袖衬衫+湖绿缎面阔腿裤",
+      "shot": "全身",
+      "expression": "温婉微笑",
+      "pose": "单手插袋站姿",
+      "moods": [
+        "四柱八字",
+        "清新",
+        "知性",
+        "亲和"
+      ],
+      "recommendedUses": [
+        "人生选择",
+        "认知观点",
+        "轻量选题"
+      ],
+      "preferredTextSide": "left_or_right",
+      "accountFit": [
+        "四柱八字号"
+      ],
+      "masterPath": "写真素材/exec-54f78dc5-c9e3-4e09-8a9a-0f66b3b24b5e.png",
+      "sourceSize": [
+        1024,
+        1536
+      ],
+      "sourceSha256": "a10d1f1f2915f876f7eefcb3a5f1d2b5c0ca5f34b734bba144a7d2293d89e1e3",
+      "qa": {
+        "referenceReview": "approved",
+        "identityReferenceReadable": true,
+        "manualEdgeReview": "not_required",
+        "note": "全身服装展示照，面部占比约1%，身份参考建议搭配近景或启用骨相保护措辞"
+      }
+    },
+    {
+      "source": "exec-723c4f83-edf2-4a81-ba1e-6cb8a70ebf24.png",
+      "assetId": "FEIYI-BROWN-FLORAL-DRESS-01",
+      "status": "approved",
+      "generationMode": "reference_image_edit",
+      "tier": "primary",
+      "outfit": "咖啡色田园印花雪纺长裙",
+      "shot": "全身",
+      "expression": "恬静微笑",
+      "pose": "双手腹前交叠站姿",
+      "moods": [
+        "四柱八字",
+        "温柔",
+        "田园",
+        "治愈"
+      ],
+      "recommendedUses": [
+        "感情解读",
+        "疗愈话题",
+        "女性成长"
+      ],
+      "preferredTextSide": "left_or_right",
+      "accountFit": [
+        "四柱八字号"
+      ],
+      "masterPath": "写真素材/exec-723c4f83-edf2-4a81-ba1e-6cb8a70ebf24.png",
+      "sourceSize": [
+        1024,
+        1536
+      ],
+      "sourceSha256": "9851c433925ceacaa6460351c23af4230557d0b49574857414cd858790de1709",
+      "qa": {
+        "referenceReview": "approved",
+        "identityReferenceReadable": true,
+        "manualEdgeReview": "not_required",
+        "note": "全身服装展示照，面部占比约1%，身份参考建议搭配近景或启用骨相保护措辞"
+      }
+    },
+    {
+      "source": "exec-829182a9-e5f4-4988-805d-25909d3d88bf.png",
+      "assetId": "FEIYI-GREEN-VEST-JEANS-01",
+      "status": "approved",
+      "generationMode": "reference_image_edit",
+      "tier": "primary",
+      "outfit": "军绿刺绣盘扣马甲+白衬衫+蓝色阔腿牛仔裤",
+      "shot": "全身",
+      "expression": "温柔浅笑",
+      "pose": "单手插袋轻抚衣襟站姿",
+      "moods": [
+        "四柱八字",
+        "混搭",
+        "年轻",
+        "亲切"
+      ],
+      "recommendedUses": [
+        "年轻客群",
+        "轻量选题",
+        "成长建议"
+      ],
+      "preferredTextSide": "left_or_right",
+      "accountFit": [
+        "四柱八字号"
+      ],
+      "masterPath": "写真素材/exec-829182a9-e5f4-4988-805d-25909d3d88bf.png",
+      "sourceSize": [
+        1024,
+        1536
+      ],
+      "sourceSha256": "68f9009da23c575bd9ca73c35bfac8d222bca2a0930d2ab6a4a38bcfc41dbace",
+      "qa": {
+        "referenceReview": "approved",
+        "identityReferenceReadable": true,
+        "manualEdgeReview": "not_required",
+        "note": "全身服装展示照，面部占比约1%，身份参考建议搭配近景或启用骨相保护措辞"
+      }
+    },
+    {
+      "source": "exec-b7730a14-18e6-470f-b133-a0f57073aa9d.png",
+      "assetId": "FEIYI-PINK-CHIFFON-01",
+      "status": "approved",
+      "generationMode": "reference_image_edit",
+      "tier": "primary",
+      "outfit": "豆沙粉荡领垂坠上衣+深棕欧根纱蓬裙",
+      "shot": "全身",
+      "expression": "恬静浅笑",
+      "pose": "歪头自然垂手站姿",
+      "moods": [
+        "四柱八字",
+        "仙气",
+        "飘逸",
+        "浪漫"
+      ],
+      "recommendedUses": [
+        "感情解读",
+        "女性话题",
+        "疗愈话题"
+      ],
+      "preferredTextSide": "left_or_right",
+      "accountFit": [
+        "四柱八字号"
+      ],
+      "masterPath": "写真素材/exec-b7730a14-18e6-470f-b133-a0f57073aa9d.png",
+      "sourceSize": [
+        1024,
+        1536
+      ],
+      "sourceSha256": "d863652e83d41286b82d1e1cd3d671ba6f3f39987827a3ba9c326527b3c68786",
+      "qa": {
+        "referenceReview": "approved",
+        "identityReferenceReadable": true,
+        "manualEdgeReview": "not_required",
+        "note": "全身服装展示照，面部占比约1%，身份参考建议搭配近景或启用骨相保护措辞"
+      }
+    },
+    {
+      "source": "exec-c80847f9-51eb-45b3-9e93-454c1abbe824.png",
+      "assetId": "FEIYI-CAPE-COAT-01",
+      "status": "approved",
+      "generationMode": "reference_image_edit",
+      "tier": "primary",
+      "outfit": "黑色斗篷式短外套+米白丝质衬衫+黑色高腰阔腿裤",
+      "shot": "全身",
+      "expression": "从容浅笑",
+      "pose": "单手插袋直立站姿",
+      "moods": [
+        "四柱八字",
+        "知性",
+        "干练",
+        "高级"
+      ],
+      "recommendedUses": [
+        "事业分析",
+        "决策建议",
+        "品牌形象"
+      ],
+      "preferredTextSide": "left_or_right",
+      "accountFit": [
+        "四柱八字号"
+      ],
+      "masterPath": "写真素材/exec-c80847f9-51eb-45b3-9e93-454c1abbe824.png",
+      "sourceSize": [
+        1024,
+        1536
+      ],
+      "sourceSha256": "83d2f0bb30931bf126224d832c23808045996d0a0f0f73e7d6412ae5b0438949",
+      "qa": {
+        "referenceReview": "approved",
+        "identityReferenceReadable": true,
+        "manualEdgeReview": "not_required",
+        "note": "全身服装展示照，面部占比约1%，身份参考建议搭配近景或启用骨相保护措辞"
+      }
+    },
+    {
+      "source": "exec-d0a954e9-557f-4109-9fdf-64ce484b8b0b.png",
+      "assetId": "FEIYI-BLACK-GOLD-EMBROIDERY-01",
+      "status": "approved",
+      "generationMode": "reference_image_edit",
+      "tier": "primary",
+      "outfit": "黑色金绣欧根纱立领上衣+黑色提花阔腿裤",
+      "shot": "全身",
+      "expression": "恬静抿嘴微笑",
+      "pose": "单手插袋站姿",
+      "moods": [
+        "四柱八字",
+        "禅意",
+        "端庄",
+        "东方"
+      ],
+      "recommendedUses": [
+        "命理解读",
+        "传统文化",
+        "品牌形象"
+      ],
+      "preferredTextSide": "left_or_right",
+      "accountFit": [
+        "四柱八字号"
+      ],
+      "masterPath": "写真素材/exec-d0a954e9-557f-4109-9fdf-64ce484b8b0b.png",
+      "sourceSize": [
+        1024,
+        1536
+      ],
+      "sourceSha256": "a0d46bd081a50466f071032ca2ef0df428ec31ee0728f68b111a305811834e7c",
+      "qa": {
+        "referenceReview": "approved",
+        "identityReferenceReadable": true,
+        "manualEdgeReview": "not_required",
+        "note": "全身服装展示照，面部占比约1%，身份参考建议搭配近景或启用骨相保护措辞"
+      }
+    },
+    {
+      "source": "exec-a0e2f467-c858-4181-9433-46c715e68f30.png",
+      "assetId": "FEIYI-MIST-BLUE-KIMONO-01",
+      "status": "approved",
+      "generationMode": "reference_image_edit",
+      "tier": "primary",
+      "outfit": "雾霾蓝青瓷纹开衫+黑色罗纹吊带+黑色缎面高腰长裙",
+      "shot": "正面全身",
+      "expression": "亲和浅笑",
+      "pose": "一手插裙袋一手轻捏前襟，展示服装站姿",
+      "moods": [
+        "四柱八字",
+        "知性",
+        "亲和",
+        "端庄"
+      ],
+      "recommendedUses": [
+        "月运播报",
+        "命理解读",
+        "品牌形象"
+      ],
+      "preferredTextSide": "left_or_right",
+      "accountFit": [
+        "四柱八字号"
+      ],
+      "masterPath": "masters/FEIYI-MIST-BLUE-KIMONO-01.png",
+      "sourceSize": [
+        1024,
+        1536
+      ],
+      "sourceSha256": "ddc5a4c25f52cbe391e7e5c5b4f2b4b3d9782821b8d06663bf60017530a03893",
+      "qa": {
+        "referenceReview": "approved",
+        "identityReferenceReadable": true,
+        "manualEdgeReview": "not_required",
+        "sourceFormat": "PNG",
+        "sourceExifPresent": false
+      }
+    }
+  ]
+}

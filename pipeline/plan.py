@@ -11,8 +11,9 @@ import argparse
 import sys
 
 from .config import ensure_utf8_stdout
-from .core.job import job_dir, require_stage, advance_stage
+from .core.job import job_dir, require_stage, advance_stage, read_manifest
 from .core.utils import read_json, write_json
+from .ip_profiles import accounts_for_manifest
 
 
 def filter_plan(batch_id: str, only: list = None) -> list:
@@ -60,6 +61,7 @@ def main() -> int:
         print(f"[review-json] 本地勾选 {len(sel)} 条已写入 feishu-rows.json")
 
     selected = filter_plan(args.job)
+    accounts = accounts_for_manifest(read_manifest(args.job))
     write_json(d / "selected-plan.json", selected)
     advance_stage(args.job, "selected", artifacts={
         "selectedPlan": "selected-plan.json",
@@ -67,7 +69,18 @@ def main() -> int:
     })
     print(f"[完成] 选中 {len(selected)} 条 → selected-plan.json")
     for item in selected:
-        print(f"      {item['index']:>2}  {item['title']}")
+        tag = "、".join(a for a in (item.get("account") or []) if a in accounts)
+        print(f"      {item['index']:>2}  {item['title']}  ｜{tag}")
+    # 每号选中数（双号双计）；每号 15 条是用户目标，不足只提示不阻塞
+    per_account = {a: 0 for a in accounts}
+    for item in selected:
+        for a in item.get("account") or []:
+            if a in per_account:
+                per_account[a] += 1
+    print("      按账号（双号双计）：" + " / ".join(
+        f"{a} {per_account[a]}" for a in accounts))
+    if len(accounts) > 1 and any(v < 15 for v in per_account.values()):
+        print("      ⚠️ 有账号选中 <15 条（目标每号 ≥15）；如需补齐请在表格补充勾选后重跑 plan")
     return 0
 
 

@@ -8,7 +8,11 @@ Use raw `U` indexes from `语义审阅稿.md`. Do not type rounded seconds.
     "index": 1,
     "title": "Short grounded viewpoint title",
     "titleLines": ["Complete topic line", "Complete conclusion line"],
+    "shortTitle": "8-char summary",
+    "videoDescription": "Short grounded viewpoint title\n#陈安逸 #星图深处 #疗愈商业 #主题Tag一 #主题Tag二",
+    "publishTags": ["#陈安逸", "#星图深处", "#疗愈商业", "#主题Tag一", "#主题Tag二"],
     "coreViewpoint": "One-sentence claim grounded in the selected transcript",
+    "account": ["商学院商业号"],
     "startUtteranceIndex": 120,
     "endUtteranceIndex": 138,
     "hook": {
@@ -34,7 +38,7 @@ Use raw `U` indexes from `语义审阅稿.md`. Do not type rounded seconds.
 
 ## Cleanup
 
-Use `removeUtteranceRanges` for a fully invalid repeated sentence. Use `removeWordRanges` for a filler, false start, or speech mistake inside an otherwise useful utterance.
+Automatic cleanup only consumes the source-bound `speech-activity.json` audit. A continuous FSMN-VAD no-speech interval strictly longer than 1000ms is removed in full from both audio and video, with no retained pause. Subtitle blanks and ASR word gaps are not speech detectors. Spoken fillers, stutters, false starts, and semantic repetitions remain unless explicitly deleted by the human Feishu transcript. Use `removeUtteranceRanges` and `removeWordRanges` only for those human deletions.
 
 ```json
 {
@@ -46,7 +50,7 @@ Use `removeUtteranceRanges` for a fully invalid repeated sentence. Use `removeWo
 }
 ```
 
-Never remove a range that overlaps the hook. Do not mechanically delete every filler word; preserve emphasis, rhythm, and meaning.
+The hook is optional, contains one to three consecutive source utterances, and must start at least five seconds into the pause-cleaned body. If it does not, suppress it rather than duplicating the opening. Human deletion remains authoritative; a deleted hook must be suppressed.
 
 ## Subtitle corrections
 

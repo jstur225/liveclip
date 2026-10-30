@@ -3,8 +3,11 @@
 """飞书多维表格选题审核台：init / push / pull / status。
 
 表格结构（全局一张「选题表」，多批次共用，按「批次」列过滤）：
-  批次(Text) / 序号(Number) / 标题(Text) / 核心观点(Text) / 时间轴(Text) /
-  U编号区间(Text) / 重点词(Text) / 状态(SingleSelect: 待选|选中|弃选)
+  批次(Text) / 序号(Number) / 标题(Text) / 视频号短标题(Text) / 视频号视频描述(Text) /
+  核心观点(Text) / 时间轴(Text) /
+  U编号区间(Text) / 素材类型(Text) / 适用账号(MultiSelect) /
+  状态(SingleSelect: 待选|选中|弃选)
+  （重点词字段 2026-08-17 用户删除；keywords 仅用于字幕/阅读台高亮，不进表格）
 
 实现：裸 HTTP（urllib，零依赖）走开放平台 API，token 缓存到过期前 60s。
 无飞书凭据时可用 --review-json 本地文件兜底（见 pull 说明），保证其余环节可先验证。
@@ -17,7 +20,9 @@
   python -m pipeline.feishu_sync status --job <batch-id>
 """
 import argparse
+import inspect
 import json
+from pathlib import PurePosixPath, PureWindowsPath
 import sys
 import time
 import urllib.error
@@ -25,42 +30,86 @@ import urllib.request
 
 from .config import (ROOT, FEISHU_APP_ID, FEISHU_APP_SECRET, FEISHU_BASE_TOKEN,
                      FEISHU_TABLE_ID, ensure_utf8_stdout, write_env_file)
-from .core.job import job_dir, require_stage, advance_stage
+from .core.job import (advance_stage, job_dir, read_manifest, require_stage,
+                       update_manifest)
 from .core.utils import read_json, write_json
+from .ip_profiles import (all_ip_names, accounts_for_manifest,
+                          base_token_for_manifest, profile_from_manifest,
+                          selection_table_id_for_manifest)
+from .topics_local import (ACCOUNTS, HIGHLIGHT_PENDING_MARKER,
+                           NO_HIGHLIGHT_MARKER)
 
 API_ROOT = "https://open.feishu.cn/open-apis"
-TABLE_NAME = "选题表"
+TABLE_NAME = "选题表｜陈安逸老师"
 
 # 批次进度镜像表（manifest 状态 → 飞书，远程看进度）
 BATCH_TABLE_NAME = "批次进度"
 BATCH_FIELDS = [
     {"field_name": "批次", "type": 1},
+    {"field_name": "IP老师", "type": 3,
+     "property": {"options": [{"name": name} for name in all_ip_names()]}},
     {"field_name": "环节", "type": 1},
     {"field_name": "状态", "type": 1},
     {"field_name": "进度", "type": 1},
     {"field_name": "更新时间", "type": 1},
     {"field_name": "说明", "type": 1},
 ]
-BC_BATCH, BC_STAGE, BC_STATUS, BC_PROGRESS, BC_TS, BC_NOTE = (
-    "批次", "环节", "状态", "进度", "更新时间", "说明")
+BC_BATCH, BC_IP, BC_STAGE, BC_STATUS, BC_PROGRESS, BC_TS, BC_NOTE = (
+    "批次", "IP老师", "环节", "状态", "进度", "更新时间", "说明")
 
-# 列定义（常量单点，租户本地化只改这里）
-# 定稿格式（用户 2026-08-07 拍板固定）：批次/序号/标题/来源/核心观点/内容/U编号区间/重点词/状态
+# 列定义（常量单点，租户本地化只改这里）。人工内容字段和
+# 机器进度字段分开；回写时只增量更新指定字段。
 FIELDS = [
     {"field_name": "批次", "type": 1},
+    {"field_name": "IP老师", "type": 3,
+     "property": {"options": [{"name": name} for name in all_ip_names()]}},
     {"field_name": "序号", "type": 2},
     {"field_name": "标题", "type": 1},
+    {"field_name": "视频号短标题", "type": 1},
+    {"field_name": "视频号视频描述", "type": 1},
     {"field_name": "来源", "type": 1},
     {"field_name": "核心观点", "type": 1},
     {"field_name": "内容", "type": 1},
     {"field_name": "U编号区间", "type": 1},
-    {"field_name": "重点词", "type": 1},
+    {"field_name": "素材类型", "type": 1},
+    {"field_name": "高光片段", "type": 1},
+    {"field_name": "成片路径", "type": 1},
+    {"field_name": "封面", "type": 17},
+    {"field_name": "适用账号", "type": 4,
+     # cmd_init owns the Chen Anyi table only.  Other IP tables keep their
+     # account option sets isolated and are routed from the batch profile.
+     "property": {"options": [
+         {"name": "研究院星座号"}, {"name": "商学院商业号"},
+     ]}},
     {"field_name": "状态", "type": 3,
      "property": {"options": [{"name": "待选"}, {"name": "选中"}, {"name": "弃选"}]}},
+    {"field_name": "制作进度", "type": 3,
+     "property": {"options": [{"name": name} for name in (
+         "待老师选题", "待真人剪辑审字幕", "终稿校验中", "标题排版中",
+         "视频渲染中", "视频已完成·封面暂停", "封面生成中", "结果回写中", "已完成",
+         "未选中·不制作", "需人工处理")]}},
+    {"field_name": "进度说明", "type": 1},
 ]
 COL_INDEX = "序号"
 COL_BATCH = "批次"
+COL_IP = "IP老师"
 COL_STATUS = "状态"
+COL_ACCOUNT = "适用账号"
+COL_TITLE = "标题"
+COL_SHORT_TITLE = "视频号短标题"
+COL_VIDEO_DESCRIPTION = "视频号视频描述"
+COL_CONTENT = "内容"
+COL_MATERIAL_TYPE = "素材类型"
+COL_HIGHLIGHT = "高光片段"
+COL_RENDERED_PATH = "成片路径"
+COL_PRODUCTION_PROGRESS = "制作进度"
+COL_PROGRESS_NOTE = "进度说明"
+
+PRODUCTION_PROGRESS = {
+    "待老师选题", "待真人剪辑审字幕", "终稿校验中", "标题排版中",
+    "视频渲染中", "视频已完成·封面暂停", "封面生成中", "结果回写中", "已完成",
+    "未选中·不制作", "需人工处理",
+}
 
 STATUSES = {"待选", "选中", "弃选"}
 
@@ -69,12 +118,25 @@ KNOWN_ERRORS = {
     99991672: "应用无权访问该多维表格：请确认应用已发布，且已在表格「分享/协作」中把应用加为协作者（可编辑）。",
     11404: "资源不存在：请检查 FEISHU_BASE_TOKEN / FEISHU_TABLE_ID 是否与表格 URL 一致。",
     1254001: "操作过于频繁，稍后重试。",
+    1254607: "多维表格数据尚未就绪，读取操作会自动退避重试。",
     1260: "无权操作：请检查应用权限是否已开通并发布。",
 }
 
 
 class FeishuError(RuntimeError):
     pass
+
+
+class FeishuApiError(FeishuError):
+    """A structured Feishu response error whose code can drive safe retries."""
+
+    def __init__(self, message: str, code: int | str | None = None):
+        super().__init__(message)
+        self.code = code
+
+
+EVENTUAL_READ_RETRY_CODES = {1254607}
+EVENTUAL_READ_RETRY_DELAYS = (5.0, 15.0, 30.0)
 
 
 _token_cache = {"token": None, "expire_at": 0.0}
@@ -113,7 +175,8 @@ def _open(req, retries=2):
                 code, msg = body.get("code"), body.get("msg")
             except Exception:
                 code, msg = ex.code, str(ex)
-            raise FeishuError(f"飞书 HTTP {code} {msg}：{KNOWN_ERRORS.get(code, '')}")
+            raise FeishuApiError(
+                f"飞书 HTTP {code} {msg}：{KNOWN_ERRORS.get(code, '')}", code)
         except Exception as ex:  # 网络抖动
             last = ex
             time.sleep(1.5 * (attempt + 1))
@@ -127,17 +190,164 @@ def _api(verb: str, path: str, body: dict = None):
         data = json.dumps(body).encode()
     else:
         data = None
-    req = urllib.request.Request(f"{API_ROOT}{path}", data=data,
-                                 headers=headers, method=verb.upper())
-    result = _open(req)
-    if result.get("code") != 0:
-        hint = KNOWN_ERRORS.get(result.get("code"), "")
-        raise FeishuError(f"飞书 {verb} {path} 失败：{result.get('code')} {result.get('msg')} {hint}")
-    return result.get("data", {})
+    method = verb.upper()
+    retry_delays = EVENTUAL_READ_RETRY_DELAYS if method == "GET" else ()
+    for attempt in range(len(retry_delays) + 1):
+        req = urllib.request.Request(
+            f"{API_ROOT}{path}", data=data, headers=headers, method=method)
+        try:
+            result = _open(req)
+        except FeishuApiError as error:
+            if error.code not in EVENTUAL_READ_RETRY_CODES or attempt >= len(retry_delays):
+                raise
+            time.sleep(retry_delays[attempt])
+            continue
+        code = result.get("code")
+        if code == 0:
+            return result.get("data", {})
+        if code in EVENTUAL_READ_RETRY_CODES and attempt < len(retry_delays):
+            time.sleep(retry_delays[attempt])
+            continue
+        hint = KNOWN_ERRORS.get(code, "")
+        raise FeishuApiError(
+            f"飞书 {verb} {path} 失败：{code} {result.get('msg')} {hint}", code)
+    raise AssertionError("飞书读取退避循环意外结束")
 
 
-def _table_url() -> str:
-    return f"https://feishu.cn/base/{FEISHU_BASE_TOKEN}"
+def _target(batch_id: str | None = None) -> tuple[str, str, dict]:
+    if batch_id:
+        try:
+            manifest = read_manifest(batch_id)
+        except Exception as error:
+            # Compatibility for isolated utility calls that do not own a job.
+            # A real manifest that exists but is invalid must still fail.
+            if (job_dir(batch_id) / "manifest.json").exists():
+                raise
+        else:
+            profile = profile_from_manifest(manifest)
+            return (base_token_for_manifest(manifest),
+                    selection_table_id_for_manifest(manifest), profile)
+    return FEISHU_BASE_TOKEN, FEISHU_TABLE_ID, {
+        "id": "chen-anyi", "name": "陈安逸老师",
+        "accounts": list(ACCOUNTS), "legacyDefault": True,
+    }
+
+
+def _table_url(batch_id: str | None = None) -> str:
+    base_token, table_id, _ = _target(batch_id)
+    if not base_token:
+        return ""
+    table = f"?table={table_id}" if table_id else ""
+    return f"https://feishu.cn/base/{base_token}{table}"
+
+
+# ---------------------------------------------------------------------------
+# 附件上传
+# ---------------------------------------------------------------------------
+def upload_image_to_feishu(image_path: str, batch_id: str | None = None) -> str:
+    """上传图片到飞书云空间，返回 file_token。
+
+    Args:
+        image_path: 本地图片路径
+
+    Returns:
+        file_token: 飞书文件 token，用于附件字段
+    """
+    import os
+    if not os.path.exists(image_path):
+        raise FeishuError(f"文件不存在: {image_path}")
+
+    token = _tenant_token()
+    base_token, _, _ = _target(batch_id)
+    boundary = "----WebKitFormBoundary7MA4YWxkTrZu0gW"
+    filename = os.path.basename(image_path)
+    extension = os.path.splitext(filename)[1].lower()
+    if extension in {".jpg", ".jpeg"}:
+        file_type, content_type = "jpg", "image/jpeg"
+    elif extension == ".png":
+        file_type, content_type = "png", "image/png"
+    else:
+        raise FeishuError(f"封面附件只支持 JPG/PNG: {filename}")
+
+    with open(image_path, "rb") as f:
+        file_data = f.read()
+
+    # 构建 multipart body
+    body = (
+        f"--{boundary}\r\n"
+        f'Content-Disposition: form-data; name="file_type"\r\n\r\n'
+        f"{file_type}\r\n"
+        f"--{boundary}\r\n"
+        f'Content-Disposition: form-data; name="file_name"\r\n\r\n'
+        f"{filename}\r\n"
+        f"--{boundary}\r\n"
+        f'Content-Disposition: form-data; name="parent_type"\r\n\r\n'
+        f"bitable_file\r\n"
+        f"--{boundary}\r\n"
+        f'Content-Disposition: form-data; name="parent_node"\r\n\r\n'
+        f"{base_token}\r\n"
+        f"--{boundary}\r\n"
+        f'Content-Disposition: form-data; name="size"\r\n\r\n'
+        f"{len(file_data)}\r\n"
+        f"--{boundary}\r\n"
+        f'Content-Disposition: form-data; name="file"; filename="{filename}"\r\n'
+        f"Content-Type: {content_type}\r\n\r\n"
+    ).encode("utf-8") + file_data + f"\r\n--{boundary}--\r\n".encode("utf-8")
+
+    req = urllib.request.Request(
+        f"{API_ROOT}/drive/v1/medias/upload_all",
+        data=body,
+        headers={
+            "Authorization": f"Bearer {token}",
+            "Content-Type": f"multipart/form-data; boundary={boundary}",
+        },
+        method="POST",
+    )
+
+    resp = _open(req)
+    file_token = resp.get("data", {}).get("file_token")
+    if not file_token:
+        raise FeishuError(f"上传成功但未返回 file_token: {resp}")
+    return file_token
+
+
+def update_record_cover(record_id: str, file_token: str,
+                        batch_id: str | None = None) -> bool:
+    """更新记录的封面附件字段。
+
+    Args:
+        record_id: 记录 ID
+        file_token: 飞书文件 token
+
+    Returns:
+        是否成功
+    """
+    body = {
+        "fields": {
+            "封面": [{"file_token": file_token}]
+        }
+    }
+    base_token, table_id, _ = _target(batch_id)
+    _api("PUT",
+         f"/bitable/v1/apps/{base_token}/tables/{table_id}/records/{record_id}",
+         body)
+    return True
+
+
+def upload_cover_for_record(record_id: str, image_path: str,
+                            batch_id: str | None = None) -> str:
+    """上传封面图片并更新记录。
+
+    Args:
+        record_id: 记录 ID
+        image_path: 本地图片路径
+
+    Returns:
+        file_token
+    """
+    file_token = upload_image_to_feishu(image_path, batch_id)
+    update_record_cover(record_id, file_token, batch_id)
+    return file_token
 
 
 # ---------------------------------------------------------------------------
@@ -156,29 +366,56 @@ def cmd_init(base_token: str) -> int:
         raise SystemExit("缺少 base token：--base-token <token> 或 .env 的 FEISHU_BASE_TOKEN。")
 
     tables = _api("GET", f"/bitable/v1/apps/{FEISHU_BASE_TOKEN}/tables").get("items", [])
-    table_id = next((t["table_id"] for t in tables if t.get("name") == TABLE_NAME), None)
+    table_ids = {table.get("table_id") for table in tables}
+    configured_table_id = (config.FEISHU_CHEN_ANYI_TABLE_ID
+                           or config.FEISHU_TABLE_ID)
+    table_id = (configured_table_id
+                if configured_table_id in table_ids else
+                next((t["table_id"] for t in tables
+                      if t.get("name") == TABLE_NAME), None))
     if table_id is None:
         body = {"table": {"name": TABLE_NAME, "fields": FIELDS}}
         table_id = _api("POST", f"/bitable/v1/apps/{FEISHU_BASE_TOKEN}/tables", body)["table_id"]
         print(f"[init] 已建表「{TABLE_NAME}」（table_id={table_id}）")
     else:
-        existing = {f["field_name"] for f in
-                    _api("GET", f"/bitable/v1/apps/{FEISHU_BASE_TOKEN}/tables/{table_id}/fields")
-                    .get("items", [])}
+        remote_fields = {f["field_name"]: f for f in
+                         _api("GET", f"/bitable/v1/apps/{FEISHU_BASE_TOKEN}/tables/{table_id}/fields")
+                         .get("items", [])}
         for field in FIELDS:
-            if field["field_name"] not in existing:
+            if field["field_name"] not in remote_fields:
                 _api("POST",
                      f"/bitable/v1/apps/{FEISHU_BASE_TOKEN}/tables/{table_id}/fields",
                      {"field_name": field["field_name"], "type": field["type"],
                       **({"property": field["property"]} if field.get("property") else {})})
                 print(f"[init] 补建字段：{field['field_name']}")
+            elif field.get("property"):
+                # 选项字段幂等对齐：缺选项就 PATCH 补（单选/多选通用）
+                rf = remote_fields[field["field_name"]]
+                remote_opts = {(o.get("name") or "") for o in
+                               (rf.get("property") or {}).get("options", [])}
+                want = {o["name"] for o in field["property"]["options"]}
+                missing = want - remote_opts
+                if missing:
+                    merged = [{"name": n} for n in (remote_opts | want)]
+                    _api("PATCH",
+                         f"/bitable/v1/apps/{FEISHU_BASE_TOKEN}/tables/{table_id}/fields/{rf['field_id']}",
+                         {"field_name": field["field_name"], "type": field["type"],
+                          "property": {"options": merged}})
+                    print(f"[init] 补全字段选项：{field['field_name']} +{'、'.join(sorted(missing))}")
         print(f"[init] 表「{TABLE_NAME}」已存在，字段已对齐")
 
-    write_env_file(ROOT / ".env", {"FEISHU_TABLE_ID": table_id})
+    write_env_file(ROOT / ".env", {
+        "FEISHU_TABLE_ID": table_id,
+        "FEISHU_CHEN_ANYI_TABLE_ID": table_id,
+    })
 
     # 批次进度镜像表（幂等）
     from .config import FEISHU_BATCH_TABLE_ID
-    batch_tid = FEISHU_BATCH_TABLE_ID
+    table_ids = {table.get("table_id") for table in tables}
+    # 跨租户迁移时 .env 可能残留旧 Base 的 table_id。只有 ID 确实属于
+    # 当前 Base 才复用，否则按固定表名重新发现，避免把旧 ID 拼到新 Base。
+    batch_tid = (FEISHU_BATCH_TABLE_ID
+                 if FEISHU_BATCH_TABLE_ID in table_ids else None)
     if not batch_tid:
         batch_tid = next((t["table_id"] for t in tables if t.get("name") == BATCH_TABLE_NAME), None)
     if batch_tid is None:
@@ -203,26 +440,40 @@ def cmd_init(base_token: str) -> int:
 # ---------------------------------------------------------------------------
 # push：写选题行
 # ---------------------------------------------------------------------------
-def _record_fields(row: dict) -> dict:
+def _record_fields(row: dict, batch_id: str | None = None) -> dict:
+    _, _, profile = _target(batch_id)
+    allowed_accounts = tuple(profile.get("accounts") or ACCOUNTS)
+    accounts = [a for a in (row.get("account") or []) if a in allowed_accounts]
+    if profile.get("accountStrategy") == "fixed":
+        accounts = [allowed_accounts[0]]
     return {
         COL_BATCH: row.get("batchId", ""),
+        COL_IP: profile.get("name", "陈安逸老师"),
         COL_INDEX: int(row["index"]),
-        "标题": row.get("title", ""),
+        COL_TITLE: row.get("title", ""),
+        COL_SHORT_TITLE: row.get("shortTitle", ""),
+        COL_VIDEO_DESCRIPTION: row.get("videoDescription", ""),
         "来源": row.get("source", ""),
         "核心观点": row.get("coreViewpoint", ""),
-        "内容": row.get("content", ""),
+        COL_CONTENT: row.get("content", ""),
         "U编号区间": row.get("uRange", ""),
-        "重点词": row.get("keywordsText", ""),
+        COL_MATERIAL_TYPE: row.get("materialType", ""),
+        COL_HIGHLIGHT: row.get("highlightContent") or HIGHLIGHT_PENDING_MARKER,
+        COL_RENDERED_PATH: row.get("renderedPath", ""),
+        COL_ACCOUNT: accounts,
         COL_STATUS: row.get("status", "待选"),
+        COL_PRODUCTION_PROGRESS: row.get("productionProgress", "待老师选题"),
+        COL_PROGRESS_NOTE: row.get("progressNote", "选题已生成，等待高光审核和老师选题"),
     }
 
 
 def _delete_batch_records(batch_id: str) -> int:
     """删除表格里该批次的所有行（--replace 重推用）。"""
+    base_token, table_id, _ = _target(batch_id)
     page_token = ""
     ids = []
     while True:
-        path = f"/bitable/v1/apps/{FEISHU_BASE_TOKEN}/tables/{FEISHU_TABLE_ID}/records?page_size=500"
+        path = f"/bitable/v1/apps/{base_token}/tables/{table_id}/records?page_size=500"
         if page_token:
             path += f"&page_token={page_token}"
         resp = _api("GET", path)
@@ -233,7 +484,7 @@ def _delete_batch_records(batch_id: str) -> int:
         if not page_token:
             break
     if ids:
-        _api("POST", f"/bitable/v1/apps/{FEISHU_BASE_TOKEN}/tables/{FEISHU_TABLE_ID}"
+        _api("POST", f"/bitable/v1/apps/{base_token}/tables/{table_id}"
                      f"/records/batch_delete", {"records": ids})
     return len(ids)
 
@@ -241,33 +492,68 @@ def _delete_batch_records(batch_id: str) -> int:
 def cmd_push(batch_id: str, replace: bool = False) -> int:
     require_stage(batch_id, "planned")
     d = job_dir(batch_id)
+    from .publish_text_policy import (
+        PublishTextPolicyError,
+        load_publish_lexicon,
+        normalize_generated_plan_rows,
+        record_job_policy_report,
+    )
     data = read_json(d / "feishu-rows.json")
     rows = data["rows"]
     if not rows:
         raise SystemExit("feishu-rows.json 为空：请先运行 topics 环节。")
 
-    from .core.job import read_manifest, update_manifest
     from .config import feishu_configured
+    from .core import job as job_state
+    invalidated = {
+        "highlightSelectionAudit": None,
+        "highlightSelectionCount": 0,
+    }
     if not feishu_configured():
         print("[push] ⚠️ 未配置飞书凭据，仅本地标记（等待状态）；可用 --review-json 兜底勾选。")
-        update_manifest(batch_id, stage="awaiting_selection", status="ok")
+        job_state.update_manifest(
+            batch_id, stage="awaiting_selection", status="ok",
+            artifacts=invalidated)
         return 0
+
+    plan_path = d / "semantic-plan.json"
+    plan = read_json(plan_path)
+    publish_lexicon = load_publish_lexicon()
+    try:
+        plan, rows, publish_changes = normalize_generated_plan_rows(
+            plan, rows, publish_lexicon)
+    except PublishTextPolicyError as error:
+        raise SystemExit(f"发布文案校验失败，未写入飞书：{error}") from None
+    write_json(plan_path, plan)
+    write_json(d / "feishu-rows.json", {"batchId": batch_id, "rows": rows})
+    record_job_policy_report(
+        batch_id, publish_lexicon, stage="before_feishu_push",
+        changes=publish_changes)
 
     if replace:
         deleted = _delete_batch_records(batch_id)
         print(f"[push] --replace：删除旧行 {deleted} 条")
 
-    records = [{"fields": _record_fields({**r, "batchId": batch_id})} for r in rows]
+    base_token, table_id, profile = _target(batch_id)
+    records = [{"fields": _record_fields({**r, "batchId": batch_id}, batch_id)}
+               for r in rows]
     resp = _api("POST",
-                f"/bitable/v1/apps/{FEISHU_BASE_TOKEN}/tables/{FEISHU_TABLE_ID}/records/batch_create",
+                f"/bitable/v1/apps/{base_token}/tables/{table_id}/records/batch_create",
                 {"records": records})
     created = resp.get("records", [])
     for row, rec in zip(rows, created):
         row["recordId"] = rec.get("record_id")
     write_json(d / "feishu-rows.json", {"batchId": batch_id, "rows": rows})
-    if read_manifest(batch_id).get("stage") != "awaiting_selection":
-        advance_stage(batch_id, "awaiting_selection")
-    print(f"[push] 已写入 {len(created)} 行 → {_table_url()}")
+    # 重跑容忍：rendered 等已过 awaiting_selection 的批次重推时 advance 会抛"不能回退"，
+    # 改为直接置回（与 topics.py 重跑容忍同款），未过则正常 advance
+    from .core.job import STAGES as _S
+    if _S.index(job_state.read_manifest(batch_id).get("stage", "created")) < _S.index("awaiting_selection"):
+        advance_stage(batch_id, "awaiting_selection", artifacts=invalidated)
+    else:
+        job_state.update_manifest(
+            batch_id, stage="awaiting_selection", status="ok", error=None,
+            artifacts=invalidated)
+    print(f"[push] 已写入 {len(created)} 行（{profile['name']}）→ {_table_url(batch_id)}")
     print("       请在飞书表格中把想要的选题「状态」改为「选中」，完成后告诉人工选题 agent。")
     return 0
 
@@ -288,48 +574,371 @@ def _apply_local_review(batch_id: str, review_path: str) -> list:
     return data["rows"]
 
 
-def _pull_feishu(batch_id: str) -> list:
-    d = job_dir(batch_id)
-    if not FEISHU_BASE_TOKEN or not FEISHU_TABLE_ID:
-        raise SystemExit(
-            "未配置 FEISHU_BASE_TOKEN/FEISHU_TABLE_ID：请先 init，或用 --review-json 兜底。")
-    remote = {}
+def _text_field(value) -> str:
+    """归一化飞书文本/多行文本字段，保留人工清空操作。"""
+    if value is None:
+        return ""
+    if isinstance(value, list):
+        return "".join(
+            item.get("text", "") if isinstance(item, dict) else str(item)
+            for item in value
+        )
+    if isinstance(value, dict):
+        return str(value.get("text", ""))
+    return str(value)
+
+
+def fetch_remote_rows(batch_id: str | None = None) -> list[dict]:
+    """读取飞书选题表记录；可按批次过滤，并归一化人工字段。"""
+    base_token, table_id, profile = _target(batch_id)
+    if not base_token or not table_id:
+        raise FeishuError("未配置 FEISHU_BASE_TOKEN/FEISHU_TABLE_ID")
+    allowed_accounts = tuple(profile.get("accounts") or ACCOUNTS)
+    require_ip = bool(batch_id and not profile.get("legacyDefault"))
+    expected_ip = str(profile.get("name") or "")
+    rows = []
     page_token = ""
     while True:
-        path = f"/bitable/v1/apps/{FEISHU_BASE_TOKEN}/tables/{FEISHU_TABLE_ID}/records?page_size=500"
+        path = (f"/bitable/v1/apps/{base_token}/tables/"
+                f"{table_id}/records?page_size=500")
         if page_token:
             path += f"&page_token={page_token}"
         resp = _api("GET", path)
         for rec in resp.get("items", []):
-            fields = rec.get("fields", {})
-            if fields.get(COL_BATCH) != batch_id:
+            fields = rec.get("fields") or {}
+            if batch_id is not None and fields.get(COL_BATCH) != batch_id:
                 continue
-            idx = fields.get(COL_INDEX)
-            remote[str(idx)] = {
+            remote_ip = fields.get(COL_IP)
+            if require_ip and remote_ip != expected_ip:
+                raise FeishuError(
+                    f"批次 {batch_id} 的 IP老师应为“{expected_ip}”，"
+                    f"飞书记录实际为“{remote_ip or '空'}”，拒绝跨 IP 读取")
+            rows.append({
+                "index": fields.get(COL_INDEX),
+                "batchId": _text_field(fields.get(COL_BATCH)),
                 "status": fields.get(COL_STATUS, "待选"),
                 "recordId": rec.get("record_id"),
-            }
+                "ipTeacher": remote_ip or expected_ip,
+                "account": [a for a in (fields.get(COL_ACCOUNT) or [])
+                            if a in allowed_accounts],
+                "title": _text_field(fields.get(COL_TITLE)),
+                "shortTitle": _text_field(fields.get(COL_SHORT_TITLE)),
+                "videoDescription": _text_field(fields.get(COL_VIDEO_DESCRIPTION)),
+                "content": _text_field(fields.get(COL_CONTENT)),
+                "source": _text_field(fields.get("来源")),
+                "uRange": _text_field(fields.get("U编号区间")),
+                "materialType": _text_field(fields.get(COL_MATERIAL_TYPE)),
+                "coreViewpoint": _text_field(fields.get("核心观点")),
+                "highlightContent": _text_field(fields.get(COL_HIGHLIGHT)),
+                "renderedPath": _text_field(fields.get(COL_RENDERED_PATH)),
+                "cover": fields.get("封面") or [],
+                "productionProgress": fields.get(COL_PRODUCTION_PROGRESS, ""),
+                "progressNote": _text_field(fields.get(COL_PROGRESS_NOTE)),
+            })
         page_token = resp.get("page_token", "")
         if not page_token:
             break
-    data = read_json(d / "feishu-rows.json")
-    for row in data["rows"]:
-        info = remote.get(str(row["index"]))
-        if info:
+    return rows
+
+
+def batch_update_record_fields(updates: list[dict], *,
+                               batch_id: str | None = None) -> None:
+    """按 record_id 批量增量更新字段，不触碰未显式给出的列。"""
+    if not updates:
+        return
+    base_token, table_id, _ = _target(batch_id)
+    for start in range(0, len(updates), 500):
+        chunk = updates[start:start + 500]
+        _api("POST",
+             f"/bitable/v1/apps/{base_token}/tables/{table_id}"
+             "/records/batch_update",
+              {"records": chunk})
+
+
+def _batch_update_for_job(updates: list[dict], batch_id: str) -> None:
+    """Call the routed writer while preserving old one-argument test/adapters."""
+    parameters = inspect.signature(batch_update_record_fields).parameters
+    if "batch_id" in parameters:
+        batch_update_record_fields(updates, batch_id=batch_id)
+    else:
+        batch_update_record_fields(updates)
+
+
+def update_production_progress(batch_id: str, status: str,
+                               note: str = "", indexes: list[int] | None = None) -> int:
+    """Incrementally update only production fields and verify remote readback."""
+    if status not in PRODUCTION_PROGRESS:
+        raise FeishuError(f"未知制作进度：{status}")
+    wanted = set(indexes or [])
+    rows = fetch_remote_rows(batch_id)
+    indexed_rows = []
+    for row in rows:
+        try:
+            index = int(row.get("index"))
+        except (TypeError, ValueError):
+            # 历史测试或人工残留行可能只有批次号、没有 D 序号。
+            # 机器进度只属于可寻址的选题记录，不能因此中断所选项回写。
+            continue
+        indexed_rows.append((index, row))
+    targets = [row for index, row in indexed_rows if not wanted or index in wanted]
+    if wanted:
+        found = {index for index, _ in indexed_rows if index in wanted}
+        missing = sorted(wanted - found)
+        if missing:
+            raise FeishuError(f"找不到制作进度目标：D{',D'.join(map(str, missing))}")
+    updates = [{"record_id": row["recordId"], "fields": {
+        COL_PRODUCTION_PROGRESS: status, COL_PROGRESS_NOTE: note,
+    }} for row in targets]
+    _batch_update_for_job(updates, batch_id)
+    after = fetch_remote_rows(batch_id)
+    by_index = {}
+    for row in after:
+        try:
+            by_index[int(row.get("index"))] = row
+        except (TypeError, ValueError):
+            continue
+    for row in targets:
+        current = by_index.get(int(row["index"]), {})
+        if (current.get("productionProgress") != status
+                or current.get("progressNote") != note):
+            raise FeishuError(f"D{row['index']} 制作进度写后回读不一致")
+    return len(targets)
+
+
+def freeze_selection(batch_id: str) -> list[int]:
+    """Freeze human selection and terminate every unselected row for this run."""
+    rows = fetch_remote_rows(batch_id)
+    selected = sorted(int(row["index"]) for row in rows if row.get("status") == "选中")
+    if not selected:
+        raise FeishuError("没有任何已选中选题，不能冻结批次")
+    updates = []
+    for row in rows:
+        is_selected = int(row["index"]) in selected
+        fields = {
+            COL_PRODUCTION_PROGRESS: (
+                "待真人剪辑审字幕" if is_selected else "未选中·不制作"),
+            COL_PROGRESS_NOTE: (
+                "选题已冻结，等待真人精修字幕" if is_selected else "本轮未选中，已终止生产"),
+        }
+        if not is_selected and row.get("status") != "弃选":
+            fields[COL_STATUS] = "弃选"
+        updates.append({"record_id": row["recordId"], "fields": fields})
+    _batch_update_for_job(updates, batch_id)
+    after = fetch_remote_rows(batch_id)
+    for row in after:
+        index = int(row["index"])
+        if index in selected:
+            if row.get("productionProgress") != "待真人剪辑审字幕":
+                raise FeishuError(f"D{index} 选中状态回读不一致")
+        elif (row.get("status") != "弃选"
+              or row.get("productionProgress") != "未选中·不制作"):
+            raise FeishuError(f"D{index} 未选中终止状态回读不一致")
+    return selected
+
+
+def _highlight_text_from_hook(row: dict, plan_item: dict,
+                              utterances: list[dict]) -> str:
+    hook = plan_item.get("hook")
+    if not hook:
+        return NO_HIGHLIGHT_MARKER
+    start = int(hook["startUtteranceIndex"])
+    end = int(hook["endUtteranceIndex"])
+    approved_by_timestamp = {}
+    for line in str(row.get("content") or "").splitlines():
+        if line.startswith("[") and "]" in line:
+            timestamp, text = line[1:].split("]", 1)
+            approved_by_timestamp.setdefault(timestamp.strip(), []).append(text.strip())
+    lines = []
+    for utterance in utterances[start:end + 1]:
+        seconds = max(0, int(utterance.get("start_time", 0)) // 1000)
+        stamp = f"{seconds // 3600:02d}:{seconds % 3600 // 60:02d}:{seconds % 60:02d}"
+        candidates = approved_by_timestamp.get(stamp) or []
+        text = candidates.pop(0) if candidates else str(utterance.get("text") or "").strip()
+        lines.append(f"[{stamp}] {text}")
+    return "\n".join(lines)
+
+
+def _backfill_highlights(batch_id: str) -> tuple[list[dict], list[dict]]:
+    """历史迁移辅助；新批次必须使用独立高光 Agent。"""
+    directory = job_dir(batch_id)
+    data = read_json(directory / "feishu-rows.json") or {}
+    local_rows = data.get("rows", [])
+    remote_rows = fetch_remote_rows(batch_id)
+    remote_by_id = {str(row.get("recordId") or ""): row for row in remote_rows}
+    if (not local_rows or len(local_rows) != len(remote_rows)
+            or any(str(row.get("recordId") or "") not in remote_by_id
+                   for row in local_rows)):
+        raise FeishuError("本地记录无法与飞书唯一对应，停止历史高光迁移")
+    plan = read_json(directory / "semantic-plan.json") or []
+    selection = read_json(directory / "highlight-selection.json") or {}
+    selection_by_index = {
+        int(item["index"]): item.get("hook")
+        for item in selection.get("items", [])
+    }
+    source = read_json(directory / "semantic-source.json") or {}
+    utterances = ((source.get("result") or {}).get("utterances") or [])
+    plan_by_index = {int(item["index"]): item for item in plan}
+    updates = []
+    for row in local_rows:
+        index = int(row["index"])
+        remote = remote_by_id[str(row["recordId"])]
+        plan_item = dict(plan_by_index[index])
+        if index in selection_by_index:
+            plan_item["hook"] = selection_by_index[index]
+        highlight = _highlight_text_from_hook(
+            remote, plan_item, utterances)
+        updates.append({
+            "record_id": str(row["recordId"]),
+            "fields": {COL_HIGHLIGHT: highlight, "核心观点": ""},
+        })
+        row.pop("coreViewpoint", None)
+        row["highlightContent"] = highlight
+    return updates, local_rows
+
+
+def cmd_backfill_review_fields(batch_id: str, apply: bool = False) -> int:
+    manifest = read_manifest(batch_id)
+    if (manifest.get("artifacts") or {}).get("highlightSelectionAudit"):
+        raise FeishuError("独立高光 Agent 已完成，禁止再用旧 backfill 覆盖")
+    remote = fetch_remote_rows(batch_id)
+    if any(row.get("highlightContent") == HIGHLIGHT_PENDING_MARKER for row in remote):
+        raise FeishuError("新流程待审核标记存在，禁止使用旧 backfill")
+    updates, rows = _backfill_highlights(batch_id)
+    if apply:
+        _batch_update_for_job(updates, batch_id)
+        write_json(job_dir(batch_id) / "feishu-rows.json",
+                   {"batchId": batch_id, "rows": rows})
+    return 0
+
+
+def write_rendered_paths(batch_id: str, items: list[dict]) -> None:
+    """只回写本机绝对成片路径，并在写后逐条回读核验。"""
+    remote = fetch_remote_rows(batch_id)
+    by_index = {int(row["index"]): row for row in remote}
+    updates = []
+    expected = {}
+    for item in items:
+        path = str(item.get("path") or "").replace("\\", "/")
+        pure = PureWindowsPath(path)
+        if (not pure.is_absolute() or ".." in pure.parts or not pure.parts):
+            raise FeishuError(f"成片路径必须是本机绝对路径：{path}")
+        index = int(item["index"])
+        row = by_index.get(index)
+        if not row or str(row.get("recordId")) != str(item.get("recordId")):
+            raise FeishuError(f"D{index} 无法与飞书唯一对应")
+        updates.append({"record_id": row["recordId"],
+                        "fields": {COL_RENDERED_PATH: path}})
+        expected[row["recordId"]] = path
+    _batch_update_for_job(updates, batch_id)
+    verified = {row["recordId"]: row for row in fetch_remote_rows(batch_id)}
+    for record_id, path in expected.items():
+        if verified.get(record_id, {}).get("renderedPath") != path:
+            raise FeishuError(f"成片路径写后回读不一致：{record_id}")
+
+
+def _pull_feishu(batch_id: str) -> list:
+    d = job_dir(batch_id)
+    base_token, table_id, _ = _target(batch_id)
+    if not base_token or not table_id:
+        raise SystemExit(
+            "未配置 FEISHU_BASE_TOKEN/FEISHU_TABLE_ID：请先 init，或用 --review-json 兜底。")
+    # 统一走完整字段读取器，避免正式回读与高光 Agent 使用两套字段清单。
+    remote = fetch_remote_rows(batch_id)
+
+    data = read_json(d / "feishu-rows.json") or {}
+    rows = data.get("rows", [])
+    matched = set()       # 已配对的本地行 id
+    matched_rid = set()   # 已配对的远程 recordId
+
+    # 1) 优先按 recordId 精确匹配（重复 index 时唯一可靠——修复 9048 丢勾选 bug）
+    by_rid = {}
+    for row in rows:
+        if row.get("recordId"):
+            by_rid.setdefault(row["recordId"], []).append(row)
+    for info in remote:
+        for row in by_rid.get(info["recordId"], []):
+            if id(row) not in matched:
+                row["status"] = info["status"]
+                row["account"] = info["account"]  # 适用账号读回：尊重人工在表格里的修改
+                # 人工标题/内容允许被清空；必须原样读回，不能因空值保留本地旧稿。
+                row["title"] = info["title"]
+                row["shortTitle"] = info["shortTitle"]
+                row["videoDescription"] = info["videoDescription"]
+                row["content"] = info["content"]
+                row["highlightContent"] = info["highlightContent"]
+                matched.add(id(row))
+                matched_rid.add(info["recordId"])
+                break
+
+    # 2) 兜底：本地行无 recordId（首轮 pull）时，按 index 顺序一一配对
+    #    （push 与 GET 均保序，重复 index 的两行也能正确对位）
+    for info in remote:
+        if info["recordId"] in matched_rid:
+            continue
+        candidates = [row for row in rows
+                      if str(row.get("index")) == str(info["index"])
+                      and id(row) not in matched]
+        if candidates:
+            row = candidates[0]
             row["status"] = info["status"]
+            row["account"] = info["account"]
             row["recordId"] = info["recordId"]
-    write_json(d / "feishu-rows.json", {"batchId": batch_id, "rows": data["rows"]})
-    return data["rows"]
+            row["title"] = info["title"]
+            row["shortTitle"] = info["shortTitle"]
+            row["videoDescription"] = info["videoDescription"]
+            row["content"] = info["content"]
+            row["highlightContent"] = info["highlightContent"]
+            matched.add(id(row))
+            matched_rid.add(info["recordId"])
+
+    if len(matched) != len(rows) or len(matched_rid) != len(remote):
+        raise FeishuError(
+            f"飞书回读行无法一一对应：本地 {len(rows)} 行/匹配 {len(matched)}，"
+            f"远程 {len(remote)} 行/匹配 {len(matched_rid)}。请勿增删整条记录；"
+            "只修改标题、视频号短标题、视频号视频描述、内容、高光片段、账号和状态。")
+
+    write_json(d / "feishu-rows.json", {"batchId": batch_id, "rows": rows})
+    return rows
 
 
 _STATUS_TO_KEY = {"选中": "selected", "弃选": "rejected", "待选": "pending"}
 
 
-def summarize(rows: list) -> dict:
+def summarize(rows: list, accounts: tuple[str, ...] | list[str] | None = None) -> dict:
+    """汇总：状态计数 + 按账号的选中计数（双号条目两个号都计入）。
+
+    返回 dict 顶层保留 selected/rejected/pending 原键（兼容旧调用），
+    新增 accounts = {"selected": {账号: 数}, "bothSelected": 双号选中条数}。
+    """
     counts = {"selected": 0, "rejected": 0, "pending": 0}
+    account_names = tuple(accounts or ACCOUNTS)
+    account_counts = {a: 0 for a in account_names}
+    both_selected = 0
     for r in rows:
-        counts[_STATUS_TO_KEY.get(r["status"], "pending")] += 1
+        key = _STATUS_TO_KEY.get(r["status"], "pending")
+        counts[key] += 1
+        if key == "selected":
+            acc = set(r.get("account") or []) & set(account_names)
+            if len(acc) >= 2:
+                both_selected += 1
+            for a in acc:
+                account_counts[a] += 1
+    counts["accounts"] = {"selected": account_counts, "bothSelected": both_selected}
     return counts
+
+
+def summary_line(summary: dict) -> str:
+    """汇总单行文本（含账号维度，双号双计）。"""
+    line = (f"选中 {summary['selected']} / 弃选 {summary['rejected']} / "
+            f"待选 {summary['pending']}")
+    acc = summary.get("accounts") or {}
+    sel = acc.get("selected") or {}
+    if sel:
+        parts = [f"{a} {count}" for a, count in sel.items()]
+        if acc.get("bothSelected"):
+            parts.append(f"双号 {acc['bothSelected']}")
+        line += "｜按账号：" + " / ".join(parts)
+    return line
 
 
 def cmd_pull(batch_id: str, wait_min: float, poll_sec: float, review_path: str) -> int:
@@ -341,8 +950,7 @@ def cmd_pull(batch_id: str, wait_min: float, poll_sec: float, review_path: str) 
         if rows is None:
             rows = _pull_feishu(batch_id)
         summary = summarize(rows)
-        print(f"[pull] 汇总：选中 {summary['selected']} / 弃选 {summary['rejected']} / "
-              f"待选 {summary['pending']}")
+        print(f"[pull] 汇总：{summary_line(summary)}")
         done = summary["selected"] >= 1 and summary["pending"] == 0
         if done or wait_min <= 0 or time.time() >= deadline:
             break
@@ -389,13 +997,15 @@ def _doc_page_block(doc_id: str) -> str:
     raise FeishuError("未找到文档根块，无法写入。")
 
 
-def cmd_doc(batch_id: str, doc_token: str, wipe: bool = False, create: bool = False) -> int:
+def cmd_doc(batch_id: str, doc_token: str, wipe: bool = False, create: bool = False,
+            by_account: bool = False) -> int:
     """把 选题审阅稿（逐句时间轴 + 重点词高亮）写入飞书文档——审稿阅读台。
 
     --create：无 --doc-token 时应用自建文档（POST /docx/v1/documents）后写入；
     指定文档非空时拒绝执行，防止误清已有内容；--wipe 显式确认才允许。
+    --by-account：按适用账号分 2 批（研究院星座号 / 商学院商业号）排版，自建新文档写入。
     """
-    from .topics import build_review_blocks
+    from .topics_local import build_review_blocks, build_review_blocks_by_account
     from .core.utils import read_json
     from .config import feishu_configured
     if not feishu_configured():
@@ -404,14 +1014,17 @@ def cmd_doc(batch_id: str, doc_token: str, wipe: bool = False, create: bool = Fa
     d = job_dir(batch_id)
     plan = read_json(d / "semantic-plan.json")
     utterances = read_json(d / "semantic-source.json")["result"]["utterances"]
-    blocks = build_review_blocks(plan, utterances, batch_id)
+    if by_account:
+        blocks = build_review_blocks_by_account(plan, utterances, batch_id)
+    else:
+        blocks = build_review_blocks(plan, utterances, batch_id)
     if not blocks:
         raise SystemExit("审阅稿内容为空。")
 
-    title = f"选题审阅稿：{batch_id}"
+    title = f"选题审阅稿（按账号分 2 批）：{batch_id}" if by_account else f"选题审阅稿：{batch_id}"
     created = False
     if not doc_token:
-        if not create:
+        if not create and not by_account:
             raise SystemExit("需要 --doc-token <文档token>（空白文档 URL /docx/<token> 段）；或用 --create 自动建文档。")
         try:
             resp = _api("POST", "/docx/v1/documents", {"title": title})
@@ -424,6 +1037,14 @@ def cmd_doc(batch_id: str, doc_token: str, wipe: bool = False, create: bool = Fa
         if not created:
             raise SystemExit("创建文档失败：响应无 document_id，请手动建文档后给 --doc-token。")
         print(f"[doc] 已自建文档 → {_doc_url(doc_token)}")
+        # 自建文档在应用空间，默认只有应用能访问——自动设「组织内所有人可编辑」，
+        # 否则用户打不开（2026-08-17 用户反馈无权限）。写入用户自带文档时跳过。
+        try:
+            _api("PATCH", f"/drive/v1/permissions/{doc_token}/public?type=docx",
+                 {"link_share_entity": "tenant_editable", "comment_entity": "anyone_can_edit"})
+            print("[doc] 分享已设：组织内所有人可编辑")
+        except FeishuError as ex:
+            print(f"⚠️ 分享设置失败（{ex}）——文档可能仍无法打开，可在文档「分享」手动设企业内可编辑")
 
     # 1) 标题
     try:
@@ -449,13 +1070,14 @@ def cmd_doc(batch_id: str, doc_token: str, wipe: bool = False, create: bool = Fa
         _api("POST", f"/docx/v1/documents/{doc_token}/blocks/{page}/children",
              {"children": blocks[i:i + 50]})
     print(f"[doc] 已写入 {len(blocks)} 块 → {_doc_url(doc_token)}")
-    print(f"      阅读台就绪：逐句时间轴全文 + 重点词黄色高亮；勾选请在飞书表格进行。")
+    print(f"      阅读台就绪：逐句时间轴全文（关键词高亮已去掉，2026-08-17）；勾选请在飞书表格进行。")
 
-    # 4) 记录文档 token 到 manifest artifacts（复核/重推复用）
+    # 4) 记录文档 token 到 manifest artifacts（复核/重推复用；按账号版不覆盖平铺阅读台）
     from .core.job import read_manifest, update_manifest
     mf = read_manifest(batch_id)
+    key = "reviewDocGrouped" if by_account else "reviewDocUrl"
     update_manifest(batch_id, artifacts={
-        **mf.get("artifacts", {}), "reviewDocUrl": _doc_url(doc_token)})
+        **mf.get("artifacts", {}), key: _doc_url(doc_token)})
     return 0
 
 
@@ -485,12 +1107,16 @@ def cmd_mirror(batch_id: str, progress: str = "") -> int:
     from .config import feishu_configured, FEISHU_BATCH_TABLE_ID
     from .core.job import read_manifest
     mf = read_manifest(batch_id)
+    profile = profile_from_manifest(mf)
     if not feishu_configured():
         print(f"[mirror] ⚠️ 未配置飞书，仅本地：{batch_id} stage={mf.get('stage')} 进度={progress or '-'}")
         return 0
     if not FEISHU_BATCH_TABLE_ID:
         raise SystemExit("缺少 FEISHU_BATCH_TABLE_ID：请先跑 init（幂等建「批次进度」表）。")
-    path = f"/bitable/v1/apps/{FEISHU_BASE_TOKEN}/tables/{FEISHU_BATCH_TABLE_ID}/records"
+    target = profile.get("feishuTarget") or {}
+    base_token = str(target.get("baseToken") or FEISHU_BASE_TOKEN)
+    batch_table_id = str(target.get("batchTableId") or FEISHU_BATCH_TABLE_ID)
+    path = f"/bitable/v1/apps/{base_token}/tables/{batch_table_id}/records"
     rec_id = ""
     page_token = ""
     while True:
@@ -503,9 +1129,12 @@ def cmd_mirror(batch_id: str, progress: str = "") -> int:
         if rec_id or not resp.get("page_token"):
             break
         page_token = resp.get("page_token")
+    orchestration = mf.get("orchestration") or {}
+    machine_state = orchestration.get("state") or mf.get("stage", "")
     fields = {
         BC_BATCH: batch_id,
-        BC_STAGE: mf.get("stage", ""),
+        BC_IP: profile["name"],
+        BC_STAGE: machine_state,
         BC_STATUS: mf.get("status", ""),
         BC_PROGRESS: progress,
         BC_TS: time.strftime("%m-%d %H:%M:%S"),
@@ -515,19 +1144,64 @@ def cmd_mirror(batch_id: str, progress: str = "") -> int:
         _api("PUT", f"{path}/{rec_id}", {"fields": fields})
     else:
         _api("POST", f"{path}/batch_create", {"records": [{"fields": fields}]})
-    print(f"[mirror] {batch_id} → {mf.get('stage')} 进度={progress or '-'}")
+    print(f"[mirror] {batch_id} → {machine_state} 进度={progress or '-'}")
     return 0
 
 
 def cmd_status(batch_id: str) -> int:
     d = job_dir(batch_id)
     rows = read_json(d / "feishu-rows.json").get("rows", [])
-    summary = summarize(rows)
-    print(f"[status] {batch_id}：共 {len(rows)} 行，"
-          f"选中 {summary['selected']} / 弃选 {summary['rejected']} / 待选 {summary['pending']}")
+    summary = summarize(rows, accounts_for_manifest(read_manifest(batch_id)))
+    print(f"[status] {batch_id}：共 {len(rows)} 行，{summary_line(summary)}")
     if FEISHU_BASE_TOKEN:
-        print(f"表格：{_table_url()}")
+        print(f"表格：{_table_url(batch_id)}")
     return 0
+
+
+def cmd_upload_cover(batch_id: str, index: int, image_path: str) -> int:
+    """上传封面图片到表格的对应记录。
+
+    Args:
+        batch_id: 批次 ID
+        index: 选题序号
+        image_path: 封面图片路径
+
+    Returns:
+        0=成功, 1=失败
+    """
+    import os
+    if not os.path.exists(image_path):
+        print(f"❌ 图片不存在: {image_path}")
+        return 1
+
+    # 查找对应记录
+    base_token, table_id, _ = _target(batch_id)
+    records = _api("GET",
+                   f"/bitable/v1/apps/{base_token}/tables/{table_id}/records?page_size=500") \
+        .get("items", [])
+
+    target_record = None
+    for r in records:
+        fields = r.get("fields", {})
+        if fields.get("批次") == batch_id and fields.get("序号") == index:
+            target_record = r
+            break
+
+    if not target_record:
+        print(f"❌ 找不到批次={batch_id}, 序号={index} 的记录")
+        return 1
+
+    record_id = target_record["record_id"]
+    title = target_record.get("fields", {}).get("标题", "?")
+    print(f"上传封面: {title} (record_id={record_id})")
+
+    try:
+        file_token = upload_cover_for_record(record_id, image_path, batch_id)
+        print(f"✅ 上传成功! file_token: {file_token}")
+        return 0
+    except Exception as e:
+        print(f"❌ 上传失败: {e}")
+        return 1
 
 
 def main() -> int:
@@ -548,12 +1222,18 @@ def main() -> int:
     p_status.add_argument("--job", required=True)
     p_mirror = sub.add_parser("mirror", help="manifest 状态镜像到「批次进度」表（远程看进度）")
     p_mirror.add_argument("--job", required=True)
-    p_mirror.add_argument("--progress", default="", help="进度文本（如 45%），转写中定时上报用")
+    p_mirror.add_argument("--progress", default="", help="进度文本(如 45%%), 转写中定时上报用")
     p_doc = sub.add_parser("doc", help="把选题审阅稿写入飞书文档（阅读台：逐句时间轴 + 重点词高亮）")
     p_doc.add_argument("--job", required=True)
     p_doc.add_argument("--doc-token", default="", help="文档 URL /docx/<token> 段（缺省需 --create）")
     p_doc.add_argument("--create", action="store_true", help="应用自建文档（POST /docx/v1/documents）")
+    p_doc.add_argument("--by-account", action="store_true",
+                       help="按适用账号分 2 批排版（研究院星座号/商学院商业号），自建新文档")
     p_doc.add_argument("--wipe", action="store_true", help="目标文档非空时也清空重写（危险）")
+    p_upload = sub.add_parser("upload-cover", help="上传封面图片到表格")
+    p_upload.add_argument("--job", required=True, help="batch-id")
+    p_upload.add_argument("--index", type=int, required=True, help="选题序号")
+    p_upload.add_argument("--image", required=True, help="封面图片路径")
     args = ap.parse_args()
 
     if args.cmd == "init":
@@ -567,7 +1247,10 @@ def main() -> int:
     if args.cmd == "mirror":
         return cmd_mirror(args.job, args.progress)
     if args.cmd == "doc":
-        return cmd_doc(args.job, args.doc_token, wipe=args.wipe, create=args.create)
+        return cmd_doc(args.job, args.doc_token, wipe=args.wipe, create=args.create,
+                       by_account=args.by_account)
+    if args.cmd == "upload-cover":
+        return cmd_upload_cover(args.job, args.index, args.image)
     return 1
 
 

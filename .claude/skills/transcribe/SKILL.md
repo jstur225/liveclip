@@ -1,40 +1,107 @@
 ---
 name: transcribe
-description: faster-whisper 转录操作手册（模型、参数、词级时间戳拆分规则、常见失败）。转录 agent 用。
+description: SenseVoice 转录操作手册（模型、参数、情绪标签、音频事件、常见失败）。转录 agent 用。
 ---
 
-# faster-whisper 转录手册
+# SenseVoice 转录手册
 
 ## 模型与参数
 
-- **默认模型：`models/faster-whisper-large-v3-turbo`**（ctranslate2 格式：model.bin / config.json / tokenizer.json / vocabulary.txt，约 1.6GB，ModelScope `pengzhendong/faster-whisper-large-v3-turbo`）
-- 需要回退 small（旧批次重转/低配机）：.env 写 `WHISPER_MODEL=faster-whisper-small`（config.MODEL_DIR 按此重算）
-- 加载：`WhisperModel(dir, device="cpu", compute_type="int8", num_workers=4)`
-- 转写：`model.transcribe(audio, language="zh", word_timestamps=True, vad_filter=True, initial_prompt="以下是普通话的句子。")`
+- **默认模型：`iic/SenseVoiceSmall`**（FunASR 框架，自动从 ModelScope 下载）
+- **VAD 模型：`iic/speech_fsmn_vad_zh-cn-16k-common-pytorch`**（自动从 ModelScope 下载）
+- **唯一转录模型：SenseVoice**（项目不提供其他 ASR 入口或回退模型）
+- 设备：CPU（int8 量化）
 - 音频：16kHz 单声道 wav（`ffmpeg -vn -ac 1 -ar 16000`）
+- 输出：OpenCC `t2s` 统一为简体中文，并同步更新 `text` 与逐字 `words`
 
-## 为什么是 large-v3-turbo
+## 字幕表面质量硬门禁
 
-2026-08-07 用户拍板：small 的识别垃圾（取剑/长老外送/科兰大极高 等无实义字组合）DeepSeek 纠错救不回来，
-只有换更大模型从源头减少。large-v3-turbo ≈ large-v3 的 8 层蒸馏版，质量接近、速度快约 3 倍
-（本机 CPU 约 2x 实时，83 分钟 ≈ 40-80 分钟）；full large-v3（2.9GB）收益有限不值得。
+转录结束后必须运行字幕表面规范化并写出 `asr-surface-report.json`。这是进入纠错和选题前的硬门槛，不是可选美化：
 
-## 词级时间戳拆分（关键契约）
+- 自动删除没有任何有声字词的纯标点句段。
+- 自动删除句段开头悬空的 `，。！？；：、` 等句法标点。
+- `，，`、`。。`、`？。` 等连续异常标点只保留一个语义最强标记。
+- 只允许修改无声标点和空白；非标点字符及真实字词时间戳必须逐字保持。
+- 行首标点、连续异常标点、纯标点句段、文字与字词时间轴不一致，任一项不为零即停止流水线。
+- `我们还是。比较…`、`公开。课` 这类疑似句中错断写入标点复核清单；脚本不猜语义，必须在纠错阶段清零后才能选题。
+- 相邻完全重复的有声文字写入复核清单；可能是讲师真实复述，不得自动删除。
 
-faster-whisper 的 `seg.words` 是整词/子词（多字符）；下游纠错要求 **words 与非标点字符 1:1**。规则：
-1. 每个 word 的字符串剥掉标点 → 剩余字符逐个拆开
-2. 该词的时间戳按字符数**线性分摊**到每个字符（毫秒）
-3. 兜底：整句字符数与分词结果对不上（偶发缺词）→ 按整句均匀分摊
-4. `utterances` 结构：`{"start_time"ms, "end_time"ms, "text", "words":[{"text"单字符,"start_time","end_time"}]}`
+## 为什么是 SenseVoice
 
-## 时间戳可信度
+SenseVoice 是项目唯一转录引擎：
+- **本地运行**：模型下载完成后无需外部 ASR API
+- **情绪检测**：自动识别说话者情绪（HAPPY/SAD/ANGRY/NEUTRAL/SURPRISED/UNKNOWN）
+- **音频事件**：自动检测掌声、笑声、背景音乐
+- **句子级时间戳**：通过 `sentence_timestamp=True` 隐藏参数获取
+- **语言检测**：自动识别语言（支持中英日韩粤语等）
 
-faster-whisper 词级时间戳基准准确（已用 FunASR 短窗地面真值验证 <0.3s 误差；旧 FunASR 长视频非线性漂移最多 +174s，这正是换引擎的原因）。**不需要任何漂移校正。**
+## 关键参数
+
+```python
+model = AutoModel(
+    model="iic/SenseVoiceSmall",
+    vad_model="iic/speech_fsmn_vad_zh-cn-16k-common-pytorch",
+    vad_kwargs={"max_single_segment_time": 30000},
+    device="cpu",
+    disable_update=True,
+)
+
+res = model.generate(
+    input=audio_file,
+    cache={},
+    language="zh",          # 中文转录
+    use_itn=True,           # 逆文本正则化（数字、日期等）
+    batch_size_s=60,        # 批处理大小
+    sentence_timestamp=True, # 隐藏参数：句子级时间戳
+)
+```
+
+## 情绪标签提取
+
+SenseVoice 输出格式：
+```
+<|zh|><|NEUTRAL|><|Speech|><|withitn|>文本内容
+<|zh|><|HAPPY|><|Speech|><|Applause|><|withitn|>文本内容
+```
+
+### 情绪标签（emotion）
+- `NEUTRAL` - 中性/平静（默认）
+- `HAPPY` - 开心/积极
+- `SAD` - 悲伤
+- `ANGRY` - 生气
+- `SURPRISED` - 惊讶
+- `UNKNOWN` - 未知情绪（`EMO_UNKNOWN`）
+
+### 音频事件（has_applause / has_laughter / has_music）
+- `Applause` - 掌声
+- `Laughter` - 笑声
+- `Music` / `BGM` - 背景音乐
+
+### 提取逻辑
+- 只提取第一个句子的标签（避免整个段落被标记为单一情绪）
+- 音频事件检查整个文本（因为笑声/掌声可能出现在任何位置）
+
+## 句子级时间戳
+
+SenseVoice 的 `sentence_timestamp=True` 参数会在 `sentence_info` 中返回句子级时间戳：
+```python
+sentence_info = item.get("sentence_info", [])
+# [{"text": "句子文本", "start": ms, "end": ms}, ...]
+```
+
+**注意**：`sentence_info` 中的文本不包含情绪标签，需要从段落级文本（`item.get("text", "")`）提取标签。
+
+## 词级时间戳
+
+正式流程使用 SenseVoice `output_timestamp=True` 返回的真实字词时间戳。字幕表面规范化只能清理不对应有声字词的标点，禁止为了排版重建或移动真实字词时间戳。
 
 ## 常见失败
 
 | 现象 | 处理 |
 |---|---|
-| 模型加载失败 | models/ 目录损坏或缺失；从 ModelScope 重下 `pengzhendong/faster-whisper-small` |
+| 模型加载失败 | 检查批准的本地 ModelScope 缓存或 `SENSEVOICE_*_MODEL_DIR`；系统禁止自动下载 |
 | 抽音频失败 | 源片路径错 / ffmpeg 不可用（用项目自带 ffmpeg/bin） |
 | 转写慢 | 正常（CPU int8）；日志落文件，可后台跑 |
+| 情绪标签全是 NEUTRAL | 正常（SenseVoice 对中性语音检测较保守） |
+| 情绪标签全是 HAPPY | 检查 `_extract_tags` 函数是否只提取第一个句子的标签 |
+| 出现行首标点、双标点或纯标点行 | 不得继续选题；查看 `asr-surface-report.json`，修复转录表面规范化后重跑 |

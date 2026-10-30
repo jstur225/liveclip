@@ -1,0 +1,24 @@
+Use case: identity-preserve
+Asset type: native 2160x2880, 3:4 premium Chinese short-video cover
+Input image 1: the sole visual master for venue, layout, title scale, typography character, color, texture, and front/back depth.
+Input image 2: the sole identity source for the real woman, her face, age, body, clothing, jewelry, microphone, smile, and pointing gesture.
+
+Recreate the visual master as one unified, naturally rendered cover at exactly 2160x2880. The woman and venue must share the same light direction, color temperature, photographic grain, edge softness, and spatial atmosphere. She must never look pasted onto the background.
+
+IDENTITY LOCK
+Match input image 2 exactly: face, age, facial proportions, hairstyle, black dress, necklace, microphone, bracelet, watch, body proportions, smile, and pointing gesture. Do not beautify her into another person. Do not warp the face, fingers, or arm.
+
+TEXT — render only these exact Chinese characters:
+知识付费的黄金时代过去了么？
+
+TYPOGRAPHY AND LAYOUT
+Match input image 1's extremely bold, wide, blocky Chinese display lettering. Do not substitute an ordinary sans-serif font. Arrange 知识 / 付费 as four enormous rear-layer characters in a 2x2 grid across the upper half. Place the small connector 的 near the middle. Arrange 黄金时代 / 过去了么？ as two enormous foreground lines across the lower half. Foreground text may cover the body but must not cover the face or pointing hand. All glyphs must remain inside the canvas with no clipping or bleed.
+
+TEXTURE AND COLOR
+Keep one consistent saturated pink-red title color. Use only refined fine-grain vintage ink wear like the visual master: tiny subtle paper/ink speckle. No large holes, no rectangular cutouts, no dashed gaps, and no broken character strokes.
+
+BACKGROUND
+Keep the bright warm real salon interior, leafy plant at the lower left, and subtle architectural wall/cabinet depth. The venue must fill the entire canvas.
+
+FORBIDDEN
+No border, frame, card crop, logo, watermark, extra text, missing character, duplicated character, misspelling, flat white studio background, collage look, cutout halo, mismatched lighting, face drift, or warped hand.

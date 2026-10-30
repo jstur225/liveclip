@@ -1,11 +1,13 @@
 ---
 name: sanitize
-description: 词义替换环节（sanitize）——平台高风险词替换：用户词表直替 + DeepSeek AI 识别词表外风险词；替换点审阅稿加粗标注，审稿可见。
+description: 词义替换环节（sanitize）——平台高风险词替换：用 Claude Code 本身识别并替换风险词；替换点审阅稿加粗标注，审稿可见。
 ---
 
 # 词义替换环节（sanitize）
 
 纠错之后、选题之前的内容安全环节：把平台高风险表达替换为安全、通顺、保留原意的说法。
+
+**必跑环节**，用 Claude Code 本身处理，不调用外部 API。
 
 ## 为什么独立于纠错
 
@@ -13,23 +15,28 @@ description: 词义替换环节（sanitize）——平台高风险词替换：�
 
 ## 输入
 
-- batch-id（stage 须 ≥ corrected；纠错跳过时直接吃转录产物）
+- batch-id（stage 须 ≥ corrected）
 - `config/highrisk_words.json`（用户维护）：
-  - `direction`：给 AI 的方向规则（哪些类别的词必须改）——**词表不用穷举，AI 通道按 direction + 词表样例识别词表外风险词**
+  - `direction`：方向规则（哪些类别的词必须改）
   - `pairs`：`[{"word": 原词, "to": 替换词}]` 确定性直替词表
 
-## 命令
+## 执行步骤
 
-```
-python -m pipeline.sanitize --job <batch-id>
-```
-
-双通道：通道 A 词表逐词直替；通道 B DeepSeek 分批（50 句/批，temp 0.1）识别词表外风险表达，word 必须逐字出现在原句。
+1. 读 manifest 确认 stage=corrected（不匹配就停并汇报）
+2. 读 `jobs/<id>/semantic-source.json` 中的 utterances
+3. 读 `config/highrisk_words.json` 中的词表
+4. **用 Claude Code 本身处理**：
+   - 通道 A：词表逐词直替（pairs 中的确定性替换）
+   - 通道 B：按 direction 规则识别词表外风险词
+5. 回写 `semantic-source.json`
+6. 写 `jobs/<id>/sanitize-report.json`（替换记录）
+7. 重写 `jobs/<id>/语义审阅稿.md`（替换点加粗标注）
+8. manifest stage → sanitized
 
 ## 约束
 
 - **只改句内 text 与 words，不动 start/end/U 区间** → 下游无感（渲染字幕改文本不改时间轴）
-- 替换记录落 `sanitize-report.json`；审阅稿（md 加粗 + docx 加粗下划线）标注替换点，用户审稿可见
+- 替换记录落 `sanitize-report.json`；审阅稿加粗标注替换点，用户审稿可见
 - 完成后 stage → sanitized，再跑选题
 
 ## 重跑

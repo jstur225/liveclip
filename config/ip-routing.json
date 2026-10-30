@@ -1,0 +1,20 @@
+{
+  "schemaVersion": 1,
+  "feishuGroups": {
+    "oc_454df2528b272c9e8b5315c726b39306": {
+      "ipId": "chen-anyi",
+      "ipTeacher": "陈安逸老师",
+      "note": "剪辑助手群"
+    },
+    "oc_312d5ee8680f8f3072fd1ac0421fdfd5": {
+      "ipId": "honglian",
+      "ipTeacher": "红莲老师",
+      "note": "红莲老师剪辑群"
+    },
+    "oc_ebbbd6fc3fb51de05e783569cdfbe76a": {
+      "ipId": "feiyi",
+      "ipTeacher": "菲一老师",
+      "note": "菲一老师剪辑群"
+    }
+  }
+}

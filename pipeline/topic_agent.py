@@ -1,0 +1,528 @@
+#!/usr/bin/env python
+# -*- coding: utf-8 -*-
+"""本地语义选题 Agent 的任务包与安全应用器。
+
+选题 Agent 只负责内容价值和语义边界，不生成标题、不写飞书：
+
+  prepare(corrected) -> topic-task / empty proposals
+  local Agent review  -> topic-proposals
+  apply              -> topic-candidates / stage=topic_candidates
+
+标题由 title_agent 在下一阶段生成。这样两个 Agent 职责独立，但用户只会在
+title_agent 完成后看到包含标题和全文的完整飞书选题。
+"""
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import sys
+import time
+
+from .config import ensure_utf8_stdout
+from .core.asr_surface import (
+    AsrSurfaceQualityError,
+    require_clean_asr_surface,
+)
+from .core.chinese import contains_emoji, is_simplified_or_protected
+from .core.job import advance_stage, job_dir, read_manifest, update_manifest
+from .core.utils import is_punct, ms_to_clock, read_json, write_json
+from .ip_profiles import profile_from_manifest
+
+
+TASK_JSON = "topic-task.json"
+TASK_MD = "topic-task.md"
+PROPOSALS_JSON = "topic-proposals.json"
+CANDIDATES_JSON = "topic-candidates.json"
+REVIEW_MD = "选题候选审阅稿.md"
+MIN_DURATION_S = 40.0
+MAX_DURATION_S = 600.0
+DEFAULT_TARGET_COUNT = 30
+MIN_HOOK_BODY_OFFSET_MS = 5000
+MAX_HOOK_DURATION_MS = 5000
+ACCOUNTS = ("研究院星座号", "商学院商业号")
+ACCOUNT_FIXED_TAGS = {
+    "研究院星座号": ("陈安逸", "星图深处", "十二星座"),
+    "商学院商业号": ("陈安逸", "星图深处", "疗愈商业"),
+}
+AI_TAG_BLOCKED_TERMS = ("佛学",)
+WEAK_OPENING_UTTERANCES = {
+    "啊", "嗯", "呃", "哦", "好", "好的", "对", "对的", "是", "是的",
+    "对吧", "是吧", "好吧", "呵", "呵呵", "哈哈",
+}
+
+
+class TopicProposalError(ValueError):
+    pass
+
+
+def _surface_quality_or_exit(utterances: list[dict]) -> dict:
+    try:
+        return require_clean_asr_surface(utterances)
+    except AsrSurfaceQualityError as ex:
+        raise SystemExit(
+            f"选题已停止：{ex}。请先重新执行转录表面规范化，"
+            "不得把异常标点原样带入选题和飞书。") from None
+
+
+def source_fingerprint(utterances: list) -> str:
+    stable = [{
+        "index": index,
+        "start": row["start_time"],
+        "end": row["end_time"],
+        "text": row["text"],
+    } for index, row in enumerate(utterances)]
+    raw = json.dumps(stable, ensure_ascii=False, separators=(",", ":"))
+    return hashlib.sha256(raw.encode("utf-8")).hexdigest()
+
+
+def _content_lines(utterances: list, start: int, end: int) -> list[str]:
+    return [
+        f"[{ms_to_clock(row['start_time'], with_ms=False)}] {row['text']}"
+        for row in utterances[start:end + 1]
+    ]
+
+
+def _clip_text(utterances: list, start: int, end: int) -> str:
+    return "".join(row["text"] for row in utterances[start:end + 1])
+
+
+def _duration_s(utterances: list, start: int, end: int) -> float:
+    return (utterances[end]["end_time"] - utterances[start]["start_time"]) / 1000
+
+
+def _normalize_text(value, field: str, minimum: int = 1) -> str:
+    text = str(value or "").strip()
+    if len(text) < minimum:
+        raise TopicProposalError(f"{field} 不能为空或过短")
+    if not is_simplified_or_protected(text):
+        raise TopicProposalError(f"{field} 必须为简体中文")
+    return text
+
+
+def _normalize_accounts(value, profile: dict | None = None) -> list[str]:
+    allowed = tuple((profile or {}).get("accounts") or ACCOUNTS)
+    strategy = str((profile or {}).get("accountStrategy") or "select_one")
+    if strategy == "fixed":
+        fixed = allowed[0]
+        if value in (None, [], ""):
+            return [fixed]
+        if not isinstance(value, list) or value != [fixed]:
+            raise TopicProposalError(f"当前 IP 的发布账号固定为：{fixed}")
+        return [fixed]
+    if not isinstance(value, list):
+        raise TopicProposalError("account 必须是数组")
+    accounts = []
+    for raw in value:
+        item = str(raw).strip()
+        if item not in allowed:
+            raise TopicProposalError(f"未知账号：{item}")
+        if item not in accounts:
+            accounts.append(item)
+    if len(accounts) != 1:
+        raise TopicProposalError("account 必须且只能包含一个发布账号")
+    return accounts
+
+
+def _normalize_ai_tags(value, account: str,
+                       fixed_tags_by_account: dict | None = None) -> list[str]:
+    """Normalize the two topic-specific tags; stored without the leading #."""
+    if not isinstance(value, list) or len(value) != 2:
+        raise TopicProposalError("aiTags 必须恰好包含两个主题Tag")
+    fixed_source = fixed_tags_by_account or ACCOUNT_FIXED_TAGS
+    fixed = set(fixed_source.get(account) or ())
+    result = []
+    for raw in value:
+        tag = str(raw or "").strip()
+        if tag.startswith("#"):
+            tag = tag[1:].strip()
+        if not tag:
+            raise TopicProposalError("aiTags 不能包含空Tag")
+        if not 2 <= len(tag) <= 4:
+            raise TopicProposalError(f"AI主题Tag必须为2~4字，优先2字：#{tag}")
+        if "#" in tag or any(is_punct(char) for char in tag):
+            raise TopicProposalError(f"aiTags 不能包含空格、#或标点：{tag}")
+        if contains_emoji(tag):
+            raise TopicProposalError(f"aiTags 不能包含Emoji：{tag}")
+        if not is_simplified_or_protected(tag):
+            raise TopicProposalError(f"aiTags 必须为简体中文：{tag}")
+        if any(term in tag for term in AI_TAG_BLOCKED_TERMS):
+            raise TopicProposalError(f"AI主题Tag包含敏感词，请改用低敏表达：#{tag}")
+        if tag in fixed:
+            raise TopicProposalError(f"AI主题Tag不能与固定Tag重复：#{tag}")
+        if tag in result:
+            raise TopicProposalError(f"两个AI主题Tag不能重复：#{tag}")
+        result.append(tag)
+    return result
+
+
+def _normalize_keywords(value, clip_text: str) -> list[str]:
+    if not isinstance(value, list):
+        raise TopicProposalError("keywords 必须是数组")
+    result = []
+    for raw in value:
+        word = str(raw).strip()
+        if not 2 <= len(word) <= 12:
+            raise TopicProposalError(f"关键词长度必须为 2~12 字：{word}")
+        if any(is_punct(char) for char in word):
+            raise TopicProposalError(f"关键词不能包含标点：{word}")
+        if not is_simplified_or_protected(word):
+            raise TopicProposalError(f"关键词必须为简体：{word}")
+        if word not in clip_text:
+            raise TopicProposalError(f"关键词不在片段原文中：{word}")
+        if word not in result:
+            result.append(word)
+    if not 2 <= len(result) <= 6:
+        raise TopicProposalError("keywords 去重后必须为 2~6 个")
+    return result
+
+
+def _normalize_hook(value, start: int, end: int, utterances: list) -> dict | None:
+    if value in (None, {}):
+        return None
+    if not isinstance(value, dict):
+        raise TopicProposalError("hook 必须是对象或 null")
+    try:
+        hook_start = int(value["startUtteranceIndex"])
+        hook_end = int(value["endUtteranceIndex"])
+    except (KeyError, TypeError, ValueError):
+        raise TopicProposalError("hook 起止 U 编号无效") from None
+    if not start <= hook_start <= hook_end <= end:
+        raise TopicProposalError("hook 必须位于候选片段范围内")
+    if hook_end - hook_start + 1 > 3:
+        raise TopicProposalError("hook 只能选择连续 1~3 句")
+    hook_duration_ms = (int(utterances[hook_end]["end_time"])
+                        - int(utterances[hook_start]["start_time"]))
+    if hook_duration_ms > MAX_HOOK_DURATION_MS:
+        raise TopicProposalError("hook 实际时长不能超过5秒")
+    body_offset_ms = (int(utterances[hook_start]["start_time"])
+                      - int(utterances[start]["start_time"]))
+    if body_offset_ms < MIN_HOOK_BODY_OFFSET_MS:
+        raise TopicProposalError("hook 不能来自正文前5秒，避免片头内容重复")
+    return {
+        "startUtteranceIndex": hook_start,
+        "endUtteranceIndex": hook_end,
+        "reason": _normalize_text(value.get("reason"), "hook.reason", 4),
+    }
+
+
+def _overlap_ratio(a: dict, b: dict, utterances: list) -> float:
+    a_start = utterances[a["startUtteranceIndex"]]["start_time"]
+    a_end = utterances[a["endUtteranceIndex"]]["end_time"]
+    b_start = utterances[b["startUtteranceIndex"]]["start_time"]
+    b_end = utterances[b["endUtteranceIndex"]]["end_time"]
+    intersection = max(0, min(a_end, b_end) - max(a_start, b_start))
+    return intersection / max(1, min(a_end - a_start, b_end - b_start))
+
+
+def _spoken_key(text: str) -> str:
+    return "".join(char for char in str(text or "") if not is_punct(char))
+
+
+def _validate_opening_quality(topic_index: int, start: int, end: int,
+                              utterances: list[dict]) -> None:
+    opening = _spoken_key(utterances[start].get("text"))
+    if opening in WEAK_OPENING_UTTERANCES:
+        raise TopicProposalError(
+            f"D{topic_index} 开头只有语气词“{opening}”，请后移到完整表达")
+    if start < end:
+        following = _spoken_key(utterances[start + 1].get("text"))
+        if opening and opening == following:
+            raise TopicProposalError(
+                f"D{topic_index} 开头连续两句完全重复，请人工判断后移动边界")
+
+
+def validate_topic_payload(payload: dict, utterances: list, *, batch_id: str,
+                           fingerprint: str, target_count: int,
+                           profile: dict | None = None) -> list[dict]:
+    if payload.get("batchId") != batch_id:
+        raise TopicProposalError("batchId 不匹配")
+    if payload.get("sourceFingerprint") != fingerprint:
+        raise TopicProposalError("转录指纹不匹配，请重新 prepare")
+    if int(payload.get("targetCount", -1)) != target_count:
+        raise TopicProposalError("targetCount 与任务不匹配")
+    raw = payload.get("proposals")
+    if not isinstance(raw, list):
+        raise TopicProposalError("proposals 必须是数组")
+    if len(raw) != target_count:
+        raise TopicProposalError(
+            f"本轮要求恰好 {target_count} 条候选，当前为 {len(raw)} 条")
+
+    validated = []
+    seen_ranges = set()
+    for position, item in enumerate(raw, 1):
+        if not isinstance(item, dict):
+            raise TopicProposalError(f"第 {position} 条必须是对象")
+        if any(key in item for key in ("title", "titleLines", "formulaId")):
+            raise TopicProposalError(
+                f"第 {position} 条包含标题字段；选题 Agent 禁止生成标题")
+        try:
+            topic_index = int(item["topicIndex"])
+            start = int(item["startUtteranceIndex"])
+            end = int(item["endUtteranceIndex"])
+        except (KeyError, TypeError, ValueError):
+            raise TopicProposalError(f"第 {position} 条索引字段无效") from None
+        if topic_index != position:
+            raise TopicProposalError(
+                f"topicIndex 必须从 1 连续排列；第 {position} 条得到 {topic_index}")
+        if not 0 <= start <= end < len(utterances):
+            raise TopicProposalError(f"D{topic_index} 的 U 编号越界或倒置")
+        _validate_opening_quality(topic_index, start, end, utterances)
+        duration = _duration_s(utterances, start, end)
+        if duration < MIN_DURATION_S or duration > MAX_DURATION_S:
+            raise TopicProposalError(
+                f"D{topic_index} 时长 {duration:.1f}s，不在 40~600 秒范围内")
+        pair = (start, end)
+        if pair in seen_ranges:
+            raise TopicProposalError(f"D{topic_index} 与其他候选范围完全重复")
+        seen_ranges.add(pair)
+        clip_text = _clip_text(utterances, start, end)
+        account = _normalize_accounts(item.get("account"), profile)
+        fixed_tags = ((profile or {}).get("fixedTagsByAccount")
+                      or ACCOUNT_FIXED_TAGS)
+        result = {
+            "topicIndex": topic_index,
+            "startUtteranceIndex": start,
+            "endUtteranceIndex": end,
+            "startTime": utterances[start]["start_time"],
+            "endTime": utterances[end]["end_time"],
+            "durationMs": utterances[end]["end_time"] - utterances[start]["start_time"],
+            "coreViewpoint": _normalize_text(
+                item.get("coreViewpoint"), "coreViewpoint", 6),
+            "account": account,
+            "aiTags": _normalize_ai_tags(
+                item.get("aiTags"), account[0], fixed_tags),
+            "keywords": _normalize_keywords(item.get("keywords"), clip_text),
+            "openingReason": _normalize_text(
+                item.get("openingReason"), "openingReason", 6),
+            "closingReason": _normalize_text(
+                item.get("closingReason"), "closingReason", 6),
+            "completenessReason": _normalize_text(
+                item.get("completenessReason"), "completenessReason", 8),
+            "selectionReason": _normalize_text(
+                item.get("selectionReason"), "selectionReason", 6),
+            "hook": _normalize_hook(item.get("hook"), start, end, utterances),
+        }
+        for previous in validated:
+            ratio = _overlap_ratio(previous, result, utterances)
+            if ratio >= 0.60:
+                raise TopicProposalError(
+                    f"D{topic_index} 与 D{previous['topicIndex']} 重叠 {ratio:.0%}，"
+                    "达到重复候选阈值")
+        validated.append(result)
+    return validated
+
+
+def prepare_task(batch_id: str, *, target_count: int = DEFAULT_TARGET_COUNT,
+                 window_size: int = 80) -> dict:
+    manifest = read_manifest(batch_id)
+    profile = profile_from_manifest(manifest)
+    if manifest.get("stage") not in ("corrected", "sanitized"):
+        raise SystemExit(
+            f"选题 prepare 要求 stage=corrected/sanitized，当前为 {manifest.get('stage')}")
+    if target_count < 1:
+        raise SystemExit("target-count 必须大于 0")
+    directory = job_dir(batch_id)
+    source = read_json(directory / "semantic-source.json")
+    utterances = source["result"]["utterances"]
+    surface_quality = _surface_quality_or_exit(utterances)
+    fingerprint = source_fingerprint(utterances)
+    windows = []
+    for start in range(0, len(utterances), window_size):
+        end = min(start + window_size, len(utterances))
+        windows.append({
+            "windowId": f"W{start // window_size + 1:04d}",
+            "startIndex": start,
+            "endIndex": end - 1,
+            "items": [{
+                "index": index,
+                "startTime": utterances[index]["start_time"],
+                "endTime": utterances[index]["end_time"],
+                "text": utterances[index]["text"],
+                "emotion": utterances[index].get("emotion", "NEUTRAL"),
+                "hasApplause": bool(utterances[index].get("has_applause")),
+            } for index in range(start, end)],
+        })
+    task = {
+        "version": 1,
+        "batchId": batch_id,
+        "sourceFingerprint": fingerprint,
+        "targetCount": target_count,
+        "utteranceCount": len(utterances),
+        "generatedAt": time.strftime("%Y-%m-%d %H:%M:%S"),
+        "policy": {
+            "ip": {"id": profile["id"], "name": profile["name"]},
+            "agentScope": "只判断内容价值和语义边界，不生成标题",
+            "duration": {"minSeconds": 40, "maxSeconds": 600, "preferredSeconds": [60, 120]},
+            "semanticCompleteness": [
+                "开头脱离前文也能理解，不从悬空指代或半句话开始",
+                "开头不得是口头重启或前一句的重复复述；发现相邻复述必须人工判断边界",
+                "中间包含观点展开、论据、方法或故事进展",
+                "结尾完成结论，不包含下一话题的无效尾巴",
+                "不足40秒不得机械拼接无关句子",
+            ],
+            "hook": [
+                "可选；只在中后段确有强句时选择连续1~3句",
+                "实际时长不得超过5秒；句子虽少但超过5秒也不合格",
+                "候选起点不得位于正文前5秒；没有合适高光就填 null",
+                "必须逐字来自正文，不得改写或拼接非连续句",
+            ],
+            "targetCount": target_count,
+            "overlapLimit": "任意两条对较短片段的覆盖率必须小于60%",
+            "subtitleSurfaceGate": "行首标点、连续异常标点、纯标点句段任一存在即禁止选题",
+            "spokenRepeatReview": "真实口语复述只报告并人工判断，不得自动删字或伪造时间轴",
+            "publishingCopy": {
+                "account": (
+                    f"固定填写 {profile['accounts'][0]}" if
+                    profile.get("accountStrategy") == "fixed" else
+                    "每条必须且只能选择一个发布账号：" +
+                    "、".join(profile["accounts"])),
+                "aiTags": "每条恰好填写两个与选题内容相关的主题Tag；每个2~4字、优先2字、避免敏感词；不要填写三个固定Tag",
+            },
+        },
+        "surfaceQuality": surface_quality,
+        "windows": windows,
+    }
+    write_json(directory / TASK_JSON, task)
+    write_json(directory / PROPOSALS_JSON, {
+        "version": 1,
+        "batchId": batch_id,
+        "sourceFingerprint": fingerprint,
+        "targetCount": target_count,
+        "proposals": [],
+    })
+    lines = [
+        f"# 本地语义选题任务：{batch_id}", "",
+        f"- IP：{profile['name']}",
+        f"- 目标：恰好 {target_count} 条", "- 硬门槛：40~600 秒；优先 60~120 秒",
+        "- 只定内容和边界；禁止生成标题，标题由下一阶段 Agent 完成。",
+        "- 每条必须说明开头、结尾、语义完整性和入选理由。",
+        ((f"- 发布账号固定为“{profile['accounts'][0]}”，禁止填写其他账号；"
+          if profile.get("accountStrategy") == "fixed" else
+          "- 每条只能从这些发布账号中选择一个：“" +
+          "、".join(profile["accounts"]) + "”；") +
+         "同时填写两个内容相关的 aiTags；每个2~4字、优先2字、避免敏感词，Tag 可不带 #。"), "",
+        "- 字幕表面硬门禁已通过：无行首标点、连续异常标点和纯标点句段。",
+        f"- 相邻完全复述待人工复核：{len(surface_quality['exactAdjacentRepeats'])} 处；"
+        "不得自动删除真实口语。", "",
+        "- 高光可为空；如选择，只能取正文第5秒后的连续1~3句，且实际时长不得超过5秒。", "",
+    ]
+    for window in windows:
+        lines += [f"## {window['windowId']} · U{window['startIndex']:04d}-U{window['endIndex']:04d}"]
+        for item in window["items"]:
+            lines.append(
+                f"- [U{item['index']:04d}] "
+                f"[{ms_to_clock(item['startTime'], with_ms=False)} - "
+                f"{ms_to_clock(item['endTime'], with_ms=False)}] {item['text']}")
+        lines.append("")
+    (directory / TASK_MD).write_text("\n".join(lines), encoding="utf-8")
+    update_manifest(batch_id, artifacts={
+        "topicTask": TASK_JSON,
+        "topicTaskReview": TASK_MD,
+        "topicProposals": PROPOSALS_JSON,
+        "topicTargetCount": target_count,
+    })
+    return task
+
+
+def _write_candidate_review(batch_id: str, candidates: list, utterances: list) -> None:
+    lines = [f"# 语义选题候选：{batch_id}", "", f"候选：{len(candidates)} 条（尚未生成标题）"]
+    for item in candidates:
+        start, end = item["startUtteranceIndex"], item["endUtteranceIndex"]
+        lines += [
+            "", f"## D{item['topicIndex']}｜{item['coreViewpoint']}",
+            f"- 范围：U{start:04d}-U{end:04d}",
+            f"- 时间：{ms_to_clock(item['startTime'], with_ms=False)} - "
+            f"{ms_to_clock(item['endTime'], with_ms=False)}",
+            f"- 时长：{item['durationMs'] / 1000:.1f} 秒",
+            f"- 账号：{'、'.join(item['account'])}",
+            f"- AI主题Tag：{' '.join('#' + tag for tag in item['aiTags'])}",
+            f"- 开头：{item['openingReason']}",
+            f"- 结尾：{item['closingReason']}",
+            f"- 完整性：{item['completenessReason']}",
+            f"- 入选：{item['selectionReason']}", "",
+            *_content_lines(utterances, start, end),
+        ]
+    (job_dir(batch_id) / REVIEW_MD).write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+
+def apply_proposals(batch_id: str, proposals_path: str | None = None,
+                    dry_run: bool = False) -> dict:
+    manifest = read_manifest(batch_id)
+    if manifest.get("stage") not in ("corrected", "sanitized"):
+        raise SystemExit(
+            f"选题 apply 要求 stage=corrected/sanitized，当前为 {manifest.get('stage')}")
+    directory = job_dir(batch_id)
+    source = read_json(directory / "semantic-source.json")
+    utterances = source["result"]["utterances"]
+    _surface_quality_or_exit(utterances)
+    fingerprint = source_fingerprint(utterances)
+    task = read_json(directory / TASK_JSON)
+    proposal_file = proposals_path or str(directory / PROPOSALS_JSON)
+    payload = read_json(proposal_file)
+    target_count = int(task["targetCount"])
+    profile = profile_from_manifest(manifest)
+    try:
+        candidates = validate_topic_payload(
+            payload, utterances, batch_id=batch_id,
+            fingerprint=fingerprint, target_count=target_count,
+            profile=profile)
+    except TopicProposalError as ex:
+        raise SystemExit(f"选题提案校验失败，未写入任何结果：{ex}") from None
+    report = {
+        "batchId": batch_id,
+        "sourceFingerprint": fingerprint,
+        "targetCount": target_count,
+        "candidateCount": len(candidates),
+        "candidates": candidates,
+    }
+    if dry_run:
+        return report
+    write_json(directory / CANDIDATES_JSON, {
+        "version": 1,
+        "batchId": batch_id,
+        "sourceFingerprint": fingerprint,
+        "targetCount": target_count,
+        "generatedAt": time.strftime("%Y-%m-%d %H:%M:%S"),
+        "candidates": candidates,
+    })
+    _write_candidate_review(batch_id, candidates, utterances)
+    advance_stage(batch_id, "topic_candidates", artifacts={
+        "topicCandidates": CANDIDATES_JSON,
+        "topicCandidateReview": REVIEW_MD,
+        "topics": len(candidates),
+        "topicMethod": "local_semantic_agent",
+    })
+    return report
+
+
+def main() -> int:
+    ensure_utf8_stdout()
+    parser = argparse.ArgumentParser(description="本地语义选题 Agent 任务与校验器")
+    sub = parser.add_subparsers(dest="command", required=True)
+    prepare = sub.add_parser("prepare")
+    prepare.add_argument("--job", required=True)
+    prepare.add_argument("--target-count", type=int, default=DEFAULT_TARGET_COUNT)
+    prepare.add_argument("--window-size", type=int, default=80)
+    apply_cmd = sub.add_parser("apply")
+    apply_cmd.add_argument("--job", required=True)
+    apply_cmd.add_argument("--proposals", default=None)
+    apply_cmd.add_argument("--dry-run", action="store_true")
+    args = parser.parse_args()
+    if args.command == "prepare":
+        task = prepare_task(
+            args.job, target_count=args.target_count, window_size=args.window_size)
+        print(f"[选题准备完成] {task['utteranceCount']} 句，目标 {task['targetCount']} 条")
+        print(f"                 任务 → {job_dir(args.job) / TASK_MD}")
+        print(f"                 提案 → {job_dir(args.job) / PROPOSALS_JSON}")
+        return 0
+    report = apply_proposals(args.job, args.proposals, args.dry_run)
+    label = "校验通过" if args.dry_run else "候选完成"
+    print(f"[{label}] {report['candidateCount']} 条语义完整候选")
+    if not args.dry_run:
+        print(f"           下一步 → python -m pipeline.title_agent prepare --job {args.job}")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

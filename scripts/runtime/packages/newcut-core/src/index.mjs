@@ -1,4 +1,3 @@
-export { transcribeAudio, transcribeWithDoubao, transcribeWithWhisper } from "./asr/index.mjs";
 export {
   parseJsonTranscript,
   parseReadableTranscript,
@@ -14,14 +13,26 @@ export {
   roundMilliseconds,
   validateResolvedBoundary,
 } from "./clipping/boundaries.mjs";
-export { buildCleanupPlan, subtractRemovalRanges } from "./editing/cleanup.mjs";
+export {
+  buildCleanupPlan,
+  closeManualRemovalSeams,
+  subtractRemovalRanges,
+} from "./editing/cleanup.mjs";
 export {
   allTimedWords,
   readSourceUtterances,
   resolveUtteranceRange,
   spokenUtterances,
 } from "./editing/source.mjs";
-export { captionsToAss, groupCaptions, mapWordsToOutput } from "./editing/subtitles.mjs";
+export {
+  captionsToAss,
+  distributeTextAcrossSourceSpans,
+  groupCaptions,
+  intersectSourceSpansWithTimeline,
+  mapApprovedSubtitlesToOutput,
+  mapWordsToOutput,
+  validateApprovedSubtitleCompleteness,
+} from "./editing/subtitles.mjs";
 export { buildEditTimeline, validateEditTimeline } from "./editing/timeline.mjs";
 export {
   JOB_ARTIFACTS,
@@ -29,5 +40,6 @@ export {
   JOB_STATUSES,
   NEWCUT_PIPELINE_VERSION,
   createJobManifest,
+  titleDisabled,
   validateSemanticPlan,
 } from "./contracts.mjs";

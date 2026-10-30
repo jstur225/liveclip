@@ -1,78 +1,58 @@
 # liveclip
 
-把直播、访谈、长视频自动切成可发布的观点短视频。流水线五个环节各自独立：
+liveclip 把沙龙、直播和长视频加工成可审阅、可追溯的短视频批次。流程覆盖素材登记、转录、纠错、选题、标题、高光、飞书人工审核、字幕终稿、渲染、封面和结果回写。
 
-```
-素材 → 转录 → AI 纠错 → AI 选题(20) → 飞书人工勾选(15) → 渲染成片(15)
-```
+项目以 `jobs/<batch-id>/manifest.json` 为机器状态唯一真源，以飞书人工标题、“视频号短标题”、“视频号视频描述”、字幕、账号和选题状态为内容唯一真源。
 
-每个环节是一个 Claude Code agent + skill（见 `.claude/agents/`、`.claude/skills/`），环节间
-由 `jobs/<batch-id>/manifest.json` 状态机驱动，不建一体化 CLI。
+## 从这里开始
 
-## 特点
+- 完整业务与质量规范：[docs/LIVECLIP_WORKFLOW.md](docs/LIVECLIP_WORKFLOW.md)
+- AI 口播＋动态字幕新生产方向（挂起）：[docs/AI_KINETIC_VIDEO_BACKLOG.md](docs/AI_KINETIC_VIDEO_BACKLOG.md)
+- Hermes 执行说明：[HERMES.md](HERMES.md)
+- 飞书审核台配置：[docs/feishu-setup.md](docs/feishu-setup.md)
+- 项目内部 Agent 规则：[CLAUDE.md](CLAUDE.md)
 
-- **本地转录**：faster-whisper small（CPU int8，~3.8x 实时），词级时间戳按字符拆分，无需漂移校正
-- **DeepSeek 纠错**：同音字修正，1:1 非标点字数不变式保证时间戳不漂移
-- **AI 选题**：语义选题 20 条（标题/核心观点/时间轴/重点词），U 区间引用，不按关键词硬切
-- **飞书审核台**：选题写进多维表格，人工把想要的改「选中」，读回后只渲染选中的
-- **字幕重点词高亮** + 字幕上移 30%（屏高比例制），烧录在成片里，不依赖剪映
-- **可审计**：每批次 manifest + 日志 + 编辑计划（edit-plans.json）全量落盘
+统一入口：
 
-## 快速开始
-
-```bash
-# 0. 前置：复制 .env.example 为 .env，填 DEEPSEEK_API_KEY
-cp .env.example .env
-
-# 1. 建 batch 并转录（83 分钟素材约 22 分钟，可后台）
-python -m pipeline.transcribe <视频路径> --job auto
-
-# 2. 纠错 / 选题（DeepSeek）
-python -m pipeline.correct --job <batch-id>
-python -m pipeline.topics --job <batch-id>
-
-# 3. 人工勾选：写飞书（或 --review-json 兜底），在表格里改「选中」
-python -m pipeline.feishu_sync push --job <batch-id>
-python -m pipeline.feishu_sync pull --job <batch-id> --wait 60
-
-# 4. 渲染选中切片
-python -m pipeline.render --job <batch-id>
+```text
+.\liveclip.ps1 ingest --source <本地素材路径> --ip <陈安逸老师|红莲老师|菲一老师> --origin <消息元数据>
+.\liveclip.ps1 next --job <batch-id> --json
 ```
 
-更自然的用法：在 Claude Code 里直接说「切 `<视频>`」或「继续 batch `<id>`」，
-流水线 agent 会按阶段接管。完整流程：
+项目不包含 Hermes 安装、飞书机器人部署、事件订阅、Webhook 或系统服务配置。
 
-1. `切 D:/ai/自动剪辑/xxx.mp4` — 建 batch 转录
-2. `继续 batch <id>` — 依次纠错、选题、写飞书
-3. 打开表格链接，把想要的 15 条状态改为「选中」，回复「选好了」
-4. `继续 batch <id>` — 读回勾选结果并渲染
+## 从仓库恢复
 
-## 飞书接线
+仓库使用 Git LFS 保存字体和批准写真。克隆后必须恢复 LFS 对象，再建立固定的 Python 3.11 环境：
 
-选题审核台需要企业自建应用（应用 ID/Secret → `.env`）并发布、加为表格协作者。
-全程约 10 分钟，逐步操作见 **`docs/feishu-setup.md`**。
-未配置飞书时流水线可用 `--review-json` 本地文件兜底，不影响其余环节。
-
-## 项目结构
-
-```
-pipeline/                 # Python 执行层
-  core/                   #   job 状态机 / utils / DeepSeek 封装
-  transcribe.py correct.py topics.py feishu_sync.py plan.py render.py
-scripts/                  # newcut 渲染引擎（node + ffmpeg + libass）
-models/faster-whisper-small/
-jobs/<batch-id>/          # 每批次：manifest.json + logs/ + 中间产物 + out/
-docs/feishu-setup.md      # 飞书接线手册
-.claude/agents/           # transcriber / corrector / topic-finder / human-selector / clipper
-.claude/skills/           # transcribe / correct / topic / feishu-bitable / clip
+```text
+git lfs install
+git lfs pull
+py -3.11 -m venv .venv-sensevoice
+.\.venv-sensevoice\Scripts\python.exe -m pip install -r requirements-dev.txt
 ```
 
-## 运行环境
+随后按 `.env.example` 重建本机 `.env`，恢复 `ffmpeg/bin/ffmpeg.exe` 与 `ffprobe.exe`、三个预检列出的 ModelScope 本地模型，以及 `HERMES_HOME/skills/creative/xingzuo-cover`。模型和凭据不进 Git，缺失时主流程会 fail-closed，不会自动下载或静默切换。
 
-- Python venv：`C:/Users/Win11/.workbuddy/binaries/python/envs/default/Scripts/python.exe`
-- Node：`C:/Users/Win11/.workbuddy/binaries/node/versions/22.22.2/node.exe`
-- 引擎自带 ffmpeg（`ffmpeg/bin/`），`node scripts/newcut.mjs doctor` 自检
+恢复完成后依次运行：
+
+```text
+.\liveclip.ps1 preflight --json
+.\.venv-sensevoice\Scripts\python.exe -m pytest -q
+.\.venv-sensevoice\Scripts\python.exe scripts/repository_audit.py --json
+```
+
+## 开发校验
+
+核心依赖在 `requirements.txt`，测试依赖在 `requirements-dev.txt`，封面抠图独立环境使用 `requirements-cover.txt`。
+
+```text
+.\.venv-sensevoice\Scripts\python.exe -m pytest -q
+.\liveclip.ps1 preflight --json
+node scripts/newcut.mjs doctor
+node scripts/validate-public.mjs
+```
 
 ## License
 
-MIT（见 LICENSE）
+MIT（见 `LICENSE`）。

@@ -4,7 +4,7 @@
 人工在表格里把想要的选题「状态」改成「选中」，流水线读回勾选结果。
 
 需要**你手动创建**：飞书开放平台应用（拿 App ID / App Secret）。
-创建后把凭据填进 `D:\ai\liveclip\.env`（只进 .env，不要贴进对话）。
+创建后把凭据填进项目根目录 `.env`（只进 .env，不要贴进对话）。
 
 ---
 
@@ -31,6 +31,7 @@ FEISHU_APP_SECRET=xxxxxx
    - `bitable:field:read` / `bitable:field:write`（读写字段）
    - `bitable:record:read` / `bitable:record:write`（读写记录）
    - 如果页面权限名不同，按「多维表格前缀 + 读 / 写」对应找
+   - 项目需要把封面写入附件字段时，同时开通云空间素材上传权限
 
 ## 第 4 步：发布应用
 
@@ -58,7 +59,7 @@ FEISHU_BASE_TOKEN=<第 10 步取出的 base_token>
 12. 运行（自动建「选题表」和全部字段，幂等可重复）：
 
 ```
-C:/Users/Win11/.workbuddy/binaries/python/envs/default/Scripts/python.exe -m pipeline.feishu_sync init --base-token <base_token>
+python -m pipeline.feishu_sync init --base-token <base_token>
 ```
 
 看到 `[init] 完成。表格：https://feishu.cn/base/...` 即接线成功。

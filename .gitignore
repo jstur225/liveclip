@@ -25,8 +25,37 @@ workspace/
 .env
 models/
 ffmpeg/
+/.venv-cover/
+/.venv-sensevoice/
+/.python311/
+/.runtime-cache/
+/素材/
+/out/
+
+# 本机预览、登录二维码与一次性审计导出；不属于可复现源码基线
+/artifacts/
+/.codex-*-qr.png
+/HERMES.md.backup-*
+/publish-text-history-audit-*.json
+/publish-text-history-post-apply-*.json
+/publish-text-manual-replacements-*.json
+/publish-text-manual-review-*.md
+/docs/*.pre-title-change.md
+/assets/teacher-stickers/*-backup.*
+
+# 本机安装的第三方 Skill 副本；正式封面 Skill 由 HERMES_HOME 提供
+/skills/
+
+# 历史飞书临时导出（正式状态在 jobs/ 与飞书 Base）
+/all_records.json
+/records.json
+/feishu-rows.json
+/feishu_batch_*.json
+/fields.json
+/chengdu_topics*.json
+/test_push.json
 
 # Python 缓存
 __pycache__/
-__pycache__/
 *.pyc
+.pytest_cache/

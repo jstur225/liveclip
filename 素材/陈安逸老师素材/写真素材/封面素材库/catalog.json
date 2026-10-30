@@ -1,0 +1,630 @@
+{
+  "schemaVersion": 1,
+  "generatedAt": "2026-10-20",
+  "sourceRoot": "D:\\ai\\liveclip\\素材\\陈安逸老师素材\\写真素材",
+  "policy": {
+    "ipId": "chen-anyi",
+    "originalsImmutable": true,
+    "runtimeVisionRequired": true,
+    "identityPolicy": "use approved portraits as identity references; preserve recognizable identity; scene, framing, lighting, and pose may be regenerated",
+    "selectionPolicy": "approved assets only; content mood + account fit + layout + no-repeat",
+    "duplicateExports": [
+      "DSC09384.png",
+      "DSC09384 拷贝.png"
+    ],
+    "generationMode": "reference_image_edit",
+    "cutoutRequired": false
+  },
+  "assets": [
+    {
+      "source": "DSC08683.jpg",
+      "assetId": "TEACHER-GENTLE-01",
+      "tier": "secondary",
+      "outfit": "黑色缎面上衣",
+      "shot": "中长景",
+      "expression": "亲和微笑",
+      "pose": "双手托腕展示饰品",
+      "moods": [
+        "亲和",
+        "关系",
+        "女性话题",
+        "治愈"
+      ],
+      "recommendedUses": [
+        "感情关系",
+        "温和建议",
+        "女性成长"
+      ],
+      "preferredTextSide": "left_or_right",
+      "masterPath": "masters/TEACHER-GENTLE-01.jpg",
+      "cutoutPath": "cutouts/TEACHER-GENTLE-01.png",
+      "maskPath": "masks/TEACHER-GENTLE-01-mask.png",
+      "sourceSize": [
+        3072,
+        4608
+      ],
+      "alphaBounds": [
+        669,
+        657,
+        2430,
+        4608
+      ],
+      "cutoutSize": [
+        1959,
+        4149
+      ],
+      "sourceSha256": "c14d64d3038c93a7c7ddfb3a2d6f789f28106fdc398d0497922b274bbbead476",
+      "cutoutSha256": "314a49cf9ab775102948028d2d43e9fdb34d9a3ca727f4a05e911083b9ce3146",
+      "qa": {
+        "maskNonEmpty": true,
+        "identityPixels": "source_rgb_preserved",
+        "manualEdgeReview": "pending",
+        "referenceReview": "approved",
+        "identityReferenceReadable": true
+      },
+      "status": "approved",
+      "generationMode": "reference_image_edit",
+      "accountFit": [
+        "研究院星座号",
+        "商学院商业号"
+      ]
+    },
+    {
+      "source": "DSC08736.jpg",
+      "assetId": "TEACHER-MYSTIC-01",
+      "tier": "primary",
+      "outfit": "黑色中式上衣",
+      "shot": "近景",
+      "expression": "亲和微笑",
+      "pose": "掌心托水晶饰品",
+      "moods": [
+        "玄学",
+        "财富",
+        "能量",
+        "运势"
+      ],
+      "recommendedUses": [
+        "财富运势",
+        "能量提醒",
+        "水晶玄学"
+      ],
+      "preferredTextSide": "left",
+      "masterPath": "masters/TEACHER-MYSTIC-01.jpg",
+      "cutoutPath": "cutouts/TEACHER-MYSTIC-01.png",
+      "maskPath": "masks/TEACHER-MYSTIC-01-mask.png",
+      "sourceSize": [
+        4672,
+        7008
+      ],
+      "alphaBounds": [
+        292,
+        220,
+        3956,
+        7008
+      ],
+      "cutoutSize": [
+        4004,
+        7128
+      ],
+      "sourceSha256": "9c277e156fb70a3b3cc35dc66454be6c3fc438df55a3f5753db06753bf649c81",
+      "cutoutSha256": "3b0a63ccbadec8204dd481c0663a1f8e4aaf0e897b855b934d72177ac0451202",
+      "qa": {
+        "maskNonEmpty": true,
+        "identityPixels": "source_rgb_preserved",
+        "manualEdgeReview": "pending",
+        "referenceReview": "approved",
+        "identityReferenceReadable": true
+      },
+      "status": "approved",
+      "generationMode": "reference_image_edit",
+      "accountFit": [
+        "研究院星座号",
+        "商学院商业号"
+      ]
+    },
+    {
+      "source": "DSC08775.jpg",
+      "assetId": "TEACHER-MYSTIC-FULL-01",
+      "tier": "secondary",
+      "outfit": "灰色中式旗袍",
+      "shot": "全身",
+      "expression": "亲和微笑",
+      "pose": "抱臂持水晶饰品",
+      "moods": [
+        "玄学",
+        "东方",
+        "稳重",
+        "运势"
+      ],
+      "recommendedUses": [
+        "综合月运",
+        "东方玄学",
+        "品牌形象"
+      ],
+      "preferredTextSide": "left_or_right",
+      "masterPath": "masters/TEACHER-MYSTIC-FULL-01.jpg",
+      "cutoutPath": "cutouts/TEACHER-MYSTIC-FULL-01.png",
+      "maskPath": "masks/TEACHER-MYSTIC-FULL-01-mask.png",
+      "sourceSize": [
+        3072,
+        4608
+      ],
+      "alphaBounds": [
+        897,
+        360,
+        2298,
+        4608
+      ],
+      "cutoutSize": [
+        1613,
+        4460
+      ],
+      "sourceSha256": "7cd14a45b477f065c80c914827a2f7d78bb243cb54e48bf1d7aaa70e601f4e93",
+      "cutoutSha256": "09c4ef58d863ae4f14d11eda03364a9e6e0df338ac21dfa286e16c1427675d6a",
+      "qa": {
+        "maskNonEmpty": true,
+        "identityPixels": "source_rgb_preserved",
+        "manualEdgeReview": "pending",
+        "referenceReview": "approved",
+        "identityReferenceReadable": true
+      },
+      "status": "approved",
+      "generationMode": "reference_image_edit",
+      "accountFit": [
+        "研究院星座号",
+        "商学院商业号"
+      ]
+    },
+    {
+      "source": "DSC08778.jpg",
+      "assetId": "TEACHER-MYSTIC-02",
+      "tier": "secondary",
+      "outfit": "灰色中式旗袍",
+      "shot": "近景",
+      "expression": "亲和微笑",
+      "pose": "抱臂持水晶饰品",
+      "moods": [
+        "玄学",
+        "温和",
+        "运势",
+        "关系"
+      ],
+      "recommendedUses": [
+        "温和月运",
+        "关系运势",
+        "能量建议"
+      ],
+      "preferredTextSide": "left_or_right",
+      "masterPath": "masters/TEACHER-MYSTIC-02.jpg",
+      "cutoutPath": "cutouts/TEACHER-MYSTIC-02.png",
+      "maskPath": "masks/TEACHER-MYSTIC-02-mask.png",
+      "sourceSize": [
+        3072,
+        4608
+      ],
+      "alphaBounds": [
+        618,
+        319,
+        2820,
+        4608
+      ],
+      "cutoutSize": [
+        2416,
+        4503
+      ],
+      "sourceSha256": "fe144e313afc18e86cb245aa2e7e4fbe5c2b662a83b3748dc62bdc2172135ad9",
+      "cutoutSha256": "76fdcf7c7672499b7e1798908fb32a7387c8e4f4286ba6869c805fc514e089a1",
+      "qa": {
+        "maskNonEmpty": true,
+        "identityPixels": "source_rgb_preserved",
+        "manualEdgeReview": "pending",
+        "referenceReview": "approved",
+        "identityReferenceReadable": true
+      },
+      "status": "approved",
+      "generationMode": "reference_image_edit",
+      "accountFit": [
+        "研究院星座号",
+        "商学院商业号"
+      ]
+    },
+    {
+      "source": "DSC08786.jpg",
+      "assetId": "TEACHER-STANDING-01",
+      "tier": "secondary",
+      "outfit": "灰色中式旗袍",
+      "shot": "全身",
+      "expression": "自信微笑",
+      "pose": "单手叉腰站姿",
+      "moods": [
+        "自信",
+        "品牌",
+        "大标题"
+      ],
+      "recommendedUses": [
+        "品牌栏目",
+        "大标题构图",
+        "综合运势"
+      ],
+      "preferredTextSide": "left_or_right",
+      "masterPath": "masters/TEACHER-STANDING-01.jpg",
+      "cutoutPath": "cutouts/TEACHER-STANDING-01.png",
+      "maskPath": "masks/TEACHER-STANDING-01-mask.png",
+      "sourceSize": [
+        3072,
+        4608
+      ],
+      "alphaBounds": [
+        902,
+        1071,
+        1998,
+        4491
+      ],
+      "cutoutSize": [
+        1268,
+        3592
+      ],
+      "sourceSha256": "3cf746f4ec81decb482d6f9efe03f41708135b22f40872ccf1b546584f9fc57f",
+      "cutoutSha256": "9796bdeb4f2a66fecbc18dbccf07396af40ade1b49ec0b23039eb031d0a4c0aa",
+      "qa": {
+        "maskNonEmpty": true,
+        "identityPixels": "source_rgb_preserved",
+        "manualEdgeReview": "pending",
+        "referenceReview": "approved",
+        "identityReferenceReadable": true
+      },
+      "status": "approved",
+      "generationMode": "reference_image_edit",
+      "accountFit": [
+        "研究院星座号",
+        "商学院商业号"
+      ]
+    },
+    {
+      "source": "DSC08827.jpg",
+      "assetId": "TEACHER-SITTING-01",
+      "tier": "primary",
+      "outfit": "灰色中式旗袍",
+      "shot": "全身",
+      "expression": "沉稳微笑",
+      "pose": "坐姿抱臂",
+      "moods": [
+        "沉稳",
+        "分析",
+        "大标题"
+      ],
+      "recommendedUses": [
+        "长标题",
+        "理性分析",
+        "综合判断"
+      ],
+      "preferredTextSide": "right",
+      "masterPath": "masters/TEACHER-SITTING-01.jpg",
+      "cutoutPath": "cutouts/TEACHER-SITTING-01.png",
+      "maskPath": "masks/TEACHER-SITTING-01-mask.png",
+      "sourceSize": [
+        4672,
+        7008
+      ],
+      "alphaBounds": [
+        1393,
+        1417,
+        3249,
+        6734
+      ],
+      "cutoutSize": [
+        2122,
+        5583
+      ],
+      "sourceSha256": "9127f63cb338d9fabb713490c165a0ff1e41e11a021bd0cb6a7dc5cd54ca6655",
+      "cutoutSha256": "b58d49d2f47b1862a3d2f08c2da707e5ff43f79cfe295105976dc77fd4cfd684",
+      "qa": {
+        "maskNonEmpty": true,
+        "identityPixels": "source_rgb_preserved",
+        "manualEdgeReview": "pending",
+        "referenceReview": "approved",
+        "identityReferenceReadable": true
+      },
+      "status": "approved",
+      "generationMode": "reference_image_edit",
+      "accountFit": [
+        "研究院星座号",
+        "商学院商业号"
+      ]
+    },
+    {
+      "source": "DSC09364(2).jpg",
+      "assetId": "TEACHER-AUTHORITY-01",
+      "tier": "primary",
+      "outfit": "黑色缎面套装",
+      "shot": "中景",
+      "expression": "沉稳轻笑",
+      "pose": "双臂交叠",
+      "moods": [
+        "权威",
+        "理性",
+        "判断",
+        "严肃"
+      ],
+      "recommendedUses": [
+        "权威分析",
+        "重要提醒",
+        "趋势判断"
+      ],
+      "preferredTextSide": "left_or_right",
+      "masterPath": "masters/TEACHER-AUTHORITY-01.jpg",
+      "cutoutPath": "cutouts/TEACHER-AUTHORITY-01.png",
+      "maskPath": "masks/TEACHER-AUTHORITY-01-mask.png",
+      "sourceSize": [
+        4672,
+        7008
+      ],
+      "alphaBounds": [
+        616,
+        820,
+        4316,
+        7008
+      ],
+      "cutoutSize": [
+        4010,
+        6498
+      ],
+      "sourceSha256": "c900807b44e2415312ec5930c58e2242625e38a287af111c6a0159fba5347485",
+      "cutoutSha256": "25ad31110595e80e40053974ecb20d6a4716060af0db3b91ac31bfe76f05aec4",
+      "qa": {
+        "maskNonEmpty": true,
+        "identityPixels": "source_rgb_preserved",
+        "manualEdgeReview": "pending",
+        "referenceReview": "approved",
+        "identityReferenceReadable": true
+      },
+      "status": "approved",
+      "generationMode": "reference_image_edit",
+      "accountFit": [
+        "研究院星座号",
+        "商学院商业号"
+      ]
+    },
+    {
+      "source": "DSC09371.jpg",
+      "assetId": "TEACHER-FRIENDLY-01",
+      "tier": "primary",
+      "outfit": "黑色缎面套装",
+      "shot": "中景",
+      "expression": "温暖微笑",
+      "pose": "单手轻触脸侧",
+      "moods": [
+        "亲和",
+        "感情",
+        "治愈",
+        "正向"
+      ],
+      "recommendedUses": [
+        "感情运势",
+        "正向建议",
+        "治愈内容"
+      ],
+      "preferredTextSide": "left_or_right",
+      "masterPath": "masters/TEACHER-FRIENDLY-01.jpg",
+      "cutoutPath": "cutouts/TEACHER-FRIENDLY-01.png",
+      "maskPath": "masks/TEACHER-FRIENDLY-01-mask.png",
+      "sourceSize": [
+        4672,
+        7008
+      ],
+      "alphaBounds": [
+        611,
+        662,
+        4121,
+        7008
+      ],
+      "cutoutSize": [
+        3828,
+        6664
+      ],
+      "sourceSha256": "a731d74ef4d0569cdf1d3caeb6af16729494cae32539e4eaef69db4b1d8d1f45",
+      "cutoutSha256": "902f0fa7034538ca988a5113ab67af102d87d9719943f9fa8bdb537ac0c78a8c",
+      "qa": {
+        "maskNonEmpty": true,
+        "identityPixels": "source_rgb_preserved",
+        "manualEdgeReview": "pending",
+        "referenceReview": "approved",
+        "identityReferenceReadable": true
+      },
+      "status": "approved",
+      "generationMode": "reference_image_edit",
+      "accountFit": [
+        "研究院星座号",
+        "商学院商业号"
+      ]
+    },
+    {
+      "source": "DSC09384.jpg",
+      "assetId": "TEACHER-GENERAL-01",
+      "tier": "primary",
+      "outfit": "黑色缎面套装",
+      "shot": "中景",
+      "expression": "自然轻笑",
+      "pose": "双手交叠于身前",
+      "moods": [
+        "通用",
+        "正式",
+        "稳定",
+        "综合"
+      ],
+      "recommendedUses": [
+        "默认封面",
+        "综合月运",
+        "普通选题"
+      ],
+      "preferredTextSide": "left_or_right",
+      "masterPath": "masters/TEACHER-GENERAL-01.jpg",
+      "cutoutPath": "cutouts/TEACHER-GENERAL-01.png",
+      "maskPath": "masks/TEACHER-GENERAL-01-mask.png",
+      "sourceSize": [
+        4672,
+        7008
+      ],
+      "alphaBounds": [
+        347,
+        758,
+        4047,
+        7008
+      ],
+      "cutoutSize": [
+        4012,
+        6562
+      ],
+      "sourceSha256": "2ca87c8b27d33c907b30fca7fa028115756329c4229a4e2c17f8fd025ae6dcba",
+      "cutoutSha256": "7b70a50d44351e7dd14cb1950832046fd65a3b850974db93039ec4cbd990051d",
+      "qa": {
+        "maskNonEmpty": true,
+        "identityPixels": "source_rgb_preserved",
+        "manualEdgeReview": "pending",
+        "referenceReview": "approved",
+        "identityReferenceReadable": true
+      },
+      "status": "approved",
+      "generationMode": "reference_image_edit",
+      "accountFit": [
+        "研究院星座号",
+        "商学院商业号"
+      ]
+    },
+    {
+      "source": "DSC09399.jpg",
+      "assetId": "TEACHER-POWER-01",
+      "tier": "primary",
+      "outfit": "黑色缎面套装",
+      "shot": "中景",
+      "expression": "自信严肃",
+      "pose": "抱臂并握拳靠近脸侧",
+      "moods": [
+        "强势",
+        "翻盘",
+        "警示",
+        "自信"
+      ],
+      "recommendedUses": [
+        "翻盘逆袭",
+        "强提醒",
+        "避坑警示"
+      ],
+      "preferredTextSide": "left",
+      "masterPath": "masters/TEACHER-POWER-01.jpg",
+      "cutoutPath": "cutouts/TEACHER-POWER-01.png",
+      "maskPath": "masks/TEACHER-POWER-01-mask.png",
+      "sourceSize": [
+        4672,
+        7008
+      ],
+      "alphaBounds": [
+        662,
+        1120,
+        4121,
+        7008
+      ],
+      "cutoutSize": [
+        3753,
+        6182
+      ],
+      "sourceSha256": "c987ac2b5caf72b295d2c996478fa91f4ac647a365f6fd51de7aaf35680d10d3",
+      "cutoutSha256": "a496530065546fd9c2e9551d97065e130c0eaace4d609874c1a123f9cbeb3909",
+      "qa": {
+        "maskNonEmpty": true,
+        "identityPixels": "source_rgb_preserved",
+        "manualEdgeReview": "pending",
+        "referenceReview": "approved",
+        "identityReferenceReadable": true
+      },
+      "status": "approved",
+      "generationMode": "reference_image_edit",
+      "accountFit": [
+        "研究院星座号",
+        "商学院商业号"
+      ]
+    },
+    {
+      "source": "exec-71279578-7f48-4837-8c33-b83f19d5ccce.png",
+      "assetId": "TEACHER-HEALING-LIGHT-01",
+      "status": "approved",
+      "generationMode": "reference_image_edit",
+      "tier": "primary",
+      "outfit": "疗愈米白上衣＋深藏蓝长裙",
+      "shot": "中长景",
+      "expression": "温暖微笑",
+      "pose": "双手自然交叠站姿",
+      "moods": [
+        "疗愈",
+        "温柔",
+        "亲和",
+        "关系",
+        "女性成长"
+      ],
+      "recommendedUses": [
+        "感情关系",
+        "疗愈建议",
+        "女性成长",
+        "温和月运"
+      ],
+      "preferredTextSide": "left_or_right",
+      "accountFit": [
+        "研究院星座号"
+      ],
+      "masterPath": "masters/TEACHER-HEALING-LIGHT-01.png",
+      "sourceSize": [
+        1024,
+        1536
+      ],
+      "sourceSha256": "abf338ba48b4fcc7ab4dc1e6aa177a842ec875524e17628978ef6c533b201981",
+      "qa": {
+        "referenceReview": "approved",
+        "identityReferenceReadable": true,
+        "manualEdgeReview": "not_required",
+        "sourceFormat": "PNG",
+        "sourceExifPresent": false
+      }
+    },
+    {
+      "source": "exec-b53f3e17-1dbc-4197-8c90-0bd542f3ece0.png",
+      "assetId": "TEACHER-PROFESSIONAL-SCARF-01",
+      "status": "approved",
+      "generationMode": "reference_image_edit",
+      "tier": "primary",
+      "outfit": "米白短衬衫＋黑白丝巾＋深灰半裙",
+      "shot": "中长景",
+      "expression": "自信微笑",
+      "pose": "单手插袋自然站姿",
+      "moods": [
+        "专业",
+        "理性",
+        "职场",
+        "商业",
+        "清爽"
+      ],
+      "recommendedUses": [
+        "商业分析",
+        "职业成长",
+        "知识分享",
+        "趋势判断"
+      ],
+      "preferredTextSide": "left_or_right",
+      "accountFit": [
+        "商学院商业号"
+      ],
+      "masterPath": "masters/TEACHER-PROFESSIONAL-SCARF-01.png",
+      "sourceSize": [
+        1024,
+        1536
+      ],
+      "sourceSha256": "e4c6f40f87d0e20fc79e14c08ecfcc5feb88421aa78d3228884a5d854958a14d",
+      "qa": {
+        "referenceReview": "approved",
+        "identityReferenceReadable": true,
+        "manualEdgeReview": "not_required",
+        "sourceFormat": "PNG",
+        "sourceExifPresent": false
+      }
+    }
+  ]
+}

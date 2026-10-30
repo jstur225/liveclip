@@ -1,0 +1,404 @@
+{
+  "schemaVersion": 1,
+  "generatedAt": "2026-10-27 13:37:56",
+  "sourceRoot": "素材/红莲老师素材",
+  "policy": {
+    "ipId": "honglian",
+    "originalsImmutable": true,
+    "runtimeVisionRequired": true,
+    "identityPolicy": "use approved portraits as identity references; preserve recognizable identity; scene, framing, lighting, and pose may be regenerated",
+    "selectionPolicy": "approved assets only; content mood + account fit + layout + no-repeat",
+    "generationMode": "reference_image_edit",
+    "cutoutRequired": false
+  },
+  "assets": [
+    {
+      "source": "4E0F165A-7222-4CC8-9D47-C8727EEBDD3D_1_102_o(1).jpg",
+      "assetId": "HONGLIAN-FULL-01",
+      "status": "approved",
+      "generationMode": "reference_image_edit",
+      "tier": "primary",
+      "outfit": "白色西装",
+      "shot": "中长景",
+      "expression": "亲和微笑",
+      "pose": "双手自然交叠站姿",
+      "moods": [
+        "塔罗",
+        "疗愈",
+        "亲和",
+        "专业"
+      ],
+      "recommendedUses": [
+        "塔罗解读",
+        "关系选择",
+        "品牌形象"
+      ],
+      "preferredTextSide": "left_or_right",
+      "accountFit": [
+        "塔罗卡牌号"
+      ],
+      "masterPath": "写真素材/4E0F165A-7222-4CC8-9D47-C8727EEBDD3D_1_102_o(1).jpg",
+      "sourceSize": [
+        1448,
+        2172
+      ],
+      "sourceSha256": "79fc5833bcffb37a04e474f9cdfe197ae32a102fb0d248ac455f159f14e5f9b0",
+      "qa": {
+        "referenceReview": "approved",
+        "identityReferenceReadable": true,
+        "manualEdgeReview": "not_required",
+        "sourceFormat": "JPEG"
+      }
+    },
+    {
+      "source": "A31206C0-3292-4BD3-8B52-B6676707DA52_1_102_o(1).jpg",
+      "assetId": "HONGLIAN-CLOSE-01",
+      "status": "approved",
+      "generationMode": "reference_image_edit",
+      "tier": "primary",
+      "outfit": "白色西装",
+      "shot": "近景",
+      "expression": "亲和微笑",
+      "pose": "正面自然站姿",
+      "moods": [
+        "塔罗",
+        "疗愈",
+        "信任",
+        "关系"
+      ],
+      "recommendedUses": [
+        "关系解读",
+        "情绪疗愈",
+        "普通选题"
+      ],
+      "preferredTextSide": "left_or_right",
+      "accountFit": [
+        "塔罗卡牌号"
+      ],
+      "masterPath": "写真素材/A31206C0-3292-4BD3-8B52-B6676707DA52_1_102_o(1).jpg",
+      "sourceSize": [
+        1448,
+        2172
+      ],
+      "sourceSha256": "3fcd391f528b9db4ab008c9e7f0f8764d9d4f1a445bb972f0c5a64195db85b08",
+      "qa": {
+        "referenceReview": "approved",
+        "identityReferenceReadable": true,
+        "manualEdgeReview": "not_required",
+        "sourceFormat": "JPEG"
+      }
+    },
+    {
+      "source": "exec-08165cfa-0d40-40a5-988e-d2b9c03495f3.png",
+      "assetId": "HONGLIAN-BOHO-CORSET-01",
+      "status": "approved",
+      "generationMode": "reference_image_edit",
+      "tier": "primary",
+      "outfit": "象牙白褶皱灯笼袖上衣+焦糖棕束腰+炭灰层叠长裙+皮革腰带",
+      "shot": "正面中长景",
+      "expression": "亲和微笑",
+      "pose": "双手腹前自然交叠",
+      "moods": [
+        "塔罗",
+        "大地感",
+        "温暖",
+        "探索"
+      ],
+      "recommendedUses": [
+        "自我成长",
+        "人生选择",
+        "旅途隐喻"
+      ],
+      "preferredTextSide": "left_or_right",
+      "accountFit": [
+        "塔罗卡牌号"
+      ],
+      "masterPath": "masters/HONGLIAN-BOHO-CORSET-01.png",
+      "sourceSize": [
+        1024,
+        1536
+      ],
+      "sourceSha256": "2d7019e4513b3102b3eeceefe0dbef83830cb71144dc29a4b49ff565cf758dd8",
+      "qa": {
+        "referenceReview": "approved",
+        "identityReferenceReadable": true,
+        "manualEdgeReview": "not_required",
+        "sourceFormat": "PNG",
+        "sourceExifPresent": false
+      }
+    },
+    {
+      "source": "exec-67dd45b8-1181-4447-a810-bc1555aeb7e8.png",
+      "assetId": "HONGLIAN-PURPLE-PLAID-01",
+      "status": "approved",
+      "generationMode": "reference_image_edit",
+      "tier": "primary",
+      "outfit": "黑色收腰西装+烟紫圆领内搭+紫黑格纹垂褶长裙+珍珠长链",
+      "shot": "正面中长景",
+      "expression": "自信微笑",
+      "pose": "一手自然下垂一手轻搭裙侧",
+      "moods": [
+        "塔罗",
+        "理性",
+        "复古",
+        "专业"
+      ],
+      "recommendedUses": [
+        "关系判断",
+        "选择分析",
+        "职业主题"
+      ],
+      "preferredTextSide": "left_or_right",
+      "accountFit": [
+        "塔罗卡牌号"
+      ],
+      "masterPath": "masters/HONGLIAN-PURPLE-PLAID-01.png",
+      "sourceSize": [
+        1024,
+        1536
+      ],
+      "sourceSha256": "6a0fb30f463de8530f8b6e5bf4cfc1e2b29bf333f35f7f857af3ffc71b557449",
+      "qa": {
+        "referenceReview": "approved",
+        "identityReferenceReadable": true,
+        "manualEdgeReview": "not_required",
+        "sourceFormat": "PNG",
+        "sourceExifPresent": false
+      }
+    },
+    {
+      "source": "exec-74b5ad2a-68d0-4744-ad88-7cc6a976fa0d.png",
+      "assetId": "HONGLIAN-NAVY-THEMED-01",
+      "status": "approved",
+      "generationMode": "reference_image_edit",
+      "tier": "primary",
+      "outfit": "藏蓝金线刺绣束身长裙+象牙白灯笼袖衬衫+藏蓝披肩式外层",
+      "shot": "正面中长景",
+      "expression": "明朗微笑",
+      "pose": "双手腹前自然交叠",
+      "moods": [
+        "塔罗",
+        "仪式感",
+        "主题感",
+        "神秘"
+      ],
+      "recommendedUses": [
+        "牌阵主题",
+        "特别企划",
+        "仪式感选题"
+      ],
+      "preferredTextSide": "left_or_right",
+      "accountFit": [
+        "塔罗卡牌号"
+      ],
+      "masterPath": "masters/HONGLIAN-NAVY-THEMED-01.png",
+      "sourceSize": [
+        1024,
+        1536
+      ],
+      "sourceSha256": "287de8dad6db243de7b1153698aa8159c183de2f0c09c6fae725400fc935cd2f",
+      "qa": {
+        "referenceReview": "approved",
+        "identityReferenceReadable": true,
+        "manualEdgeReview": "not_required",
+        "sourceFormat": "PNG",
+        "sourceExifPresent": false
+      }
+    },
+    {
+      "source": "exec-8a28d582-28c2-469a-a305-b914aa8263f2.png",
+      "assetId": "HONGLIAN-OLIVE-SUNMOON-01",
+      "status": "approved",
+      "generationMode": "reference_image_edit",
+      "tier": "primary",
+      "outfit": "橄榄绿刺绣长衫+深绿太阳月亮图案宽松外套",
+      "shot": "正面中长景",
+      "expression": "亲和微笑",
+      "pose": "一手轻提衣领一手自然垂落",
+      "moods": [
+        "塔罗",
+        "松弛",
+        "自然",
+        "亲和"
+      ],
+      "recommendedUses": [
+        "日常解读",
+        "情绪疗愈",
+        "轻量选题"
+      ],
+      "preferredTextSide": "left_or_right",
+      "accountFit": [
+        "塔罗卡牌号"
+      ],
+      "masterPath": "masters/HONGLIAN-OLIVE-SUNMOON-01.png",
+      "sourceSize": [
+        1024,
+        1536
+      ],
+      "sourceSha256": "d5c7e0d74040b53d225444a42b88cba88fbc19f906853707385bffa0436760ba",
+      "qa": {
+        "referenceReview": "approved",
+        "identityReferenceReadable": true,
+        "manualEdgeReview": "not_required",
+        "sourceFormat": "PNG",
+        "sourceExifPresent": false
+      }
+    },
+    {
+      "source": "exec-8b5224d3-d0ef-4a90-af77-83e90d2fa76a.png",
+      "assetId": "HONGLIAN-BROWN-SHAWL-01",
+      "status": "approved",
+      "generationMode": "reference_image_edit",
+      "tier": "primary",
+      "outfit": "灰紫立领上衣+象牙白长裙+棕色束腰+深棕流苏披肩",
+      "shot": "正面中长景",
+      "expression": "温和微笑",
+      "pose": "双手腹前自然交叠",
+      "moods": [
+        "塔罗",
+        "沉静",
+        "包裹感",
+        "疗愈"
+      ],
+      "recommendedUses": [
+        "内在探索",
+        "情绪疗愈",
+        "关系沉淀"
+      ],
+      "preferredTextSide": "left_or_right",
+      "accountFit": [
+        "塔罗卡牌号"
+      ],
+      "masterPath": "masters/HONGLIAN-BROWN-SHAWL-01.png",
+      "sourceSize": [
+        1024,
+        1536
+      ],
+      "sourceSha256": "5693b948dfa8437725e225c23dacebccf21ca7c314509d31b0de74c13977d5b2",
+      "qa": {
+        "referenceReview": "approved",
+        "identityReferenceReadable": true,
+        "manualEdgeReview": "not_required",
+        "sourceFormat": "PNG",
+        "sourceExifPresent": false
+      }
+    },
+    {
+      "source": "exec-90018dbb-4e4d-4685-8e68-a74721905aef.png",
+      "assetId": "HONGLIAN-BURGUNDY-CELESTIAL-01",
+      "status": "approved",
+      "generationMode": "reference_image_edit",
+      "tier": "primary",
+      "outfit": "深酒红内搭+象牙白蕾丝罩衫+黑色月相星象印花长裙",
+      "shot": "正面中长景",
+      "expression": "亲和微笑",
+      "pose": "双手腹前自然交叠",
+      "moods": [
+        "塔罗",
+        "女性力量",
+        "浪漫",
+        "神秘"
+      ],
+      "recommendedUses": [
+        "关系解读",
+        "直觉主题",
+        "月相主题"
+      ],
+      "preferredTextSide": "left_or_right",
+      "accountFit": [
+        "塔罗卡牌号"
+      ],
+      "masterPath": "masters/HONGLIAN-BURGUNDY-CELESTIAL-01.png",
+      "sourceSize": [
+        1024,
+        1536
+      ],
+      "sourceSha256": "e8a7793234481f7d888c4b569b7fe9ce10eb704114f7ad60285abed7da400125",
+      "qa": {
+        "referenceReview": "approved",
+        "identityReferenceReadable": true,
+        "manualEdgeReview": "not_required",
+        "sourceFormat": "PNG",
+        "sourceExifPresent": false
+      }
+    },
+    {
+      "source": "exec-bd76480d-f26b-4713-894c-3cc10f2f530b.png",
+      "assetId": "HONGLIAN-RED-SHAWL-01",
+      "status": "approved",
+      "generationMode": "reference_image_edit",
+      "tier": "primary",
+      "outfit": "象牙白简洁长裙+朱红几何纹宽披肩",
+      "shot": "正面中长景",
+      "expression": "亲和微笑",
+      "pose": "双手腹前自然交叠",
+      "moods": [
+        "塔罗",
+        "明亮",
+        "温暖",
+        "女性力量"
+      ],
+      "recommendedUses": [
+        "关系主题",
+        "行动选择",
+        "品牌形象"
+      ],
+      "preferredTextSide": "left_or_right",
+      "accountFit": [
+        "塔罗卡牌号"
+      ],
+      "masterPath": "masters/HONGLIAN-RED-SHAWL-01.png",
+      "sourceSize": [
+        1024,
+        1536
+      ],
+      "sourceSha256": "40acbceaae96b06ce99f8b19c4298cd4046f3ad045e6b661629fdb2ed1807052",
+      "qa": {
+        "referenceReview": "approved",
+        "identityReferenceReadable": true,
+        "manualEdgeReview": "not_required",
+        "sourceFormat": "PNG",
+        "sourceExifPresent": false
+      }
+    },
+    {
+      "source": "exec-d58383fc-3f46-4e3d-9625-5b58f8064876.png",
+      "assetId": "HONGLIAN-TEAL-WINE-SUIT-01",
+      "status": "approved",
+      "generationMode": "reference_image_edit",
+      "tier": "primary",
+      "outfit": "深酒红蕾丝上衣+青绿酒红印花长外套与同纹长裙",
+      "shot": "正面中长景",
+      "expression": "沉稳微笑",
+      "pose": "双手腹前自然交叠",
+      "moods": [
+        "塔罗",
+        "复古",
+        "成熟",
+        "洞察"
+      ],
+      "recommendedUses": [
+        "深度解读",
+        "人生选择",
+        "品牌形象"
+      ],
+      "preferredTextSide": "left_or_right",
+      "accountFit": [
+        "塔罗卡牌号"
+      ],
+      "masterPath": "masters/HONGLIAN-TEAL-WINE-SUIT-01.png",
+      "sourceSize": [
+        1024,
+        1536
+      ],
+      "sourceSha256": "d4f293eadca73ce81b1921b00c75eb0c5a121bd4cfc19621d3406828e9a3f757",
+      "qa": {
+        "referenceReview": "approved",
+        "identityReferenceReadable": true,
+        "manualEdgeReview": "not_required",
+        "sourceFormat": "PNG",
+        "sourceExifPresent": false
+      }
+    }
+  ]
+}

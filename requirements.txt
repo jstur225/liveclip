@@ -1,0 +1,6 @@
+# Core transcription and workflow runtime. Models are supplied from local cache.
+funasr==1.4.3
+modelscope==1.39.1
+opencc-python-reimplemented==0.1.7
+requests>=2.32,<3
+Pillow>=12,<13
