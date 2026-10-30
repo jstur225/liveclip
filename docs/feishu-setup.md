@@ -59,7 +59,7 @@ FEISHU_BASE_TOKEN=<第 10 步取出的 base_token>
 12. 运行（自动建「选题表」和全部字段，幂等可重复）：
 
 ```
-python -m pipeline.feishu_sync init --base-token <base_token>
+.\.venv-sensevoice\Scripts\python.exe -m pipeline.feishu_sync init --base-token <base_token>
 ```
 
 看到 `[init] 完成。表格：https://feishu.cn/base/...` 即接线成功。

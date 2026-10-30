@@ -21,6 +21,23 @@ liveclip 把沙龙、直播和长视频加工成可审阅、可追溯的短视�
 
 项目不包含 Hermes 安装、飞书机器人部署、事件订阅、Webhook 或系统服务配置。
 
+## 双机 Git 同步
+
+主力开发机工作目录为 `D:\ai\liveclip`，当前使用本地 `master` 跟踪 `github/master`，正式版本以远端 `master` 为准。`codex/reproducible-baseline` 保留为接轨时的基线分支；`archive/pre-baseline-c8cbb71` 保留旧远端快照，两者均不是日常操作入口。
+
+本机 Git 已在仓库级配置专用 SSH 身份 `C:\Users\Win11\.ssh\liveclip_deploy`、默认推送远端 `github`、`push.default=simple` 和 `pull.ff=only`。无需为每次命令设置 `GIT_SSH_COMMAND`，从项目根目录执行：
+
+```text
+git status --short --branch
+git pull
+# 开发、检查并提交本轮修改后
+git push
+```
+
+`git pull` 只接受快进；若两端分叉会停止，不自动合并或 rebase。出现此类情况时先检查双方提交，不强制覆盖。独立改造可从最新 `master` 创建 `codex/` 分支，验收后再合入正式分支。
+
+上述 Git 配置与私钥仅属于主力机，不提交、不复制到另一台电脑。GitHub 管理机继续使用它自己的 HTTPS 凭据和本地 `master`，从其现有远端拉取最新版本；不要在两台电脑上并行直接修改正式分支，也不要让网盘同步活动中的 `.git`。
+
 ## 从仓库恢复
 
 仓库使用 Git LFS 保存字体和批准写真。克隆后必须恢复 LFS 对象，再建立固定的 Python 3.11 环境：

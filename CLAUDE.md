@@ -29,11 +29,13 @@ Hermes 流程在字幕精修后使用受 run-id 约束的直接整批渲染；�
 
 ## 本地纠错契约
 
+以下子模块命令均从项目根目录运行，显式使用生产环境 `.venv-sensevoice`，不依赖系统 `python` 是否在 PATH。统一工作流入口仍使用 `.\liveclip.ps1`；该启动器只调用 `pipeline.workflow`，不能用来直接调用其他子模块。
+
 ```powershell
-python -m pipeline.correct_agent prepare --job <batch-id>
+.\.venv-sensevoice\Scripts\python.exe -m pipeline.correct_agent prepare --job <batch-id>
 # Agent 阅读 correction-task.md 并填写 correction-proposals.json
-python -m pipeline.correct_agent apply --job <batch-id> --dry-run
-python -m pipeline.correct_agent apply --job <batch-id>
+.\.venv-sensevoice\Scripts\python.exe -m pipeline.correct_agent apply --job <batch-id> --dry-run
+.\.venv-sensevoice\Scripts\python.exe -m pipeline.correct_agent apply --job <batch-id>
 ```
 
 `prepare` 只接受 `transcribed`；正式 `apply` 成功后进入 `corrected`。执行程序不做语义判断，也不调用远程模型，只负责以下边界：
@@ -51,20 +53,20 @@ python -m pipeline.correct_agent apply --job <batch-id>
 ## 选题与标题契约
 
 ```powershell
-python -m pipeline.topic_agent prepare --job <batch-id> --target-count 30
+.\.venv-sensevoice\Scripts\python.exe -m pipeline.topic_agent prepare --job <batch-id> --target-count 30
 # Agent 填写 topic-proposals.json
-python -m pipeline.topic_agent apply --job <batch-id> --dry-run
-python -m pipeline.topic_agent apply --job <batch-id>
+.\.venv-sensevoice\Scripts\python.exe -m pipeline.topic_agent apply --job <batch-id> --dry-run
+.\.venv-sensevoice\Scripts\python.exe -m pipeline.topic_agent apply --job <batch-id>
 
-python -m pipeline.title_agent prepare --job <batch-id>
+.\.venv-sensevoice\Scripts\python.exe -m pipeline.title_agent prepare --job <batch-id>
 # Agent 填写 title-proposals.json
-python -m pipeline.title_agent apply --job <batch-id> --dry-run
-python -m pipeline.title_agent apply --job <batch-id>
+.\.venv-sensevoice\Scripts\python.exe -m pipeline.title_agent apply --job <batch-id> --dry-run
+.\.venv-sensevoice\Scripts\python.exe -m pipeline.title_agent apply --job <batch-id>
 ```
 
 `topic_agent` 只输出内容与边界，正式应用后进入 `topic_candidates`；`title_agent` 每条只接受一个可追溯到75公式的标题，完成后才生成 `semantic-plan.json`、`feishu-rows.json` 并进入 `planned`。
 
-## 字幕回读与录制目标契约（下一阶段）
+## 字幕回读与录制契约
 
 ### subtitle-reader
 
@@ -82,7 +84,7 @@ python -m pipeline.title_agent apply --job <batch-id>
 
 ### title-layout
 
-1. 只接受 `subtitle_approved`，先运行 `python -m pipeline.title_layout prepare --job <batch-id>`。
+1. 只接受 `subtitle_approved`，先运行 `.\.venv-sensevoice\Scripts\python.exe -m pipeline.title_layout prepare --job <batch-id>`。
 2. 行数由程序硬判：竖屏标题1~8个有效字符固定单行，9个及以上固定双行，横屏固定单行；任务逐条写入 `requiredLineCount`。Agent 只决定双行时的语义切点、一个2~8字完整标黄词和理由；双行每行至少4个有效字符、字数差不超过3，拼接必须逐字等于飞书标题。
 3. 禁止输出字号和坐标。正式 apply 校验通过后生成 `title-layout-selection.json`、`render-layout-plan.json` 并进入 `layout_ready`。
 4. 标黄词必须完整落在唯一一行，不得选“为什么/怎么/是否/吗/么/呢”等问句尾巴。

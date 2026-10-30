@@ -5,6 +5,7 @@
 ## 当前双机开发状态（置顶）
 
 - **主力开发机（本机）是唯一正式开发与发布端**：工作目录为 `D:\ai\liveclip`，正式发布版本以 GitHub 私有仓库 `jstur225/liveclip` 的 `master` 当前提交为准。代码、测试、素材编目和文档变更均先在本机完成、验收、提交，再推送。
+- 本机当前分支为 `master`，upstream 为 `github/master`；仓库级 SSH 已固定专用 Deploy Key，默认推送远端为 `github`，普通 `git pull` / `git push` 可直接使用。拉取仅允许快进，分叉时停止；原 `codex/reproducible-baseline` 分支保留为历史基线。
 - **GitHub 管理机只承担账号侧管理、只读排查和灾备接手**：该机保留个人 GitHub 登录，但不应与主力机并行直接修改 `master`。需要临时开发时，必须先从 `master` 拉取并新建独立交接分支，完成后交由主力机审查、合并与发布。
 - 本机不登录个人 GitHub 账号；通过只绑定 `jstur225/liveclip` 的专用 SSH Deploy Key 读写仓库。该 Key 不可复用于其他仓库；若主力机不再需要发布权限，应在 GitHub 仓库设置中删除或改回只读。
 - 已知旧远端快照 `c8cbb71` 保留在 `archive/pre-baseline-c8cbb71`，不可作为日常开发分支；正常同步只围绕 `master`。任何发现远端非快进变化、LFS 异常或两机出现独有提交时，停止直接推送，先做只读排查与交接。
@@ -740,3 +741,10 @@ created → transcribed → corrected → sanitized → planned → awaiting_sel
 - 增加已关闭/归档批次与待业务确认批次的 `next/signal/retry` 防误启动保护；状态接口输出收尾依据。修改前的 manifest、异常证据、逐批处理清单及飞书机器字段同步审计保存在 `jobs/_codex-status-review-20261030/`，未删除任何原视频或历史产物。
 - 飞书共增量更新125条选题机器进度/说明和49条现有批次镜像，已统一回读确认；人工选题状态、标题、字幕、账号、成片路径和封面附件未由本轮写入修改。新增终态与待确认防误启动回归，全量测试340项通过，工作流与飞书进度定向回归51项通过，生产预检通过；本地逐批验收确认无失败状态、无活动重测残留。
 - 用户随后明确确认“宁波沙龙旧30条选题一批、红莲老师10月塔罗五批”两组均已放弃制作，6批全部归档关闭，并保留原片与历史记录。最终116批为64批已完成、28批已归档、24批等待老师审核，待业务确认清零；用户确认及修改前后证据记录在 `jobs/_codex-status-review-20261030/user-confirmed-archive*.json`。
+
+# 2026-10-30｜Git 日常同步与操作文档收尾
+
+- 在确认工作树干净、旧本地 `master` 为正式版本祖先后，将其安全快进到 `github/master` 并切换为当前分支，设置 upstream。保留原 `codex/reproducible-baseline` 分支及另一个 detached 工作树，未重写或删除历史。
+- 仅在本仓库配置 `core.sshCommand` 使用主力机专用 Deploy Key，设置 `remote.pushDefault=github`、`push.default=simple`、`pull.ff=only`。已实测不指定远端、不注入临时 SSH 环境变量的普通 `git pull` 与 `git push --dry-run`；另一台电脑仍沿用其自己的 HTTPS 凭据，本机配置和私钥不随 Git 传输。
+- README 增加双机同步与分支说明；GitHub 接轨前任务书标为已完成的历史材料，原排查快照保留以供追溯。`CLAUDE.md` 和飞书初始化说明中的现行 Python 示例改用 `.venv-sensevoice` 完整解释器路径，统一工作流仍使用 `liveclip.ps1`；历史日志与尚未实施的设计方案保留其当时示例。
+- 本轮只调整 Git 本地配置与文档；生产预检、LFS 完整性、模块帮助入口和文档空白检查均通过，既有批次状态、人工内容与产物不变。
