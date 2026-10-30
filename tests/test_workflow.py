@@ -42,6 +42,44 @@ def test_batch_ids_keep_date_prefix_and_use_random_entropy():
                for value in values)
 
 
+@pytest.mark.parametrize("state", ["archived", "completed"])
+def test_closed_history_never_resumes_or_validates_obsolete_source(isolated_jobs, monkeypatch, state):
+    batch_id, directory = _job(isolated_jobs, "awaiting_selection", state)
+    manifest = job_state.read_manifest(batch_id)
+    manifest["closure"] = {"reason": "已被替代" if state == "archived" else "人工交付完成"}
+    write_json(directory / "manifest.json", manifest)
+
+    def forbidden(*args, **kwargs):
+        pytest.fail("closed history must not validate obsolete source or operate on Feishu")
+
+    monkeypatch.setattr(workflow, "_validate_transcription_duration", forbidden)
+    monkeypatch.setattr(feishu, "freeze_selection", forbidden)
+    before = (directory / "manifest.json").read_bytes()
+    assert workflow.next_action(batch_id)["action"] == "complete"
+    for event in ("continue", "stop", "selection_done", "subtitles_done"):
+        assert workflow.signal(batch_id, event)["action"] == "complete"
+    assert workflow.retry(batch_id)["action"] == "complete"
+    assert workflow.status(batch_id)["closure"]["reason"] == manifest["closure"]["reason"]
+    workflow.reconcile(batch_id)
+    assert (directory / "manifest.json").read_bytes() == before
+
+
+def test_pending_history_review_waits_without_starting_production(isolated_jobs, monkeypatch):
+    batch_id, directory = _job(isolated_jobs, "corrected", "pending_review")
+
+    def forbidden(*args, **kwargs):
+        pytest.fail("pending history must not resume production")
+
+    monkeypatch.setattr(workflow, "_validate_transcription_duration", forbidden)
+    before = (directory / "manifest.json").read_bytes()
+    assert workflow.next_action(batch_id)["waitingFor"] == "controller"
+    for event in ("continue", "stop", "selection_done", "subtitles_done"):
+        assert workflow.signal(batch_id, event)["action"] == "wait_human"
+    assert workflow.retry(batch_id)["action"] == "wait_human"
+    assert workflow.status(batch_id)["waitingFor"] == "controller"
+    assert (directory / "manifest.json").read_bytes() == before
+
+
 def test_concurrent_job_creation_keeps_every_source_registration(isolated_jobs):
     source = isolated_jobs.parent / "concurrent.mp4"
     source.write_bytes(b"concurrent-material")

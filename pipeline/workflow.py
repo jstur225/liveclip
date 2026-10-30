@@ -44,7 +44,9 @@ STATE_LABELS = {
     "rendering": "视频渲染中", "cover_pipeline_paused": "视频已完成·封面暂停",
     "planning_covers": "封面方案生成中", "selecting_covers": "封面模板选择中",
     "generating_covers": "封面生成中", "writing_back": "结果回写中",
-    "completed": "已完成", "paused": "已停止", "needs_codex": "需 Codex 处理",
+    "completed": "已完成", "archived": "已归档·不再制作",
+    "paused": "已停止", "pending_review": "历史批次待业务确认",
+    "needs_codex": "需 Codex 处理",
 }
 
 CLOUD_PROGRESS_BY_STATE = {
@@ -456,6 +458,13 @@ def next_action(batch_id: str) -> dict:
         manifest = read_manifest(batch_id)
         orchestration = _orchestration(manifest)
         state = orchestration["state"]
+        if state == "pending_review":
+            return _result("wait_human", batch_id, state, "history_review",
+                           orchestration.get("statusReview", {}).get("reason", "历史批次需确认是否继续制作"),
+                           waitingFor="controller")
+        if state == "archived" or (state == "completed" and manifest.get("closure")):
+            return _result("complete", batch_id, state, "closed",
+                           f"批次 {batch_id} 已收尾：{manifest.get('closure', {}).get('reason', '历史归档')}。")
         if state == "paused":
             return _result("wait_human", batch_id, state, "paused",
                            f"批次 {batch_id} 已停止，发送“继续”后从断点恢复。",
@@ -711,6 +720,14 @@ def signal(batch_id: str, event: str, event_id: str = "") -> dict:
         manifest = read_manifest(batch_id)
         orchestration = _orchestration(manifest)
         state_before = orchestration["state"]
+        if state_before == "pending_review":
+            return _result("wait_human", batch_id, state_before, "history_review",
+                           "历史批次需先确认是否继续制作，未自动启动生产。",
+                           waitingFor="controller", ignored=True, event=event)
+        if state_before == "archived" or (state_before == "completed" and manifest.get("closure")):
+            return _result("complete", batch_id, state_before, "closed",
+                           f"批次 {batch_id} 已收尾，未重新启动生产。",
+                           ignored=True, event=event)
         if event_id and event_id in orchestration["processedEventIds"]:
             return _resume_after_signal(
                 batch_id, orchestration, "duplicate_event",
@@ -814,12 +831,15 @@ def status(batch_id: str) -> dict:
         "ipId": ip_profile["id"], "ipTeacher": ip_profile["name"],
         "state": orchestration["state"], "stateLabel": STATE_LABELS.get(orchestration["state"]),
         "stage": manifest.get("stage"), "status": manifest.get("status"),
+        "closure": manifest.get("closure"),
+        "statusReview": orchestration.get("statusReview"),
         "totalTopics": len(rows), "selected": len(selected),
         "waitingFor": {
             "waiting_topic_review": "teacher", "waiting_subtitle_edit": "human_editor",
             "cover_pipeline_paused": "controller",
             "selecting_covers": "controller", "paused": "controller",
             "needs_codex": "codex",
+            "pending_review": "controller",
         }.get(orchestration["state"]),
         "incidentId": orchestration.get("incidentId"),
         "replyText": (f"批次 {batch_id}：{STATE_LABELS.get(orchestration['state'], orchestration['state'])}；"
@@ -910,6 +930,12 @@ def retry(batch_id: str) -> dict:
     with workflow_lock(batch_id):
         manifest = read_manifest(batch_id)
         orchestration = _orchestration(manifest)
+        if orchestration["state"] == "pending_review":
+            return _result("wait_human", batch_id, "pending_review", "history_review",
+                           "历史批次需要业务确认，无需重试。", waitingFor="controller")
+        if orchestration["state"] == "archived" or (orchestration["state"] == "completed" and manifest.get("closure")):
+            return _result("complete", batch_id, orchestration["state"], "closed",
+                           f"批次 {batch_id} 已收尾，无需重试。")
         incident_id = orchestration.get("incidentId")
         if orchestration["state"] != "needs_codex" or not incident_id:
             raise WorkflowError("当前没有可重试的异常")
@@ -1463,7 +1489,9 @@ def reconcile(batch_id: str) -> dict:
     """Push only machine-owned progress fields; never overwrite human content."""
     manifest = read_manifest(batch_id)
     orchestration = _orchestration(manifest)
-    if manifest.get("stage", "created") != "created":
+    status_only = orchestration["state"] in {"archived", "pending_review"} or (
+        orchestration["state"] == "completed" and manifest.get("closure"))
+    if not status_only and manifest.get("stage", "created") != "created":
         _validate_transcription_duration(manifest, job_dir(batch_id))
     if not feishu_configured():
         return _result("wait_human", batch_id, orchestration["state"], "reconcile",

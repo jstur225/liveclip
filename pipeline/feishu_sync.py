@@ -1091,6 +1091,8 @@ def _doc_url(doc_token: str) -> str:
 def _note_of(mf: dict) -> str:
     arts = mf.get("artifacts") or {}
     parts = []
+    if mf.get("closure"):
+        parts.append(str(mf["closure"].get("reason") or "历史状态已收尾"))
     if arts.get("utterances"):
         parts.append(f"{arts['utterances']} 句")
     if arts.get("topics"):
