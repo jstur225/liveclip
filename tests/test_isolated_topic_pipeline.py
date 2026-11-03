@@ -499,6 +499,40 @@ def test_repair_and_rereview_use_new_sessions_and_stop_after_one_round(batch):
     assert "[00:00:00] 团队分工" in rendered["aiReviewOpinion"]
 
 
+def test_schema_retry_retains_real_overlap_reason_when_repair_body_is_unchanged(batch):
+    batch_id, _ = batch
+    original = {**candidate(), "overlapReason": "完整故事包含背景和方法，独立分点聚焦执行责任，观看价值不同"}
+    producer.run(batch_id, execute=lambda *_: receipt("overlap-producer", {"proposals": [original]}))
+    calls = []
+    def execute(_, task, prompt, material):
+        calls.append(task)
+        if task.startswith("repair-"):
+            proposal = {**original, "overlapReason": "无前序候选。"}
+            if task == "repair-0001":
+                proposal["keywords"] = ["原文没有的关键词", "成交方法"]
+            return receipt("overlap-" + task, {"proposals": [proposal]})
+        result = judgment(material)
+        if task == "review-0001":
+            result.update(complete=False, repairable=True, repairInstruction="保留正文范围，重新确认独立表达的对象和收束")
+        return receipt("overlap-" + task, result)
+    report = review.run(batch_id, execute=execute, binary=True)
+    assert "repair-0001-schema2" in calls
+    item = report["items"][0]
+    assert item["decision"] == "pass"
+    assert item["effectiveCandidate"]["overlapReason"] == original["overlapReason"]
+    assert item["repairHistory"][0]["overlapReasonSource"] == "original_candidate_same_range"
+    assert review.load_report(batch_id)["counts"]["pass"] == 1
+
+
+def test_no_overlap_placeholder_still_cannot_bypass_real_overlap_requirement():
+    rows = source()
+    first = candidate(end=4)
+    second = {**candidate(index=2, start=1, end=5), "coreViewpoint": "独立成交分点也需要明确责任", "overlapReason": "无前序候选。"}
+    with pytest.raises(topics.TopicProposalError, match="填写 overlapReason"):
+        topics.validate_topic_payload({"batchId": "b1", "sourceFingerprint": topics.source_fingerprint(rows),
+            "proposals": [first, second]}, rows, batch_id="b1", fingerprint=topics.source_fingerprint(rows))
+
+
 def test_input_change_invalidates_review(batch):
     generate(batch)
     review.run(batch[0], execute=lambda _, task, prompt, material: receipt("session-" + task, judgment(material)))

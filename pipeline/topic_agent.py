@@ -208,6 +208,13 @@ def _normalize_hook(value, start: int, end: int, utterances: list) -> dict | Non
         raise TopicProposalError(str(error)) from None
 
 
+def _normalize_overlap_reason(value) -> str:
+    text = str(value or "").strip()
+    if text.rstrip("。.") in {"无", "暂无", "无重叠", "无前序候选", "不适用"}:
+        return ""
+    return _normalize_text(text, "overlapReason", 8) if text else ""
+
+
 def _overlap_ratio(a: dict, b: dict, utterances: list) -> float:
     a_start = utterances[a["startUtteranceIndex"]]["start_time"]
     a_end = utterances[a["endUtteranceIndex"]]["end_time"]
@@ -304,9 +311,7 @@ def validate_topic_payload(payload: dict, utterances: list, *, batch_id: str,
                 item.get("completenessReason"), "completenessReason", 8),
             "selectionReason": _normalize_text(
                 item.get("selectionReason"), "selectionReason", 6),
-            "overlapReason": (
-                _normalize_text(item["overlapReason"], "overlapReason", 8)
-                if item.get("overlapReason") else ""),
+            "overlapReason": _normalize_overlap_reason(item.get("overlapReason")),
             "hook": _normalize_hook(item.get("hook"), start, end, utterances),
         }
         for previous in validated:

@@ -13,7 +13,8 @@ from .core.utils import is_punct, ms_to_clock, read_json, write_json
 from .ip_profiles import profile_from_manifest
 from .isolated_agent import IsolatedAgentError, fingerprint, input_bytes, run_task
 from .isolated_topics import AUDIT_JSON, INSTRUCTIONS as PRODUCER_INSTRUCTIONS, enabled, source_rows
-from .topic_agent import CANDIDATES_JSON, TopicProposalError, source_fingerprint, validate_topic_payload
+from .topic_agent import (CANDIDATES_JSON, TopicProposalError, source_fingerprint,
+                          validate_topic_payload, _normalize_overlap_reason)
 from .clip_hooks import HookError, highlight_text, hook_rows, normalize_hook
 from .opening_search import INSTRUCTIONS as SEARCH_INSTRUCTIONS, select_hooks
 
@@ -448,6 +449,14 @@ def run(batch_id: str, *, execute=run_task, prepare_candidate=None, binary=False
                     if (item["endUtteranceIndex"] < candidate["startUtteranceIndex"]
                             or item["startUtteranceIndex"] > candidate["endUtteranceIndex"]):
                         raise TopicProposalError("修复换成了无关范围")
+                    if (item["startUtteranceIndex"] == candidate["startUtteranceIndex"]
+                            and item["endUtteranceIndex"] == candidate["endUtteranceIndex"]
+                            and candidate.get("overlapReason")
+                            and not _normalize_overlap_reason(item.get("overlapReason"))):
+                        # A one-item repair cannot see other topics. When the
+                        # body is unchanged, retain the existing comparison;
+                        # do not replace it with 'no previous candidate'.
+                        item = {**item, "overlapReason": candidate["overlapReason"]}
                     return validate_topic_payload({"batchId": batch_id,
                         "sourceFingerprint": source_fingerprint(utterances), "proposals": [{**item, "topicIndex": 1}]},
                         utterances, batch_id=batch_id, fingerprint=source_fingerprint(utterances), profile=profile)[0]
@@ -470,7 +479,12 @@ def run(batch_id: str, *, execute=run_task, prepare_candidate=None, binary=False
                     effective = prepare_candidate(effective, "re", call)
                 repair_history.append({"instruction": result["repairInstruction"],
                     "beforeRange": [candidate["startUtteranceIndex"], candidate["endUtteranceIndex"]],
-                    "afterRange": [effective["startUtteranceIndex"], effective["endUtteranceIndex"]]})
+                    "afterRange": [effective["startUtteranceIndex"], effective["endUtteranceIndex"]],
+                    "overlapReasonSource": "original_candidate_same_range" if (
+                        checked.get("overlapReason") and checked.get("overlapReason") == candidate.get("overlapReason")
+                        and checked["startUtteranceIndex"] == candidate["startUtteranceIndex"]
+                        and checked["endUtteranceIndex"] == candidate["endUtteranceIndex"]
+                        and not _normalize_overlap_reason(proposals[0].get("overlapReason"))) else "repair_proposal"})
                 material, result, opening, re_sessions = assess(effective, prefix="re")
                 sessions += [*repair_sessions, *re_sessions]
                 if effective.get("titleSessionId"):
