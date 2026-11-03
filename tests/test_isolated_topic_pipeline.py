@@ -71,7 +71,10 @@ def batch(tmp_path, monkeypatch):
     media.write_bytes(b"offline-source")
     manifest = jobs.create_job(str(media))
     batch_id = manifest["batchId"]
-    jobs.update_manifest(batch_id, stage="corrected", isolated_topics=dict(producer.POLICY))
+    # Existing tests also exercise v1 jobs already on disk; new policy features
+    # are enabled explicitly in their regression cases below.
+    jobs.update_manifest(batch_id, stage="corrected", isolated_topics={
+        key: producer.POLICY[key] for key in ("version", "enabled", "backend")})
     directory = jobs.job_dir(batch_id)
     write_json(directory / "semantic-source.json", {"result": {"utterances": source()}})
     write_json(directory / "correction-audit-report.json", {"appliedCount": 0})
@@ -99,6 +102,123 @@ def test_budget_cannot_silently_cut_whole_story():
         producer.source_windows(source(160), max_bytes=2000)
 
 
+def test_story_first_preserves_long_whole_and_distinct_independent_point(batch):
+    batch_id, directory = batch
+    jobs.update_manifest(batch_id, isolated_topics=dict(producer.POLICY))
+    write_json(directory / "semantic-source.json", {"result": {"utterances": source(40)}})
+    whole = candidate(end=27)
+    point = {**candidate(index=2, start=4, end=8), "coreViewpoint": "团队分工的独立成交方法",
+             "overlapReason": "前条为完整故事，本条单独说明成交方法的执行分工"}
+    calls = []
+    def execute(_, task, prompt, material):
+        calls.append(task)
+        if task.startswith("stories-"):
+            result = {"stories": [{"startUtteranceIndex": 0, "endUtteranceIndex": 27,
+                "summary": "从团队问题展开到成交办法的完整故事", "complete": True,
+                "reason": "开头提出问题，中段展开案例，末尾给出执行结论"}]}
+        elif task.startswith("topics-"):
+            assert material["storyMap"][0]["endUtteranceIndex"] == 27
+            assert "40秒是下限而非目标" in prompt
+            result = {"proposals": [whole, point]}
+        else:
+            result = {"keepNew": True, "overlapReason": point["overlapReason"]}
+        return receipt("story-" + task, result)
+    result = producer.run(batch_id, execute=execute)
+    assert result["candidateCount"] == 2
+    assert result["candidates"][0]["durationMs"] == 409000
+    assert calls[0] == "stories-0001" and calls[1] == "topics-0001"
+    assert read_json(directory / "story-map.json")["windows"][0]["stories"][0]["complete"]
+    task = read_json(directory / topics.TASK_JSON)
+    assert "preferredSeconds" not in task["policy"]["duration"]
+
+
+def test_opening_search_finds_source_hook_without_shortening_complete_body(batch):
+    batch_id, _ = batch
+    generate(batch)
+    jobs.update_manifest(batch_id, isolated_topics={**producer.POLICY, "storyFirst": False})
+    calls = []
+    def execute(_, task, prompt, material):
+        calls.append(task)
+        if "hooks-" in task or "hookfinal-" in task:
+            assert "body" not in material
+            return receipt("search-" + task, {"choices": [material["options"][0]["id"]],
+                                              "reason": "直接点明目标人群的分工问题"})
+        if "body" not in material:
+            assert "context" not in material and "selectionReason" not in material
+            assert material["openingObservation"]["windowEndIsNotClipEnd"] is True
+            result = judgment(material)
+            if task.startswith("open-"):
+                result.update(level="weak", reason="原开头入口较弱")
+        else:
+            result = judgment(material)
+        return receipt("search-" + task, result)
+    report = review.run(batch_id, execute=execute)
+    item = report["items"][0]
+    assert item["decision"] == "pass"
+    assert (item["effectiveCandidate"]["startUtteranceIndex"], item["effectiveCandidate"]["endUtteranceIndex"]) == (0, 3)
+    assert item["effectiveCandidate"]["hook"] is not None
+    assert not any(task.startswith("repair-") for task in calls)
+    assert item["openingSearches"][0]["bodyPreserved"]
+    assert review.load_report(batch_id)["counts"]["pass"] == 1
+
+
+def test_all_opening_options_weak_rejects_without_changing_story_or_human_gate(batch):
+    batch_id, _ = batch
+    generate(batch)
+    jobs.update_manifest(batch_id, isolated_topics={**producer.POLICY, "storyFirst": False})
+    def execute(_, task, prompt, material):
+        assert not task.startswith("repair-")
+        if "hooks-" in task or "hookfinal-" in task:
+            result = {"choices": [v["id"] for v in material["options"][:3]], "reason": "比较可用原话候选"}
+        else:
+            result = judgment(material)
+            if "body" not in material:
+                result.update(level="weak", reason="相关观众仍无清楚继续理由")
+            else:
+                result.update(repairable=True, repairInstruction="尝试其他片内原话开头")
+        return receipt("weak-" + task, result)
+    report = review.run(batch_id, execute=execute)
+    item = report["items"][0]
+    assert report["counts"] == {"pass": 0, "reject": 1, "needs_human": 0}
+    assert item["effectiveCandidate"]["endUtteranceIndex"] == 3
+    assert len(item["openingSearches"][0]["evaluations"]) <= 3
+    assert review.load_report(batch_id)["counts"]["reject"] == 1
+
+
+def test_word_timed_hook_inside_long_asr_row_survives_readback_and_render(tmp_path):
+    from pipeline.clip_hooks import HookError, eligible_hooks, highlight_text, normalize_hook
+    from pipeline.subtitle_reader import _compile_highlight_choice, SubtitleReadbackError
+    from pipeline.render import load_highlight_selection
+    rows = source()
+    text = "讲师一人出场，需要别人先引荐。自我介绍会不够自然。"
+    rows[2] = {"text": text, "start_time": 30000, "end_time": 39000,
+        "words": [{"text": char, "start_time": 30000+9000*j//len(text),
+                   "end_time": 30000+9000*(j+1)//len(text)} for j, char in enumerate(text)]}
+    raw = {"startUtteranceIndex": 2, "endUtteranceIndex": 2, "quote": "需要别人先引荐。",
+           "reason": "先抛出讲师出场的做法"}
+    with pytest.raises(HookError, match="超过5秒"):
+        normalize_hook({key: value for key, value in raw.items() if key != "quote"}, 0, 3, rows)
+    hook = normalize_hook(raw, 0, 3, rows)
+    assert 0 < hook["sourceEndMs"]-hook["sourceStartMs"] <= 5000
+    assert any(x["hook"].get("quote") == raw["quote"] for x in eligible_hooks(0, 3, rows))
+    material = review.blind_material({**candidate(), "hook": hook}, rows)
+    assert material["opening"][0]["text"] == raw["quote"]
+    content = highlight_text(hook, rows)
+    aligned = [{"utteranceIndex": 2, "approvedText": text, "startMs": 30000, "endMs": 39000}]
+    compiled = _compile_highlight_choice({"highlightContent": content}, aligned, rows,
+        clip_index=1, body_start_index=0, locked_hook=hook)
+    assert compiled["hook"] == hook
+    with pytest.raises(SubtitleReadbackError, match="修改或删除"):
+        _compile_highlight_choice({"highlightContent": content}, [{**aligned[0], "approvedText": "人工已改文案"}],
+            rows, clip_index=1, body_start_index=0, locked_hook=hook)
+    write_json(tmp_path / "highlight-selection.json", {"approvedPlanFingerprint": "test-fp",
+        "items": [{"index": 1, "hook": compiled["hook"]}]})
+    selected, _ = load_highlight_selection(tmp_path, [{"index": 1,
+        "approvedSubtitles": [{"utteranceIndex": 2, "sourceStartMs": 30000, "sourceEndMs": 39000}]}], "test-fp")
+    assert selected[1]["sourceStartMs"] == hook["sourceStartMs"]
+    assert selected[1]["sourceEndMs"] == hook["sourceEndMs"]
+
+
 def test_long_first_sentence_does_not_leak_later_words_into_opening_judgment():
     rows = source()
     text = "团队分工出现拖延时先别急着责怪员工后面才给出秘密答案"
@@ -109,6 +229,153 @@ def test_long_first_sentence_does_not_leak_later_words_into_opening_judgment():
     assert "秘密答案" not in material["opening"][0]["text"]
     assert rows[0]["text"].startswith(material["opening"][0]["text"])
     assert material["opening"][0]["endTime"] == 5000
+
+
+def test_short_hook_includes_return_to_body_in_real_opening():
+    rows = source()
+    rows[3].update(text="好", start_time=45000, end_time=45200)
+    proposal = candidate()
+    proposal["hook"] = {"startUtteranceIndex": 3, "endUtteranceIndex": 3}
+    opening = review.blind_material(proposal, rows)["opening"]
+    assert opening[0]["text"] == "好"
+    assert opening[1]["index"] == 0
+    assert "团队分工" in opening[1]["text"]
+
+
+def test_derived_rerun_prepares_titles_before_blind_binary_review(batch):
+    from pipeline import derived_topic_run as rerun
+    from pipeline.ip_profiles import build_profile_snapshot
+    batch_id, directory = batch
+    manifest = jobs.read_manifest(batch_id)
+    manifest["ipProfile"] = build_profile_snapshot("chen-anyi")
+    manifest["artifacts"]["correctionSurfaceReadyForTopics"] = True
+    write_json(directory / "manifest.json", manifest)
+    write_json(directory / "topic-candidates.json", {"mustNotLeak": "OLD_CANDIDATE_SENTINEL"})
+    derived = rerun.derive(batch_id)
+    assert jobs.read_manifest(derived)["derivation"]["parentBatchId"] == batch_id
+    assert not (jobs.job_dir(derived) / "topic-candidates.json").exists()
+    calls = []
+
+    def execute(_, task, instructions, material, **kwargs):
+        assert "OLD_CANDIDATE_SENTINEL" not in json.dumps(material)
+        calls.append(task)
+        if task.startswith("stories-"):
+            result = {"stories": [{"startUtteranceIndex": 0, "endUtteranceIndex": 3,
+                "summary": "团队分工的完整论述", "complete": True, "reason": "对象、展开和收束齐备"}]}
+        elif task.startswith("topics-"):
+            result = {"proposals": [candidate()]}
+        elif task.startswith("title-"):
+            result = {"proposals": [{"topicIndex": 1, "title": "团队分工先明确责任", "shortTitle": "明确分工",
+                "formulaId": 61, "evidence": "团队分工", "reason": "标题呈现原文实际提供的办法"}]}
+        else:
+            assert material["title"] == "团队分工先明确责任"
+            result = judgment(material)
+        return receipt("derived-" + task, result)
+
+    result = rerun.execute_batch(derived, execute=execute)
+    assert calls == ["stories-0001", "topics-0001", "title-0001", "open-0001", "review-0001"]
+    assert result["要"] == 1 and result["不要"] == 0
+    assert review.load_report(derived)["items"][0]["sessionIds"][0] == "derived-title-0001"
+    assert jobs.read_manifest(batch_id) == manifest
+
+
+def test_binary_review_rejects_uncertain_quality_without_human_handoff():
+    material = review.blind_material(candidate(), source())
+    result = judgment(material, needsHuman=True)
+    assert review.validate_result(result, material, binary=True) == "reject"
+    result.update(repairable=True, repairInstruction="补入相邻定义后再重新审核")
+    assert review.validate_result(result, material, binary=True) == "repair"
+
+
+def test_two_review_workers_keep_order_and_unique_sessions(batch):
+    import threading
+    batch_id, _ = batch
+    producer.run(batch_id, execute=lambda *_: receipt("parallel-producer", {
+        "proposals": [candidate(), candidate(index=2, start=4, end=7)]}))
+    barrier = threading.Barrier(2)
+
+    def execute(_, task, instructions, material):
+        if task.startswith("open-"):
+            barrier.wait(timeout=5)
+        return receipt("parallel-" + task, judgment(material))
+
+    report = review.run(batch_id, execute=execute, workers=2)
+    assert [item["topicIndex"] for item in report["items"]] == [1, 2]
+    assert report["counts"]["pass"] == 2
+    assert len({session for item in report["items"] for session in item["sessionIds"]}) == 4
+    assert review.load_report(batch_id)["counts"]["pass"] == 2
+
+
+def test_derived_schema_retry_preserves_failed_receipt_and_candidate_count(batch):
+    batch_id, directory = batch
+    manifest = jobs.read_manifest(batch_id)
+    manifest["derivation"] = {"parentBatchId": "old-source"}
+    write_json(directory / "manifest.json", manifest)
+    calls = []
+    def execute(_, task, instructions, material):
+        calls.append(task)
+        proposal = candidate(end=2) if task == "topics-0001" else candidate()
+        return receipt("schema-" + task, {"proposals": [proposal]})
+    result = producer.run(batch_id, execute=execute)
+    assert result["candidateCount"] == 1
+    assert calls == ["topics-0001", "topics-0001-schema2-v2"]
+    assert len(read_json(directory / producer.AUDIT_JSON)["generationSessionIds"]) == 2
+
+
+def test_unrepairable_short_generation_is_audited_without_losing_valid_candidate(batch):
+    batch_id, directory = batch
+    manifest = jobs.read_manifest(batch_id)
+    manifest["derivation"] = {"parentBatchId": "old-source"}
+    write_json(directory / "manifest.json", manifest)
+    valid = candidate()
+    invalid = candidate(index=2, start=4, end=6)
+    def execute(_, task, instructions, material):
+        result = ({"proposals": [], "noCandidatesReason": "不能为凑40秒加入无关内容"}
+                  if "-point-" in task else {"proposals": [valid, invalid]})
+        return receipt("short-" + task, result)
+    result = producer.run(batch_id, execute=execute)
+    assert result["candidateCount"] == 1
+    rejection = read_json(directory / "generation-rejections.json")["items"][0]
+    assert rejection["candidate"] == invalid and rejection["decision"] == "不要"
+    assert read_json(directory / producer.AUDIT_JSON)["generationRejectionCount"] == 1
+
+
+def test_binary_rejection_display_uses_frozen_opening_blocker_not_positive_summary():
+    rows = source()
+    material = review.blind_material(candidate(), rows)
+    result = judgment(material, summary="要。正文完整且适合目标受众")
+    result["dimensions"]["opening"] = {"level": "weak", "reason": "真实开头只说了半句，尚未显露继续理由",
+        "evidence": [{"index": 0, "quote": "团队分工"}]}
+    item = {"decision": "reject", "review": result, "repairHistory": []}
+    display = presentation(item, {"binaryDecisions": True}, rows)
+    assert "原因：本轮不要" in display["aiReviewOpinion"]
+    assert "真实开头只说了半句" in display["aiReviewOpinion"]
+    assert "原因：要。" not in display["aiReviewOpinion"]
+    assert result["summary"] == "要。正文完整且适合目标受众"
+    legacy = presentation(item, {}, rows)
+    assert "原因：要。" in legacy["aiReviewOpinion"]
+    result["dimensions"]["opening"]["level"] = "medium"
+    result["needsHuman"] = True
+    assert "原因：本轮不要" in presentation(item, {"binaryDecisions": True}, rows)["aiReviewOpinion"]
+
+
+def test_binary_business_repair_can_explicitly_fail_without_technical_error(batch):
+    batch_id, _ = batch
+    generate(batch)
+    def execute(_, task, instructions, material):
+        if task.startswith("repair-"):
+            return receipt("no-fix-" + task, {"proposals": [], "noCandidatesReason": "必要范围不足40秒，不能拼入无关句"})
+        result = judgment(material)
+        if "body" not in material:
+            result["level"] = "weak"
+        else:
+            result.update(repairable=True, repairInstruction="将范围收窄为独立分点")
+        return receipt("no-fix-" + task, result)
+    report = review.run(batch_id, execute=execute, binary=True)
+    assert report["counts"] == {"pass": 0, "reject": 1, "needs_human": 0}
+    assert len(report["items"][0]["repairHistory"]) == 1
+    assert report["items"][0]["repairHistory"][0]["unsuccessfulReason"]
+    assert review.load_report(batch_id)["counts"]["reject"] == 1
 
 
 def test_generated_review_is_blind_and_automatically_scheduled(batch):

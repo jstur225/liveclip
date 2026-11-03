@@ -722,7 +722,7 @@ def _validate_publish_metadata(index: int, display_title: str,
 
 def _compile_highlight_choice(row: dict, aligned: list[dict],
                               utterances: list[dict], *, clip_index: int,
-                              body_start_index: int) -> dict:
+                              body_start_index: int, locked_hook: dict | None = None) -> dict:
     """把飞书“高光片段”编译为最终 hook；该字段是渲染时的唯一事实来源。"""
     content = str(row.get("highlightContent") or "").strip()
     if content == NO_HIGHLIGHT_MARKER:
@@ -734,6 +734,25 @@ def _compile_highlight_choice(row: dict, aligned: list[dict],
     if not content or content == HIGHLIGHT_PENDING_MARKER:
         raise SubtitleReadbackError(
             f"D{clip_index} 高光片段尚未确认，必须选择高光或“{NO_HIGHLIGHT_MARKER}”")
+
+    if locked_hook and "quote" in locked_hook:
+        from .clip_hooks import HookError, highlight_text, normalize_hook
+        try:
+            checked = normalize_hook(locked_hook, body_start_index,
+                                     len(utterances)-1, utterances)
+        except HookError as error:
+            raise SubtitleReadbackError(f"D{clip_index} 原话短句高光无效：{error}") from None
+        if content == highlight_text(checked, utterances):
+            source_index = checked["startUtteranceIndex"]
+            # Only retain a previously audited phrase while its full source row
+            # survives unchanged. Human edits must be explicitly re-aligned.
+            matched = [item for item in aligned if int(item["utteranceIndex"]) == source_index
+                       and item["approvedText"].strip() == utterances[source_index]["text"].strip()
+                       and int(item["startMs"]) <= checked["sourceStartMs"]
+                       and int(item["endMs"]) >= checked["sourceEndMs"]]
+            if len(matched) != 1:
+                raise SubtitleReadbackError(f"D{clip_index} 短句高光原文已被人工修改或删除，需重新选择")
+            return {"mode": "highlight", "highlightContent": content, "hook": checked}
 
     parsed = parse_approved_content(content, clip_index=clip_index)
     if not 1 <= len(parsed) <= 3:
@@ -939,7 +958,7 @@ def compile_approved_plan(batch_id: str, rows: list[dict], base_plan: list[dict]
         _validate_publish_metadata(index, display_title, short_title, video_description)
         highlight = _compile_highlight_choice(
             row, aligned, utterances, clip_index=index,
-            body_start_index=first_kept)
+            body_start_index=first_kept, locked_hook=base.get("hook"))
         approved.append({
             **base,
             "title": display_title,

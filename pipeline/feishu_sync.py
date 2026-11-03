@@ -877,6 +877,9 @@ def _highlight_text_from_hook(row: dict, plan_item: dict,
     hook = plan_item.get("hook")
     if not hook:
         return NO_HIGHLIGHT_MARKER
+    if "quote" in hook:
+        from .clip_hooks import highlight_text
+        return highlight_text(hook, utterances)
     start = int(hook["startUtteranceIndex"])
     end = int(hook["endUtteranceIndex"])
     approved_by_timestamp = {}

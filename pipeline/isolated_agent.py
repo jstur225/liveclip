@@ -50,7 +50,14 @@ def _execute_task(directory: Path, task_id: str, instructions: str, material: di
         raise IsolatedAgentError("请配置 LIVECLIP_HERMES_REPO 与 LIVECLIP_HERMES_PYTHON；禁止回退同一会话自审")
     request.update({"sessionId": "liveclip-" + uuid.uuid4().hex,
                     "inputFingerprint": input_fp, "hermesRepo": str(hermes_repo.resolve())})
+    request["diagnosticDirectory"] = str((directory / "isolated-tasks" / "diagnostics").resolve())
     worker = Path(__file__).with_name("isolated_worker.py")
+    started = time.monotonic()
+    def record_failure(error_type, extra=None):
+        write_json(directory / "isolated-tasks" / "failed" / f"{task_id}-{request['sessionId']}.json", {
+            "taskId": task_id, "sessionId": request["sessionId"], "inputFingerprint": input_fp,
+            "executionPolicy": "fresh-hermes-no-tools-v1", "errorType": error_type,
+            "seconds": round(time.monotonic() - started, 2), **(extra or {})})
     # The model gets no filesystem tools; an empty cwd also prevents project prompt discovery.
     with tempfile.TemporaryDirectory(prefix="liveclip-agent-") as scratch:
         try:
@@ -60,10 +67,23 @@ def _execute_task(directory: Path, task_id: str, instructions: str, material: di
                 timeout=int(os.environ.get("LIVECLIP_AGENT_TIMEOUT_SECONDS", "300")),
                 env={**os.environ, "PYTHONIOENCODING": "utf-8"}, check=False)
         except (OSError, subprocess.TimeoutExpired) as ex:
+            record_failure(type(ex).__name__)
             raise IsolatedAgentError(f"{task_id} 独立进程失败：{type(ex).__name__}，未推进状态") from None
     if process.returncode:
         # Provider exceptions can contain request headers: do not echo stderr/stdout.
-        raise IsolatedAgentError(f"{task_id} Hermes 子进程失败，退出码 {process.returncode}；未推进状态")
+        error_type = ""
+        diagnostic = {}
+        try:
+            diagnostic = json.loads(process.stderr)
+            kind = diagnostic.get("errorType")
+            if kind in {"JSONDecodeError", "ValueError", "RuntimeError", "TimeoutError"}:
+                error_type = f" ({kind})"
+        except (ValueError, TypeError, AttributeError):
+            pass
+        record_failure(error_type.strip(" ()") or "WorkerFailed", {
+            key: diagnostic[key] for key in ("responseCharacters", "jsonErrorPosition")
+            if isinstance(diagnostic, dict) and isinstance(diagnostic.get(key), int)})
+        raise IsolatedAgentError(f"{task_id} Hermes 子进程失败，退出码 {process.returncode}{error_type}；未推进状态")
     try:
         receipt = json.loads(process.stdout)
     except (ValueError, TypeError):

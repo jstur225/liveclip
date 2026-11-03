@@ -57,11 +57,17 @@ def presentation(item: dict, report: dict, utterances: list) -> dict:
                     + ms_to_clock(utterances[bounds[1]]["end_time"], with_ms=False))
         repairs.append(f"第{number}次：{step['instruction']}\n"
                        f"范围：{clock_range(step['beforeRange'])} → {clock_range(step['afterRange'])}")
+        if step.get("unsuccessfulReason"):
+            repairs.append("无法完成修复：" + step["unsuccessfulReason"])
     if repairs:
         repairs.insert(0, "修复前：" + item["initialReview"]["summary"])
         repairs.append("复审结果：" + verdict_label(item))
     # One readable cell. Full per-dimension evidence remains in the structured report.
-    lines = ["原因：" + review["summary"],
+    summary = review["summary"]
+    if report.get("binaryDecisions") and item["decision"] == "reject":
+        summary = "本轮不要；" + ("；".join(blockers) if blockers else
+            "关键指代或必要上下文尚未核实，不能确认当前方案达到要求")
+    lines = ["原因：" + summary,
         f"完整性：{'完整' if review['complete'] else '不完整'}，"
         f"{'保持原意' if review['faithful'] else '原意受影响'}；{review['completenessReason']}"]
     if blockers:

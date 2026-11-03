@@ -372,6 +372,7 @@ def preflight_plan(plan: list, utterances_len: int, utterances: list = None,
                     "endUtteranceIndex": int(hook["endUtteranceIndex"]),
                     "appeal": hook.get("appeal") or [],
                     "reason": str(hook.get("reason", "")).strip(),
+                    **{key: hook[key] for key in ("quote", "sourceStartMs", "sourceEndMs") if key in hook},
                 }),
             })
         except (KeyError, ValueError, AssertionError, TypeError) as ex:
