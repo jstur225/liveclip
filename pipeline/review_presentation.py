@@ -31,6 +31,10 @@ def verdict_label(item: dict) -> str:
 
 def brief_rejection_reason(item: dict) -> str:
     """Summarize actual gate blockers, never a model summary that may say '要'."""
+    if item.get("deduplication"):
+        value = item["deduplication"]
+        reason = value["reason"]
+        return f"与D{value['duplicateOf']}重复：" + (reason if len(reason) <= 48 else reason[:47] + "…")
     review = item["review"]
     structural = []
     if not review["complete"]:
@@ -66,6 +70,8 @@ def brief_rejection_reason(item: dict) -> str:
 def presentation(item: dict, report: dict, utterances: list) -> dict:
     review = item["review"]
     blockers = []
+    if item.get("deduplication"):
+        blockers.append(brief_rejection_reason(item))
     if not review["complete"]:
         blockers.append("当前片段语义不完整")
     if not review["faithful"]:

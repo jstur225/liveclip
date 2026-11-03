@@ -17,6 +17,7 @@ from .topic_agent import (CANDIDATES_JSON, TopicProposalError, source_fingerprin
                           validate_topic_payload, _normalize_overlap_reason)
 from .clip_hooks import HookError, highlight_text, hook_rows, normalize_hook
 from .opening_search import INSTRUCTIONS as SEARCH_INSTRUCTIONS, select_hooks
+from .post_review_dedup import finalize as finalize_overlaps, validate_audit as validate_overlap_audit
 
 REPORT_JSON = "topic-review-report.json"
 INTERACTIONS = ("comments", "saves", "shares", "follows")
@@ -206,6 +207,7 @@ def load_report(batch_id: str) -> dict:
     if ({item.get("topicIndex") for item in decisions} != set(by_index)
             or len(decisions) != len(by_index)):
         raise IsolatedAgentError("审核报告的选题编号缺失或重复")
+    validate_overlap_audit(report, rows)
     sessions = set(audit["generationSessionIds"])
     passed = []
     for item in decisions:
@@ -237,6 +239,10 @@ def load_report(batch_id: str) -> dict:
             raise IsolatedAgentError("全文审核改写了只看开头时的判断")
         verdict = validate_result(result, material, binary=report.get("binaryDecisions", False))
         expected = ("reject" if report.get("binaryDecisions") else "needs_human") if verdict == "repair" else verdict
+        if item.get("deduplication"):
+            if verdict != "pass":
+                raise IsolatedAgentError("去重淘汰应保留原有内容审核通过结论")
+            expected = "reject"
         if item.get("decision") != expected:
             raise IsolatedAgentError("审核决定不符合已记录的证据与规则")
         if expected == "pass":
@@ -506,6 +512,7 @@ def run(batch_id: str, *, execute=run_task, prepare_candidate=None, binary=False
     else:
         with ThreadPoolExecutor(max_workers=workers, thread_name_prefix="topic-review") as pool:
             decisions = list(pool.map(evaluate, candidates))
+    dedup_audit = finalize_overlaps(decisions, candidates, utterances, call, budget=budget)
     approved = [item["effectiveCandidate"] for item in decisions if item["decision"] == "pass"]
     # Keep original stable D indices while checking duplicate boundaries across the approved set.
     if approved:
@@ -517,7 +524,7 @@ def run(batch_id: str, *, execute=run_task, prepare_candidate=None, binary=False
     report = {"version": 2, "binaryDecisions": binary, "batchId": batch_id, "reviewedAt": int(time.time() * 1000),
         "sourceFingerprint": source_fingerprint(utterances),
         "candidatesFingerprint": fingerprint(candidates), "generationAuditFingerprint": fingerprint(audit),
-        "rulesFingerprint": RULES_FP, "approvedCandidates": approved,
+        "rulesFingerprint": RULES_FP, **dedup_audit, "approvedCandidates": approved,
         "approvedFingerprint": fingerprint(approved), "items": decisions,
         "counts": {name: sum(item["decision"] == name for item in decisions)
                    for name in ("pass", "reject", "needs_human")}}

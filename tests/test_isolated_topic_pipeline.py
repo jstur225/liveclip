@@ -533,6 +533,66 @@ def test_no_overlap_placeholder_still_cannot_bypass_real_overlap_requirement():
             "proposals": [first, second]}, rows, batch_id="b1", fingerprint=topics.source_fingerprint(rows))
 
 
+@pytest.mark.parametrize("keep_new", [True, False])
+def test_repaired_overlap_gets_independent_comparison_and_audited_binary_result(batch, keep_new):
+    batch_id, directory = batch
+    second = {**candidate(index=2, start=4, end=7), "coreViewpoint": "独立成交分点也需要明确责任"}
+    producer.run(batch_id, execute=lambda *_: receipt("post-producer", {"proposals": [candidate(), second]}))
+    calls = []
+    def execute(_, task, prompt, material):
+        calls.append(task)
+        if task.startswith("repair-"):
+            result = {"proposals": [{**second, "topicIndex": 1, "startUtteranceIndex": 1, "endUtteranceIndex": 4}]}
+        elif task.startswith("postmerge-"):
+            assert "review" not in material and "selectionReason" not in json.dumps(material)
+            result = {"keepNew": keep_new, "reason": "整体与独立执行分点提供不同的观看收获" if keep_new else
+                      "两条都只说明明确执行责任，观看收获重复",
+                      "evidence": [{"index": 1, "quote": "团队分工"}]}
+        else:
+            result = judgment(material)
+            if task == "review-0002":
+                result.update(complete=False, repairable=True, repairInstruction="补入之前的连续上下文后保留执行结论")
+        return receipt("post-" + task, result)
+    report = review.run(batch_id, execute=execute, binary=True)
+    assert "postmerge-0002-0001" in calls
+    assert report["counts"]["pass"] == (2 if keep_new else 1)
+    assert report["counts"]["reject"] == (0 if keep_new else 1)
+    assert report["counts"]["needs_human"] == 0
+    assert review.load_report(batch_id)["counts"] == report["counts"]
+    item = report["items"][1]
+    if keep_new:
+        assert "与D1" in item["effectiveCandidate"]["overlapReason"]
+    else:
+        assert item["deduplication"]["duplicateOf"] == 1
+        assert item["review"]["complete"] is True
+        from pipeline.review_presentation import brief_rejection_reason
+        assert "与D1重复" in brief_rejection_reason(item)
+        assert "与D1重复" in presentation(item, report, source())["aiReviewOpinion"]
+        report["items"][1]["deduplication"]["duplicateOf"] = 999
+        write_json(directory / review.REPORT_JSON, report)
+        with pytest.raises(transport.IsolatedAgentError, match="去重"):
+            review.load_report(batch_id)
+
+
+def test_identical_body_after_repair_is_rejected_without_another_model_call(batch):
+    batch_id, _ = batch
+    second = {**candidate(index=2, start=2, end=5), "coreViewpoint": "独立成交分点需要明确责任"}
+    producer.run(batch_id, execute=lambda *_: receipt("exact-producer", {"proposals": [candidate(), second]}))
+    def execute(_, task, prompt, material):
+        assert not task.startswith("postmerge-")
+        if task.startswith("repair-"):
+            result = {"proposals": [{**second, "topicIndex": 1, "startUtteranceIndex": 0, "endUtteranceIndex": 3}]}
+        else:
+            result = judgment(material)
+            if task == "review-0002":
+                result.update(complete=False, repairable=True, repairInstruction="补足原话中的对象与结论，保留相邻连续上下文")
+        return receipt("exact-" + task, result)
+    report = review.run(batch_id, execute=execute, binary=True)
+    assert report["counts"] == {"pass": 1, "reject": 1, "needs_human": 0}
+    assert report["items"][1]["deduplication"]["kind"] == "exact_range"
+    assert review.load_report(batch_id)["counts"] == report["counts"]
+
+
 def test_input_change_invalidates_review(batch):
     generate(batch)
     review.run(batch[0], execute=lambda _, task, prompt, material: receipt("session-" + task, judgment(material)))
