@@ -748,3 +748,8 @@ created → transcribed → corrected → sanitized → planned → awaiting_sel
 - 仅在本仓库配置 `core.sshCommand` 使用主力机专用 Deploy Key，设置 `remote.pushDefault=github`、`push.default=simple`、`pull.ff=only`。已实测不指定远端、不注入临时 SSH 环境变量的普通 `git pull` 与 `git push --dry-run`；另一台电脑仍沿用其自己的 HTTPS 凭据，本机配置和私钥不随 Git 传输。
 - README 增加双机同步与分支说明；GitHub 接轨前任务书标为已完成的历史材料，原排查快照保留以供追溯。`CLAUDE.md` 和飞书初始化说明中的现行 Python 示例改用 `.venv-sensevoice` 完整解释器路径，统一工作流仍使用 `liveclip.ps1`；历史日志与尚未实施的设计方案保留其当时示例。
 - 本轮只调整 Git 本地配置与文档；生产预检、LFS 完整性、模块帮助入口和文档空白检查均通过，既有批次状态、人工内容与产物不变。
+
+# 2026-11-02｜星座号介绍贴片更新
+
+- 将用户更新的 素材/陈安逸老师素材/介绍贴片/星座号贴片.png 原样同步至正式资源 assets/teacher-stickers/astrology.png。新版为带透明通道的 430×380 PNG，替换原 430×292 版本。
+- 保持星座号显示宽度规则不变；1080×1920 中部候选自动计算为 390×345、y=980，合法字幕档为 standard。同步更新旧尺寸与几何回归断言。历史成片不自动重渲，后续布局使用新版资源指纹。

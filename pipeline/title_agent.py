@@ -343,6 +343,7 @@ def _final_plan(candidates: list, titles: list,
                 "closingReason": candidate["closingReason"],
                 "completenessReason": candidate["completenessReason"],
                 "selectionReason": candidate["selectionReason"],
+                "overlapReason": candidate.get("overlapReason", ""),
             },
             "titleAudit": {
                 "formulaId": title["formulaId"],

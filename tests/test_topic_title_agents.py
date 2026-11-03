@@ -58,14 +58,16 @@ def topic(index=1, start=0, end=3):
     }
 
 
-def topic_payload(rows, source_rows, target_count):
-    return {
+def topic_payload(rows, source_rows, target_count=None):
+    payload = {
         "version": 1,
         "batchId": "b1",
         "sourceFingerprint": source_fingerprint(source_rows),
-        "targetCount": target_count,
         "proposals": rows,
     }
+    if target_count is not None:
+        payload["targetCount"] = target_count
+    return payload
 
 
 def test_stage_flow_places_topic_candidates_before_planned():
@@ -205,6 +207,66 @@ def test_topic_agent_rejects_heavily_overlapping_candidates():
         validate_topic_payload(
             topic_payload([first, second], rows, 2), rows,
             batch_id="b1", fingerprint=source_fingerprint(rows), target_count=2)
+
+
+@pytest.mark.parametrize(("legacy_count", "actual_count"), [(None, 1), (30, 2), (1, 4)])
+def test_topic_count_follows_material_instead_of_legacy_quota(legacy_count, actual_count):
+    rows = utterances(count=20)
+    proposals = [topic(index=i + 1, start=4 * i, end=4 * i + 3)
+                 for i in range(actual_count)]
+    checked = validate_topic_payload(
+        topic_payload(proposals, rows, legacy_count), rows,
+        batch_id="b1", fingerprint=source_fingerprint(rows), target_count=legacy_count)
+    assert len(checked) == actual_count
+
+
+@pytest.mark.parametrize(("first_range", "second_range"), [
+    ((0, 9), (3, 6)),  # 整体包含独立分点；对较短片段的覆盖率为100%。
+    ((3, 6), (0, 9)),  # 提交顺序不限制整体与分点的共存。
+    ((0, 5), (1, 6)),  # 不同的相邻分点组合也可合理重叠。
+])
+def test_distinct_overlapping_scopes_are_kept_with_difference_evidence(first_range, second_range):
+    rows = utterances(count=10)
+    first = topic(index=1, start=first_range[0], end=first_range[1])
+    second = topic(index=2, start=second_range[0], end=second_range[1])
+    second["coreViewpoint"] = "团队分工如何落实到成交的具体步骤"
+    second["overlapReason"] = "与D1的论述范围不同，本条解释分工落实的步骤，提供独立的操作价值"
+    checked = validate_topic_payload(
+        topic_payload([first, second], rows), rows,
+        batch_id="b1", fingerprint=source_fingerprint(rows))
+    assert len(checked) == 2
+    assert checked[1]["overlapReason"] == second["overlapReason"]
+
+
+def test_overlapping_scopes_require_difference_evidence():
+    rows = utterances(count=10)
+    first = topic(index=1, start=0, end=9)
+    second = topic(index=2, start=3, end=6)
+    second["coreViewpoint"] = "团队分工如何落实到成交的具体步骤"
+    with pytest.raises(TopicProposalError, match="overlapReason"):
+        validate_topic_payload(
+            topic_payload([first, second], rows), rows,
+            batch_id="b1", fingerprint=source_fingerprint(rows))
+
+
+def test_overlap_reason_cannot_bypass_duplicate_range_or_same_viewpoint():
+    rows = utterances(count=10)
+    first = topic(index=1, start=0, end=5)
+    second = topic(index=2, start=0, end=5)
+    second["coreViewpoint"] = "团队分工如何落实到成交的具体步骤"
+    second["overlapReason"] = "声称有差异也不能让完全相同的范围重复进入候选"
+    with pytest.raises(TopicProposalError, match="范围完全重复"):
+        validate_topic_payload(
+            topic_payload([first, second], rows), rows,
+            batch_id="b1", fingerprint=source_fingerprint(rows))
+
+    second["startUtteranceIndex"] = 1
+    second["hook"] = None
+    second["coreViewpoint"] = first["coreViewpoint"] + "！"
+    with pytest.raises(TopicProposalError, match="核心观点相同"):
+        validate_topic_payload(
+            topic_payload([first, second], rows), rows,
+            batch_id="b1", fingerprint=source_fingerprint(rows))
 
 
 def candidate():
@@ -364,7 +426,8 @@ def test_title_agent_rewrites_publish_terms_before_length_validation():
     assert checked[0]["shortTitle"] == "Xuan学方法"
 
 
-def test_two_agent_file_flow_only_builds_feishu_rows_after_title(tmp_path, monkeypatch):
+@pytest.mark.parametrize("legacy_target", [None, 30])
+def test_two_agent_file_flow_only_builds_feishu_rows_after_title(tmp_path, monkeypatch, legacy_target):
     directory = tmp_path / "b1"
     directory.mkdir()
     source_rows = utterances()
@@ -405,9 +468,22 @@ def test_two_agent_file_flow_only_builds_feishu_rows_after_title(tmp_path, monke
     monkeypatch.setattr(title_module, "record_job_policy_report",
                         lambda *_args, **_kwargs: {})
 
-    task = topic_module.prepare_task("b1", target_count=1)
+    task = topic_module.prepare_task("b1", target_count=legacy_target)
+    assert "targetCount" not in task
+    assert "targetCount" not in task["policy"]
+    assert "targetCount" not in json.loads(
+        (directory / topic_module.PROPOSALS_JSON).read_text(encoding="utf-8"))
+    assert "整体" in "".join(task["policy"]["semanticCompleteness"])
+    assert state["artifacts"]["topicCountPolicy"] == "semantic_completeness"
     proposal_path = directory / topic_module.PROPOSALS_JSON
     proposals = json.loads(proposal_path.read_text(encoding="utf-8"))
+    proposals["noCandidatesReason"] = "本场只有依赖前文的零散回答，没有可独立理解的片段"
+    proposal_path.write_text(
+        json.dumps(proposals, ensure_ascii=False), encoding="utf-8")
+    with pytest.raises(SystemExit, match="未发现合格选题.*本场只有"):
+        topic_module.apply_proposals("b1")
+    assert state["stage"] == "corrected"
+    assert not (directory / topic_module.CANDIDATES_JSON).exists()
     proposals["proposals"] = [topic()]
     proposal_path.write_text(
         json.dumps(proposals, ensure_ascii=False), encoding="utf-8")
@@ -446,6 +522,7 @@ def test_two_agent_file_flow_only_builds_feishu_rows_after_title(tmp_path, monke
         "私域成交的真正关键\n"
         "#陈安逸 #星图深处 #疗愈商业 #私域经营 #团队管理")
     assert plan[0]["titleAudit"]["formulaId"] == 7
+    assert "overlapReason" in plan[0]["selectionAudit"]
     assert rows[0]["title"] == "D1｜私域成交的真正关键"
     assert rows[0]["shortTitle"] == "私域成交关键"
     assert rows[0]["videoDescription"] == plan[0]["videoDescription"]
