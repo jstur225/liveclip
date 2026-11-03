@@ -19,7 +19,7 @@ from .core.utils import ms_to_clock, read_json, write_json
 from .isolated_agent import IsolatedAgentError, fingerprint, run_task
 from .isolated_topics import POLICY, run as generate, source_rows
 from .topic_review import load_report, locked_highlight, run as review
-from .review_presentation import presentation
+from .review_presentation import presentation, brief_rejection_reason
 from .title_agent import (FORMULA_LIBRARY, formula_library_fingerprint,
                           TitleProposalError, validate_title_payload, build_publish_tags)
 from .topic_agent import source_fingerprint
@@ -153,7 +153,9 @@ def execute_batch(batch_id: str, *, publish=False, execute=run_task) -> dict:
             "materialType": manifest.get("orchestration", {}).get("origin", {}).get("materialType", ""),
             "highlightContent": locked_highlight(candidate, utterances),
             "status": "选中" if yes else "弃选", "productionProgress": "待真人剪辑审字幕" if yes else "未选中·不制作",
-            "progressNote": f"AI结论：{'要' if yes else '不要'}；本轮仅选题审核，未启动制作。",
+            "progressNote": (f"AI结论：{'要' if yes else '不要'}"
+                + (f"；原因：{brief_rejection_reason(item)}" if not yes else "")
+                + "；本轮仅选题审核，未启动制作。"),
             **presentation(item, report, utterances)})
         rows[-1]["aiReviewOpinion"] = f"结论：{'要' if yes else '不要'}\n" + rows[-1]["aiReviewOpinion"]
     write_json(directory / "feishu-rows.json", {"batchId": batch_id, "rows": rows})

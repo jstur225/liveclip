@@ -1,6 +1,8 @@
 """Human-readable Feishu projection of the audited model decisions."""
 from __future__ import annotations
 
+import re
+
 from .core.utils import ms_to_clock
 from .source_display import source_from_manifest
 
@@ -25,6 +27,40 @@ def verdict_label(item: dict) -> str:
     if item["decision"] == "pass":
         return "修复后通过" if item.get("repairHistory") else "通过"
     return {"reject": "淘汰", "needs_human": "需人工判断"}[item["decision"]]
+
+
+def brief_rejection_reason(item: dict) -> str:
+    """Summarize actual gate blockers, never a model summary that may say '要'."""
+    review = item["review"]
+    structural = []
+    if not review["complete"]:
+        structural.append("内容未独立讲完整")
+    if not review["faithful"]:
+        structural.append("关键原意无法确认")
+    parts = ["、".join(structural)] if structural else []
+    for key in ("opening", "sustained", "payoff", "accountFit", "audience"):
+        dimension = review["dimensions"][key]
+        if dimension["level"] not in {"weak", "unknown"}:
+            continue
+        reason = str(dimension["reason"]).strip()
+        # Weak dimensions often describe a strength first, followed by the
+        # actual obstacle. Preserve the negative clause rather than the praise.
+        reason = re.split(r"但是|不过|然而|但", reason)[-1]
+        reason = re.split(r"[。；;\n]", reason)[0].strip(" ，,：:")
+        if len(reason) > 38:
+            clauses = reason.split("，")
+            short = clauses[0]
+            for clause in clauses[1:]:
+                if len(short) + len(clause) + 1 > 38:
+                    break
+                short += "，" + clause
+            reason = short if len(short) <= 38 else short[:37] + "…"
+        parts.append(f"{LABELS[key]}：{reason}")
+        if len(parts) >= 2:
+            break
+    if not parts:
+        parts.append("关键指代或必要上下文无法确认")
+    return "；".join(parts)
 
 
 def presentation(item: dict, report: dict, utterances: list) -> dict:
@@ -103,7 +139,8 @@ def exception_rows(manifest: dict, report: dict, utterances: list) -> list:
             "materialType": ((manifest.get("orchestration") or {}).get("origin") or {}).get("materialType", ""),
             "status": "待选" if uncertain else "弃选",
             "productionProgress": "需人工处理" if uncertain else "未选中·不制作",
-            "progressNote": "AI审核需人工判断，未纳入本轮制作" if uncertain else "AI审核淘汰，未纳入本轮制作",
+            "progressNote": "AI审核需人工判断，未纳入本轮制作" if uncertain else
+                f"AI结论：不要；原因：{brief_rejection_reason(item)}；未纳入本轮制作。",
             **presentation(item, report, utterances),
         })
     return rows
