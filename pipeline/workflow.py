@@ -35,6 +35,7 @@ MATERIAL_TYPES = ("现场素材", "口播素材", "直播素材")
 STATE_LABELS = {
     "ingested": "素材已登记", "transcribing": "转录中", "correcting": "纠错中",
     "selecting_topics": "选题中", "writing_titles": "标题生成中",
+    "reviewing_topics": "独立审核选题中",
     "pushing_feishu": "推送飞书中", "selecting_highlights": "高光审核中",
     "waiting_topic_review": "等待老师选题",
     "waiting_subtitle_edit": "等待真人剪辑精修字幕",
@@ -353,6 +354,9 @@ def ingest(source: str, origin: str = "", ip_id: str = "") -> dict:
     from .xingzuo_cover import POLICY
     cover_policy = {**POLICY, "enabled": bool(ip_profile["coverEnabled"])}
     _save(batch_id, orchestration, cover_pipeline=cover_policy)
+    if os.environ.get("LIVECLIP_ISOLATED_TOPICS_ENABLED", "false").strip().lower() == "true":
+        from .isolated_topics import POLICY as isolated_policy
+        update_manifest(batch_id, isolated_topics=dict(isolated_policy))
     return _result(
         "command", batch_id, "transcribing", "ingest",
         f"{ip_profile['name']}素材已登记，批次 {batch_id}，开始执行转录。",
@@ -493,19 +497,50 @@ def next_action(batch_id: str) -> dict:
                 "correction-audit-task.md", "correction-audit-proposals.json")
             return _set_action(batch_id, orchestration, "correcting", action)
         if stage in {"corrected", "sanitized"}:
+            from .isolated_topics import enabled as isolated_enabled
+            if isolated_enabled(manifest):
+                action = _command(batch_id, "selecting_topics", "isolated_topics", [
+                    sys.executable, "-m", "pipeline.isolated_topics", "run", "--job", batch_id])
+                return _set_action(batch_id, orchestration, "selecting_topics", action)
             action = _agent(batch_id, "selecting_topics", "topics", "pipeline.topic_agent",
                             "topic-task.md", "topic-proposals.json")
             return _set_action(batch_id, orchestration, "selecting_topics", action)
         if stage == "topic_candidates":
+            from .isolated_topics import enabled as isolated_enabled
+            if isolated_enabled(manifest):
+                from .topic_review import REPORT_JSON, load_report
+                if not (directory / REPORT_JSON).exists():
+                    action = _command(batch_id, "reviewing_topics", "topic_review", [
+                        sys.executable, "-m", "pipeline.topic_review", "run", "--job", batch_id])
+                    return _set_action(batch_id, orchestration, "reviewing_topics", action)
+                report = load_report(batch_id)
+                if not report["approvedCandidates"]:
+                    return _result("wait_human", batch_id, "reviewing_topics", "topic_review_exception",
+                        "独立审核没有可自动制作的选题，请查看 topic-review-report.json；未自动放行。",
+                        waitingFor="controller", reportFile=str(directory / REPORT_JSON))
             action = _agent(batch_id, "writing_titles", "titles", "pipeline.title_agent",
                             "title-task.md", "title-proposals.json")
             return _set_action(batch_id, orchestration, "writing_titles", action)
         if stage == "planned":
+            from .isolated_topics import enabled as isolated_enabled
+            if isolated_enabled(manifest):
+                from .topic_review import require_plan_review
+                require_plan_review(batch_id)
             action = _command(batch_id, "pushing_feishu", "push_feishu", [
                 sys.executable, "-m", "pipeline.feishu_sync", "push", "--job", batch_id])
             return _set_action(batch_id, orchestration, "pushing_feishu", action)
         active_retest = (orchestration.get("retest") or {}).get("active")
+        from .isolated_topics import enabled as isolated_enabled
         if (stage == "awaiting_selection" and not active_retest
+                and isolated_enabled(manifest) and not orchestration.get("selectedIndexes")):
+            from .topic_review import require_plan_review
+            require_plan_review(batch_id)
+            action = _command(batch_id, "waiting_topic_review", "auto_selection", [
+                sys.executable, "-m", "pipeline.workflow", "signal", "--job", batch_id,
+                "--event", "selection_done", "--event-id", "isolated-review-auto-selection", "--json"])
+            return _set_action(batch_id, orchestration, "waiting_topic_review", action)
+        if (stage == "awaiting_selection" and not active_retest
+                and not isolated_enabled(manifest)
                 and not (directory / "highlight-selection-audit.json").exists()):
             action = _agent(batch_id, "selecting_highlights", "highlights",
                             "pipeline.highlight_agent", "highlight-task.md",
@@ -523,9 +558,15 @@ def next_action(batch_id: str) -> dict:
                                       "reconcile", "--job", batch_id, "--json"]})
         if stage in {"awaiting_selection", "selected"}:
             if orchestration.get("state") == "waiting_subtitle_edit":
+                review_note = ""
+                if isolated_enabled(manifest) and not active_retest:
+                    from .topic_review import load_report
+                    counts = load_report(batch_id)["counts"]
+                    review_note = (f" AI审核：通过{counts['pass']}条、淘汰{counts['reject']}条、"
+                                   f"留待人工判断{counts['needs_human']}条；异常项已留档，未进入本轮制作。")
                 return _result(
                     "wait_human", batch_id, "waiting_subtitle_edit", "subtitle_edit",
-                    f"批次 {batch_id} 已冻结 {len(orchestration['selectedIndexes'])} 条选题，等待真人剪辑精修字幕。",
+                    f"批次 {batch_id} 已冻结 {len(orchestration['selectedIndexes'])} 条选题，等待真人剪辑精修字幕。" + review_note,
                     waitingFor="human_editor",
                     syncCommand={"argv": [sys.executable, "-m", "pipeline.workflow",
                                           "reconcile", "--job", batch_id, "--json"]})

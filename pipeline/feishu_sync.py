@@ -490,7 +490,11 @@ def _delete_batch_records(batch_id: str) -> int:
 
 
 def cmd_push(batch_id: str, replace: bool = False) -> int:
-    require_stage(batch_id, "planned")
+    manifest = require_stage(batch_id, "planned")
+    from .isolated_topics import enabled as isolated_enabled
+    if isolated_enabled(manifest or {}):
+        from .topic_review import require_plan_review
+        require_plan_review(batch_id)
     d = job_dir(batch_id)
     from .publish_text_policy import (
         PublishTextPolicyError,

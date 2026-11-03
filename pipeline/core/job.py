@@ -143,7 +143,7 @@ def read_manifest(batch_id: str) -> dict:
 
 def update_manifest(batch_id: str, *, stage=None, status=None, error=_UNSET,
                     artifacts=None, orchestration=None,
-                    cover_pipeline=_UNSET) -> dict:
+                    cover_pipeline=_UNSET, isolated_topics=_UNSET) -> dict:
     manifest = read_manifest(batch_id)
     if stage is not None:
         manifest["stage"] = stage
@@ -157,6 +157,8 @@ def update_manifest(batch_id: str, *, stage=None, status=None, error=_UNSET,
         manifest["orchestration"] = copy.deepcopy(orchestration)
     if cover_pipeline is not _UNSET:
         manifest["coverPipeline"] = copy.deepcopy(cover_pipeline)
+    if isolated_topics is not _UNSET:
+        manifest["isolatedTopics"] = copy.deepcopy(isolated_topics)
     write_json(job_dir(batch_id) / "manifest.json", manifest)
     return manifest
 

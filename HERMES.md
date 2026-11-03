@@ -129,6 +129,12 @@ writeback。没有有效封面契约或批次级 `enabled` 不为 `true` 的历�
 
 ## 五类动作怎么执行
 
+### 独立选题开发模式
+
+manifest 带 `isolatedTopics={version:1,enabled:true}` 的批次使用 `pipeline.isolated_topics run` 和 `pipeline.topic_review run` 两个普通 `command` 动作。必须原样执行返回命令；命令内部创建独立无工具会话，不得由群主会话代填结果或自行编写审计收据。审核自动触发，一条一个会话，最多一次修复后新会话复审，不需要老师再发送“开始审核”。
+
+该模式只推送审核通过项，并自动发出 `selection_done` 冻结制作集合，直接到原有真人字幕精修节点；不要插入“待老师选题”人工等待，也不要运行会改变已审核开头的旧高光任务。没有通过项时停止并给出报告；异常项保存在报告中，不得自行猜测通过。默认未启用，只有新登记且明确带契约的批次生效。配置、上下文预算和验证见 `docs/ISOLATED_TOPIC_PIPELINE.md`。
+
 - `command`：按 `command.argv` 原样执行。退出码为 0 后运行 `postSuccessCommand`（如有），再调用 `next`。
 - `agent_task`：普通任务先运行 `prepareCommand`（任务文件不存在时），完整阅读 `taskFile`，只填写 `proposalFile`，再依次运行 `dryRunCommand`、`applyCommand` 和 `postSuccessCommand`。`taskKind=cover_planning` 也按此标准流程执行，并先完整读取动作中声明的 Skill 与参考文件。`taskKind=cover_production` 是生产特例：完整读取不可变任务和同一 Skill，使用 `runnerCommand` 生成或恢复图片，亲自查看每张成图，再用运行脚本的 `record-qa` 记录通过或带完整修改理由的重试。前两次视觉失败必须修改完整提示词后再生成；第 3 次仍只有视觉问题时记录警告并接受。文件损坏、比例错误、缺产物或哈希不一致属于技术失败，不能强制接受。全部记录完成后运行 `finalizeCommand` 和 `postSuccessCommand`，再调用 `next`。
 - `wait_human`：如有 `syncCommand` 先执行一次，再停止循环，按 `waitingFor` 等待老师、真人剪辑或总控的新群命令。
@@ -137,7 +143,7 @@ writeback。没有有效封面契约或批次级 `enabled` 不为 `true` 的历�
 
 动作 JSON 的 `schemaVersion` 当前为 `1`。未知版本、未知动作或缺少必需字段都按异常处理，不能猜。
 
-`agent_task` 是任务文件交接，不是创建新会话的命令。当前控制器不验证生成者与复核者是否使用不同会话，80句阅读窗口也不代表独立子 Agent；不得仅凭“独立复核”的角色名称宣称上下文已隔离。现状与后续审核所需约束见 `docs/AGENT_CONTEXT_DESIGN.md`，其中标注未接入的设计不能冒充当前运行能力。
+`agent_task` 是任务文件交接，不是创建新会话的命令。旧流程不验证生成者与复核者是否使用不同会话，80句阅读窗口也不代表独立子 Agent；不得仅凭“独立复核”的角色名称宣称上下文已隔离。独立选题开发模式通过专用 `command` 和会话收据验证；其余现状与范围见 `docs/AGENT_CONTEXT_DESIGN.md`。
 
 `step=speech_activity` 仍属于普通 `command`：它使用 FSMN-VAD 判断人声、用波形聚合短杂音打断的同一停顿并精修边界，只把得到双重证据且聚合后连续超过1秒的无语音区间加入删除计划，并明确打印“未执行渲染”。正式渲染不能用批准字幕的整个 ASR 时间框豁免静音，只保护 VAD 已确认的人声小岛及前后150ms；动作停顿剩余片段严格超过1秒仍删除，并校验 `noSpeechReconciliation` 时长守恒。人工删字边界、拼接接缝、短残留画面和字幕字符完整性继续独立复检；句首删重复词时会在后一次正确表达前保留最多150ms低能量自然前摇，但不会恢复人工删除的有声内容。Hermes 只负责执行和转发失败；不得编辑检测产物、接缝审计、阈值或素材指纹。
 

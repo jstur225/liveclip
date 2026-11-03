@@ -220,6 +220,12 @@ def prepare_task(batch_id: str) -> dict:
     if candidate_payload.get("sourceFingerprint") != source_fp:
         raise SystemExit("选题候选与当前纠错字幕指纹不一致")
     candidates = candidate_payload.get("candidates") or []
+    from .isolated_topics import enabled as isolated_enabled
+    if isolated_enabled(manifest):
+        from .topic_review import load_report
+        candidates = load_report(batch_id)["approvedCandidates"]
+        if not candidates:
+            raise SystemExit("没有独立审核通过的选题，不能生成标题")
     if not candidates:
         raise SystemExit("topic-candidates.json 没有候选")
     formula_fp = formula_library_fingerprint()
@@ -393,6 +399,12 @@ def apply_proposals(batch_id: str, proposals_path: str | None = None,
     if candidate_payload.get("sourceFingerprint") != source_fp:
         raise SystemExit("选题候选对应的字幕版本已变化，请重新执行 topic_agent prepare/apply")
     candidates = candidate_payload.get("candidates") or []
+    from .isolated_topics import enabled as isolated_enabled
+    if isolated_enabled(manifest):
+        from .topic_review import load_report
+        candidates = load_report(batch_id)["approvedCandidates"]
+        if not candidates:
+            raise SystemExit("没有独立审核通过的选题，不能应用标题")
     formula_fp = formula_library_fingerprint()
     publish_lexicon = load_publish_lexicon()
     payload = read_json(proposals_path or str(directory / PROPOSALS_JSON))
@@ -431,6 +443,14 @@ def apply_proposals(batch_id: str, proposals_path: str | None = None,
     rows = build_feishu_rows(
         plan, utterances, manifest.get("sourcePath", ""),
         material_type, default_accounts=profile["accounts"])
+    if isolated_enabled(manifest):
+        from .topic_review import locked_highlight
+        plan_by_index = {item["index"]: item for item in plan}
+        for row in rows:
+            row["status"] = "选中"
+            row["productionProgress"] = "待真人剪辑审字幕"
+            row["progressNote"] = "独立AI审核通过，等待真人精修字幕"
+            row["highlightContent"] = locked_highlight(plan_by_index[row["index"]], utterances)
     write_json(directory / PLAN_JSON, plan)
     write_json(directory / FEISHU_ROWS_JSON, {"batchId": batch_id, "rows": rows})
     _write_final_review(batch_id, plan, utterances)
