@@ -445,8 +445,12 @@ def apply_proposals(batch_id: str, proposals_path: str | None = None,
         material_type, default_accounts=profile["accounts"])
     if isolated_enabled(manifest):
         from .topic_review import locked_highlight
+        from .review_presentation import presentation
+        review_report = load_report(batch_id)
+        decisions = {item["topicIndex"]: item for item in review_report["items"]}
         plan_by_index = {item["index"]: item for item in plan}
         for row in rows:
+            row.update(presentation(decisions[row["index"]], review_report, utterances))
             row["status"] = "选中"
             row["productionProgress"] = "待真人剪辑审字幕"
             row["progressNote"] = "独立AI审核通过，等待真人精修字幕"

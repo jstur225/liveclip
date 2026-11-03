@@ -11,6 +11,8 @@ import pipeline.topic_agent as topics
 import pipeline.topic_review as review
 import pipeline.title_agent as titles
 import pipeline.workflow as workflow
+import pipeline.feishu_sync as feishu
+from pipeline.review_presentation import REVIEW_FIELDS, ROW_FIELDS, presentation
 from pipeline.correction_lexicon import build_snapshot
 from pipeline.core.utils import read_json, write_json
 
@@ -40,10 +42,16 @@ def receipt(session, result):
 
 
 def judgment(material, **overrides):
+    if "body" not in material:
+        row = material["opening"][0]
+        return {"level": "medium", "reason": "相关团队管理者能立即识别执行责任问题",
+                "perceivedTopic": "怎样明确团队执行责任", "expectedValue": "获得团队分工的办法",
+                "evidence": [{"index": row["index"], "quote": "团队分工"}]}
     row = material["body"][0]
     evidence = [{"index": row["index"], "quote": "团队分工"}]
     result = {"complete": True, "faithful": True, "needsHuman": False, "repairable": False,
         "summary": "目标受众能独立理解且获得执行办法", "evidence": evidence,
+        "completenessReason": "对象明确，独立分点给出执行办法和收束，不依赖被省略的前提",
         "dimensions": {name: {"level": "medium", "reason": "目标受众能据此明确团队执行责任",
                                "evidence": evidence} for name in review.DIMENSIONS}}
     result.update(overrides)
@@ -56,6 +64,7 @@ def batch(tmp_path, monkeypatch):
     monkeypatch.setattr(jobs, "SOURCE_MANIFEST", tmp_path / "sources.json")
     monkeypatch.setattr(config, "FEISHU_TABLE_ID", "tbl_offline_test")
     monkeypatch.setattr(config, "FEISHU_CHEN_ANYI_TABLE_ID", "tbl_offline_test")
+    monkeypatch.setattr(config, "FEISHU_BASE_TOKEN", "base_offline_test")
     monkeypatch.setattr(workflow, "feishu_configured", lambda: False)
     monkeypatch.setattr(workflow, "_validate_transcription_duration", lambda *_: None)
     media = tmp_path / "source.mp4"
@@ -90,6 +99,18 @@ def test_budget_cannot_silently_cut_whole_story():
         producer.source_windows(source(160), max_bytes=2000)
 
 
+def test_long_first_sentence_does_not_leak_later_words_into_opening_judgment():
+    rows = source()
+    text = "团队分工出现拖延时先别急着责怪员工后面才给出秘密答案"
+    rows[0].update({"text": text, "end_time": 12000,
+        "words": [{"text": char, "start_time": 12000 * i // len(text),
+                   "end_time": 12000 * (i + 1) // len(text)} for i, char in enumerate(text)]})
+    material = review.blind_material(candidate(), rows)
+    assert "秘密答案" not in material["opening"][0]["text"]
+    assert rows[0]["text"].startswith(material["opening"][0]["text"])
+    assert material["opening"][0]["endTime"] == 5000
+
+
 def test_generated_review_is_blind_and_automatically_scheduled(batch):
     batch_id, directory = batch
     assert workflow.next_action(batch_id)["step"] == "isolated_topics"
@@ -103,10 +124,11 @@ def test_generated_review_is_blind_and_automatically_scheduled(batch):
         assert "completenessReason" not in json.dumps(material)
         assert "selectionReason" not in json.dumps(material)
         assert "coreViewpoint" not in material
-        return receipt("reviewer-1", judgment(material))
+        return receipt("session-" + task_id, judgment(material))
 
     report = review.run(batch_id, execute=execute)
-    assert len(inputs) == 1
+    assert len(inputs) == 2
+    assert "body" not in inputs[0] and "context" not in inputs[0]
     assert report["counts"] == {"pass": 1, "reject": 0, "needs_human": 0}
     assert workflow.next_action(batch_id)["step"] == "titles"
     assert review.load_report(batch_id)["approvedCandidates"][0]["topicIndex"] == 1
@@ -125,11 +147,15 @@ def test_unknown_core_dimension_is_not_automatically_passed(batch):
 
     def execute(_, task, prompt, material):
         result = judgment(material)
-        result["dimensions"]["opening"] = {"level": "unknown", "reason": "实际开头指代不清", "evidence": []}
-        return receipt("reviewer-1", result)
+        if "body" not in material:
+            result.update({"level": "unknown", "reason": "实际开头指代不清", "evidence": []})
+        return receipt("session-" + task, result)
 
     report = review.run(batch[0], execute=execute)
     assert report["counts"]["needs_human"] == 1
+    action = workflow.next_action(batch[0])
+    assert action["step"] == "review_exceptions"
+    assert feishu.cmd_review_exceptions(batch[0]) == 0
     action = workflow.next_action(batch[0])
     assert action["action"] == "wait_human" and action["step"] == "topic_review_exception"
     with pytest.raises(SystemExit, match="没有独立审核通过"):
@@ -143,11 +169,42 @@ def test_fabricated_evidence_is_rejected(batch):
 
     def execute(_, task, prompt, material):
         result = judgment(material)
-        result["dimensions"]["payoff"]["evidence"] = [{"index": 0, "quote": "原文没有这句话"}]
-        return receipt("reviewer-1", result)
+        if "body" in material:
+            result["dimensions"]["payoff"]["evidence"] = [{"index": 0, "quote": "原文没有这句话"}]
+        return receipt("session-" + task, result)
 
     with pytest.raises(transport.IsolatedAgentError, match="原文连续引语"):
         review.run(batch[0], execute=execute)
+
+
+def test_body_cannot_upgrade_weak_opening_or_predict_interaction(batch):
+    generate(batch)
+
+    def execute(_, task, prompt, material):
+        result = judgment(material)
+        if "body" not in material:
+            result.update({"level": "weak", "reason": "开头没有显露观众的继续理由"})
+        return receipt("session-" + task, result)
+
+    report = review.run(batch[0], execute=execute)
+    result = report["items"][0]["review"]
+    assert report["items"][0]["decision"] == "reject"
+    assert result["dimensions"]["opening"]["level"] == "weak"
+    assert all(result["dimensions"][name]["level"] == "unknown" for name in review.INTERACTIONS)
+
+
+def test_interaction_and_commercial_unknowns_do_not_require_every_metric_to_be_strong(batch):
+    generate(batch)
+
+    def execute(_, task, prompt, material):
+        result = judgment(material)
+        if "body" in material:
+            for name in (*review.INTERACTIONS, "commercialValue"):
+                result["dimensions"][name] = {"level": "unknown", "reason": "没有足够信息预测此项", "evidence": []}
+        return receipt("session-" + task, result)
+
+    report = review.run(batch[0], execute=execute)
+    assert report["counts"]["pass"] == 1
 
 
 def test_repair_and_rereview_use_new_sessions_and_stop_after_one_round(batch):
@@ -158,20 +215,26 @@ def test_repair_and_rereview_use_new_sessions_and_stop_after_one_round(batch):
         calls.append(task)
         if task.startswith("repair-"):
             return receipt("repairer-1", {"proposals": [candidate(end=4)]})
+        if "body" not in material:
+            return receipt("session-" + task, judgment(material))
         if task.startswith("rereview-"):
             return receipt("reviewer-2", judgment(material))
         return receipt("reviewer-1", judgment(material, complete=False, repairable=True,
             repairInstruction="把连续的下一句结论纳入片段"))
 
     report = review.run(batch[0], execute=execute)
-    assert calls == ["review-0001", "repair-0001", "rereview-0001"]
+    assert calls == ["open-0001", "review-0001", "repair-0001", "reopen-0001", "rereview-0001"]
     assert report["approvedCandidates"][0]["endUtteranceIndex"] == 4
-    assert report["items"][0]["sessionIds"] == ["reviewer-1", "repairer-1", "reviewer-2"]
+    assert len(report["items"][0]["sessionIds"]) == 5
+    rendered = presentation(report["items"][0], report, source())
+    assert rendered["aiReviewVerdict"] == "修复后通过"
+    assert "把连续的下一句结论纳入片段" in rendered["aiReviewOpinion"]
+    assert "[00:00:00] 团队分工" in rendered["aiReviewOpinion"]
 
 
 def test_input_change_invalidates_review(batch):
     generate(batch)
-    review.run(batch[0], execute=lambda _, task, prompt, material: receipt("reviewer-1", judgment(material)))
+    review.run(batch[0], execute=lambda _, task, prompt, material: receipt("session-" + task, judgment(material)))
     path = batch[1] / topics.CANDIDATES_JSON
     payload = read_json(path)
     payload["candidates"][0]["endUtteranceIndex"] = 4
@@ -196,12 +259,13 @@ def test_one_hundred_candidates_are_reviewed_in_bounded_independent_tasks(batch)
 
     def execute(_, task_id, prompt, material):
         calls.append(task_id)
-        assert len(material["body"]) == 4
-        assert len(material["context"]) <= 6
+        if "body" in material:
+            assert len(material["body"]) == 4
+            assert len(material["context"]) <= 6
         return receipt("session-" + task_id, judgment(material))
 
     report = review.run(batch_id, execute=execute)
-    assert len(calls) == len(set(calls)) == 100
+    assert len(calls) == len(set(calls)) == 200
     assert report["counts"]["pass"] == 100
     assert len(review.load_report(batch_id)["approvedCandidates"]) == 100
 
@@ -222,7 +286,7 @@ def test_interrupted_review_does_not_advance_or_create_partial_pass_report(batch
 def test_reviewed_plan_push_and_freeze_need_no_human_selection(batch, monkeypatch):
     batch_id, directory = batch
     generate(batch)
-    review.run(batch_id, execute=lambda _, task, prompt, material: receipt("reviewer-1", judgment(material)))
+    review.run(batch_id, execute=lambda _, task, prompt, material: receipt("session-" + task, judgment(material)))
     lexicon = build_snapshot([], fetched_at="test")
     monkeypatch.setattr(titles, "load_publish_lexicon", lambda: lexicon)
     monkeypatch.setattr(titles, "record_job_policy_report", lambda *_, **__: {})
@@ -236,6 +300,10 @@ def test_reviewed_plan_push_and_freeze_need_no_human_selection(batch, monkeypatc
     assert workflow.next_action(batch_id)["step"] == "push_feishu"
     rows = read_json(directory / "feishu-rows.json")["rows"]
     assert rows[0]["status"] == "选中"
+    assert rows[0]["aiReviewVerdict"] == "通过"
+    fields = feishu._record_fields(rows[0], batch_id)
+    assert all(label in fields for label in ROW_FIELDS.values())
+    assert "依据：" in fields["AI审核意见"]
     jobs.update_manifest(batch_id, stage="awaiting_selection")
     action = workflow.next_action(batch_id)
     assert action["action"] == "command" and action["step"] == "auto_selection"
@@ -270,6 +338,94 @@ def test_only_new_ingest_snapshots_enabled_policy(tmp_path, monkeypatch):
     media.write_bytes(b"source")
     result = workflow.ingest(str(media))
     assert producer.enabled(jobs.read_manifest(result["batchId"]))
+
+
+def test_review_schema_is_additive_and_idempotent(monkeypatch):
+    remote = [{"field_name": "人工状态", "type": 3}]
+    writes = []
+
+    def api(method, path, body=None):
+        if method == "GET":
+            return {"items": list(remote)}
+        assert method == "POST" and path.endswith("/fields")
+        writes.append(body)
+        remote.append(body)
+        return body
+
+    monkeypatch.setattr(feishu, "_api", api)
+    assert len(feishu.ensure_ai_review_fields("base", "table")) == 2
+    assert len(writes) == 2
+    assert feishu.ensure_ai_review_fields("base", "table") == []
+    assert len(writes) == 2
+    remote[-1] = {"field_name": "AI审核意见", "type": 2}
+    with pytest.raises(feishu.FeishuError, match="字段类型不符"):
+        feishu.ensure_ai_review_fields("base", "table")
+    assert len(writes) == 2
+
+
+def test_nonproduction_reviews_are_visible_and_retry_preserves_human_text(batch, monkeypatch):
+    generate(batch)
+
+    def execute(_, task, prompt, material):
+        result = judgment(material)
+        if "body" in material:
+            result.update({"needsHuman": True, "summary": "这段需要人工确认被省略的前提"})
+        return receipt("session-" + task, result)
+
+    review.run(batch[0], execute=execute)
+    monkeypatch.setattr(config, "feishu_configured", lambda: True)
+    remote = {}
+    write_calls = []
+
+    def api(method, path, body=None):
+        if method == "GET" and "/fields" in path:
+            return {"items": REVIEW_FIELDS}
+        if method == "GET" and "/records" in path:
+            return {"items": [{"record_id": key, "fields": value} for key, value in remote.items()]}
+        write_calls.append((method, path, body))
+        if path.endswith("batch_create"):
+            for record in body["records"]:
+                remote[f"rec{len(remote) + 1}"] = dict(record["fields"])
+            return {}
+        if path.endswith("batch_update"):
+            for record in body["records"]:
+                assert set(record["fields"]) <= set(ROW_FIELDS.values())
+                remote[record["record_id"]].update(record["fields"])
+            return {}
+        raise AssertionError(path)
+
+    monkeypatch.setattr(feishu, "_api", api)
+    assert feishu.cmd_review_exceptions(batch[0]) == 0
+    assert remote["rec1"]["AI审核结论"] == "需人工判断"
+    assert remote["rec1"]["状态"] == "待选"
+    assert "前提" in remote["rec1"]["AI审核意见"]
+    assert "关注动机" in remote["rec1"]["AI审核意见"]
+    remote["rec1"]["标题"] = "老师修改的标题"
+    remote["rec1"]["内容"] = "老师修改的内容"
+    assert feishu.cmd_review_exceptions(batch[0]) == 0
+    assert len(remote) == 1
+    assert remote["rec1"]["标题"] == "老师修改的标题"
+    assert remote["rec1"]["内容"] == "老师修改的内容"
+
+
+def test_freeze_keeps_uncertain_review_visible_instead_of_discarding_it(monkeypatch):
+    before = [
+        {"index": 1, "recordId": "r1", "status": "选中", "aiReviewVerdict": "通过"},
+        {"index": 2, "recordId": "r2", "status": "待选", "aiReviewVerdict": "需人工判断"},
+    ]
+    after = [{**before[0], "productionProgress": "待真人剪辑审字幕"},
+             {**before[1], "productionProgress": "需人工处理"}]
+    reads, updates = [], []
+
+    def fetch(_):
+        reads.append(True)
+        return before if len(reads) == 1 else after
+
+    monkeypatch.setattr(feishu, "fetch_remote_rows", fetch)
+    monkeypatch.setattr(feishu, "batch_update_record_fields", lambda value: updates.extend(value))
+    assert feishu.freeze_selection("batch") == [1]
+    assert "状态" not in updates[1]["fields"]
+    assert updates[1]["fields"]["制作进度"] == "需人工处理"
 
 
 def test_task_rejects_oversize_input_before_starting_process(tmp_path):

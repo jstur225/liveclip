@@ -1,0 +1,104 @@
+"""Human-readable Feishu projection of the audited model decisions."""
+from __future__ import annotations
+
+from pathlib import Path
+
+from .core.utils import ms_to_clock
+
+REVIEW_FIELDS = [
+    {"field_name": "AI审核结论", "type": 3, "property": {"options": [
+        {"name": name} for name in ("通过", "修复后通过", "淘汰", "需人工判断")]}},
+    {"field_name": "AI审核意见", "type": 1},
+]
+ROW_FIELDS = {
+    "aiReviewVerdict": "AI审核结论", "aiReviewOpinion": "AI审核意见",
+}
+LABELS = {
+    "audience": "谁会关心", "opening": "开头停留", "sustained": "持续观看",
+    "payoff": "看完得到什么", "comments": "评论动机", "saves": "收藏动机",
+    "shares": "转发动机", "follows": "关注动机", "accountFit": "账号匹配",
+    "commercialValue": "潜在商业价值",
+}
+LEVEL_LABELS = {"strong": "强", "medium": "中", "weak": "弱", "unknown": "未知"}
+
+
+def verdict_label(item: dict) -> str:
+    if item["decision"] == "pass":
+        return "修复后通过" if item.get("repairHistory") else "通过"
+    return {"reject": "淘汰", "needs_human": "需人工判断"}[item["decision"]]
+
+
+def presentation(item: dict, report: dict, utterances: list) -> dict:
+    review = item["review"]
+    blockers = []
+    if not review["complete"]:
+        blockers.append("当前片段语义不完整")
+    if not review["faithful"]:
+        blockers.append("省略内容影响原意")
+    for key in ("audience", "opening", "sustained", "payoff", "accountFit"):
+        dimension = review["dimensions"][key]
+        if dimension["level"] in {"weak", "unknown"}:
+            blockers.append(f"{LABELS[key]}：{dimension['reason']}")
+    evidence, seen = [], set()
+    all_evidence = list(review["evidence"])
+    for value in review["dimensions"].values():
+        all_evidence.extend(value["evidence"])
+    for value in all_evidence:
+        key = (value["index"], value["quote"])
+        if key in seen:
+            continue
+        seen.add(key)
+        stamp = ms_to_clock(utterances[value["index"]]["start_time"], with_ms=False)
+        evidence.append(f"[{stamp}] {value['quote']}")
+    repairs = []
+    for number, step in enumerate(item.get("repairHistory") or [], 1):
+        def clock_range(bounds):
+            return (ms_to_clock(utterances[bounds[0]]["start_time"], with_ms=False) + "~"
+                    + ms_to_clock(utterances[bounds[1]]["end_time"], with_ms=False))
+        repairs.append(f"第{number}次：{step['instruction']}\n"
+                       f"范围：{clock_range(step['beforeRange'])} → {clock_range(step['afterRange'])}")
+    if repairs:
+        repairs.insert(0, "修复前：" + item["initialReview"]["summary"])
+        repairs.append("复审结果：" + verdict_label(item))
+    # One readable cell. Full per-dimension evidence remains in the structured report.
+    lines = ["原因：" + review["summary"],
+        f"完整性：{'完整' if review['complete'] else '不完整'}，"
+        f"{'保持原意' if review['faithful'] else '原意受影响'}；{review['completenessReason']}"]
+    if blockers:
+        lines.append("影响决定：" + "；".join(blockers))
+    main = ("audience", "opening", "sustained", "payoff", "accountFit")
+    lines.append("传播：" + "；".join(
+        f"{LABELS[key]}：{review['dimensions'][key]['reason']}" for key in main))
+    lines.append("互动倾向：" + "，".join(
+        f"{LABELS[key]}{LEVEL_LABELS[review['dimensions'][key]['level']]}"
+        for key in ("comments", "saves", "shares", "follows")))
+    lines.append("依据：" + "；".join(evidence[:3]))
+    if repairs:
+        lines.append("修复：" + "；".join(repairs))
+    return {"aiReviewVerdict": verdict_label(item), "aiReviewOpinion": "\n".join(lines)}
+
+
+def exception_rows(manifest: dict, report: dict, utterances: list) -> list:
+    rows = []
+    for item in report["items"]:
+        if item["decision"] == "pass":
+            continue
+        candidate = item["effectiveCandidate"]
+        start, end = candidate["startUtteranceIndex"], candidate["endUtteranceIndex"]
+        uncertain = item["decision"] == "needs_human"
+        rows.append({
+            "batchId": manifest["batchId"], "index": item["topicIndex"],
+            "title": f"D{item['topicIndex']}｜{candidate['coreViewpoint']}",
+            "coreViewpoint": candidate["coreViewpoint"], "account": candidate["account"],
+            "source": Path(manifest.get("sourcePath", "")).name,
+            "content": "\n".join(
+                f"[{ms_to_clock(row['start_time'], with_ms=False)}] {row['text']}"
+                for row in utterances[start:end + 1]),
+            "uRange": f"U{start:04d} - U{end:04d}",
+            "materialType": ((manifest.get("orchestration") or {}).get("origin") or {}).get("materialType", ""),
+            "status": "待选" if uncertain else "弃选",
+            "productionProgress": "需人工处理" if uncertain else "未选中·不制作",
+            "progressNote": "AI审核需人工判断，未纳入本轮制作" if uncertain else "AI审核淘汰，未纳入本轮制作",
+            **presentation(item, report, utterances),
+        })
+    return rows

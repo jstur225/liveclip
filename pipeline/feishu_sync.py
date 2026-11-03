@@ -38,6 +38,7 @@ from .ip_profiles import (all_ip_names, accounts_for_manifest,
                           selection_table_id_for_manifest)
 from .topics_local import (ACCOUNTS, HIGHLIGHT_PENDING_MARKER,
                            NO_HIGHLIGHT_MARKER)
+from .review_presentation import REVIEW_FIELDS, ROW_FIELDS
 
 API_ROOT = "https://open.feishu.cn/open-apis"
 TABLE_NAME = "选题表｜陈安逸老师"
@@ -89,6 +90,7 @@ FIELDS = [
          "视频渲染中", "视频已完成·封面暂停", "封面生成中", "结果回写中", "已完成",
          "未选中·不制作", "需人工处理")]}},
     {"field_name": "进度说明", "type": 1},
+    *REVIEW_FIELDS,
 ]
 COL_INDEX = "序号"
 COL_BATCH = "批次"
@@ -446,7 +448,7 @@ def _record_fields(row: dict, batch_id: str | None = None) -> dict:
     accounts = [a for a in (row.get("account") or []) if a in allowed_accounts]
     if profile.get("accountStrategy") == "fixed":
         accounts = [allowed_accounts[0]]
-    return {
+    fields = {
         COL_BATCH: row.get("batchId", ""),
         COL_IP: profile.get("name", "陈安逸老师"),
         COL_INDEX: int(row["index"]),
@@ -465,6 +467,120 @@ def _record_fields(row: dict, batch_id: str | None = None) -> dict:
         COL_PRODUCTION_PROGRESS: row.get("productionProgress", "待老师选题"),
         COL_PROGRESS_NOTE: row.get("progressNote", "选题已生成，等待高光审核和老师选题"),
     }
+    # Legacy rows must not clear AI columns or require a schema migration.
+    if row.get("aiReviewVerdict"):
+        fields.update({label: row[key] for key, label in ROW_FIELDS.items() if key in row})
+    return fields
+
+
+def ensure_ai_review_fields(base_token: str, table_id: str, *, apply: bool = True) -> list[str]:
+    """Add only missing review columns; refuse to alter existing field types/options."""
+    fields, page = {}, ""
+    while True:
+        path = f"/bitable/v1/apps/{base_token}/tables/{table_id}/fields?page_size=100"
+        if page:
+            from urllib.parse import quote
+            path += "&page_token=" + quote(page, safe="")
+        data = _api("GET", path)
+        fields.update({field["field_name"]: field for field in data.get("items", [])})
+        page = data.get("page_token", "")
+        if not data.get("has_more") or not page:
+            break
+    missing = []
+    for wanted in REVIEW_FIELDS:
+        existing = fields.get(wanted["field_name"])
+        if existing is None:
+            missing.append(wanted["field_name"])
+            continue
+        if existing.get("type") != wanted["type"]:
+            raise FeishuError(f"{wanted['field_name']} 已存在但字段类型不符；未更改任何已有类型")
+        wanted_options = {item["name"] for item in wanted.get("property", {}).get("options", [])}
+        actual_options = {item["name"] for item in (existing.get("property") or {}).get("options", [])}
+        if not wanted_options <= actual_options:
+            raise FeishuError(f"{wanted['field_name']} 已有选项不完整，请补齐后重试；未覆盖已有选项")
+    if apply:
+        for wanted in REVIEW_FIELDS:
+            if wanted["field_name"] in missing:
+                _api("POST", f"/bitable/v1/apps/{base_token}/tables/{table_id}/fields", wanted)
+    return missing
+
+
+def cmd_ai_review_schema(apply: bool = False) -> int:
+    from .ip_profiles import build_profile_snapshot
+    results = []
+    for ip in ("chen-anyi", "honglian", "feiyi"):
+        profile = build_profile_snapshot(ip)
+        target = profile["feishuTarget"]
+        added = ensure_ai_review_fields(target["baseToken"], target["selectionTableId"], apply=apply)
+        results.append({"ip": profile["name"], "applied": apply, "missingOrCreated": added})
+    print(json.dumps(results, ensure_ascii=False))
+    return 0
+
+
+REVIEW_EXCEPTION_AUDIT = "topic-review-feishu-audit.json"
+
+
+def review_exceptions_presented(batch_id: str, report: dict) -> bool:
+    if not any(item["decision"] != "pass" for item in report["items"]):
+        return True
+    path = job_dir(batch_id) / REVIEW_EXCEPTION_AUDIT
+    if not path.exists():
+        return False
+    from .config import feishu_configured
+    from .isolated_agent import fingerprint
+    audit = read_json(path)
+    return (audit.get("reportFingerprint") == fingerprint(report)
+            and audit.get("remote") is feishu_configured())
+
+
+def cmd_review_exceptions(batch_id: str) -> int:
+    """Publish non-production candidates, including an all-rejected batch, idempotently."""
+    from .config import feishu_configured
+    from .isolated_agent import fingerprint
+    from .review_presentation import exception_rows
+    from .topic_review import load_report
+    manifest = read_manifest(batch_id)
+    if manifest.get("stage") != "topic_candidates":
+        raise FeishuError("审核异常展示只能在标题与生产之前执行")
+    report = load_report(batch_id)
+    source = read_json(job_dir(batch_id) / "semantic-source.json")["result"]["utterances"]
+    rows = exception_rows(manifest, report, source)
+    write_json(job_dir(batch_id) / "topic-review-display-rows.json", {"batchId": batch_id, "rows": rows})
+    records = {}
+    if feishu_configured() and rows:
+        base_token, table_id, _ = _target(batch_id)
+        ensure_ai_review_fields(base_token, table_id)
+        existing = {}
+        for row in fetch_remote_rows(batch_id):
+            index = int(row["index"])
+            if index in existing:
+                raise FeishuError(f"D{index} 存在重复飞书记录，停止自动写入")
+            existing[index] = row
+        creates, updates = [], []
+        for row in rows:
+            previous = existing.get(row["index"])
+            if previous:
+                # Never replace an existing human title, body, status or account.
+                updates.append({"record_id": previous["recordId"],
+                    "fields": {label: row[key] for key, label in ROW_FIELDS.items()}})
+            else:
+                creates.append({"fields": _record_fields(row, batch_id)})
+        for start in range(0, len(creates), 200):
+            _api("POST", f"/bitable/v1/apps/{base_token}/tables/{table_id}/records/batch_create",
+                 {"records": creates[start:start + 200]})
+        if updates:
+            _batch_update_for_job(updates, batch_id)
+        after = {int(row["index"]): row for row in fetch_remote_rows(batch_id)}
+        for row in rows:
+            found = after.get(row["index"])
+            if not found or any(found.get(key) != row[key] for key in ROW_FIELDS):
+                raise FeishuError(f"D{row['index']} AI审核字段写后回读不一致")
+            records[str(row["index"])] = found["recordId"]
+    write_json(job_dir(batch_id) / REVIEW_EXCEPTION_AUDIT, {
+        "batchId": batch_id, "remote": feishu_configured(), "reportFingerprint": fingerprint(report),
+        "count": len(rows), "records": records})
+    print(f"[AI审核展示] 已保存 {len(rows)} 条非制作候选的结论与原因")
+    return 0
 
 
 def _delete_batch_records(batch_id: str) -> int:
@@ -495,6 +611,10 @@ def cmd_push(batch_id: str, replace: bool = False) -> int:
     if isolated_enabled(manifest or {}):
         from .topic_review import require_plan_review
         require_plan_review(batch_id)
+        from .config import feishu_configured
+        if feishu_configured():
+            base_token, table_id, _ = _target(batch_id)
+            ensure_ai_review_fields(base_token, table_id)
     d = job_dir(batch_id)
     from .publish_text_policy import (
         PublishTextPolicyError,
@@ -638,6 +758,8 @@ def fetch_remote_rows(batch_id: str | None = None) -> list[dict]:
                 "cover": fields.get("封面") or [],
                 "productionProgress": fields.get(COL_PRODUCTION_PROGRESS, ""),
                 "progressNote": _text_field(fields.get(COL_PROGRESS_NOTE)),
+                **{key: _text_field(fields.get(label))
+                   for key, label in ROW_FIELDS.items()},
             })
         page_token = resp.get("page_token", "")
         if not page_token:
@@ -712,12 +834,19 @@ def update_production_progress(batch_id: str, status: str,
 def freeze_selection(batch_id: str) -> list[int]:
     """Freeze human selection and terminate every unselected row for this run."""
     rows = fetch_remote_rows(batch_id)
+    if any(row.get("status") == "选中" and row.get("aiReviewVerdict") in {"淘汰", "需人工判断"}
+           for row in rows):
+        raise FeishuError("尚未通过AI审核的例外项不能自动纳入本轮制作")
     selected = sorted(int(row["index"]) for row in rows if row.get("status") == "选中")
     if not selected:
         raise FeishuError("没有任何已选中选题，不能冻结批次")
     updates = []
     for row in rows:
         is_selected = int(row["index"]) in selected
+        if row.get("aiReviewVerdict") == "需人工判断" and row.get("status") == "待选":
+            updates.append({"record_id": row["recordId"], "fields": {
+                COL_PRODUCTION_PROGRESS: "需人工处理", COL_PROGRESS_NOTE: "AI审核需人工判断，未纳入本轮制作"}})
+            continue
         fields = {
             COL_PRODUCTION_PROGRESS: (
                 "待真人剪辑审字幕" if is_selected else "未选中·不制作"),
@@ -734,6 +863,9 @@ def freeze_selection(batch_id: str) -> list[int]:
         if index in selected:
             if row.get("productionProgress") != "待真人剪辑审字幕":
                 raise FeishuError(f"D{index} 选中状态回读不一致")
+        elif row.get("aiReviewVerdict") == "需人工判断" and row.get("status") == "待选":
+            if row.get("productionProgress") != "需人工处理":
+                raise FeishuError(f"D{index} 人工判断标记回读不一致")
         elif (row.get("status") != "弃选"
               or row.get("productionProgress") != "未选中·不制作"):
             raise FeishuError(f"D{index} 未选中终止状态回读不一致")
@@ -1219,6 +1351,10 @@ def main() -> int:
     p_push = sub.add_parser("push", help="写选题行到表格")
     p_push.add_argument("--job", required=True)
     p_push.add_argument("--replace", action="store_true", help="先删该批次旧行再重写（格式迭代/重推）")
+    p_ai_schema = sub.add_parser("review-schema", help="只补建三个IP表的AI审核字段，不改已有类型")
+    p_ai_schema.add_argument("--apply", action="store_true")
+    p_ai_display = sub.add_parser("review-exceptions", help="展示淘汰与需人工判断的候选及审核原因")
+    p_ai_display.add_argument("--job", required=True)
     p_pull = sub.add_parser("pull", help="读回勾选状态")
     p_pull.add_argument("--job", required=True)
     p_pull.add_argument("--wait", type=float, default=0, help="轮询等待分钟数（0=单次）")
@@ -1246,6 +1382,10 @@ def main() -> int:
         return cmd_init(args.base_token)
     if args.cmd == "push":
         return cmd_push(args.job, args.replace)
+    if args.cmd == "review-schema":
+        return cmd_ai_review_schema(args.apply)
+    if args.cmd == "review-exceptions":
+        return cmd_review_exceptions(args.job)
     if args.cmd == "pull":
         return cmd_pull(args.job, args.wait, args.poll_interval, args.review_json)
     if args.cmd == "status":

@@ -514,10 +514,15 @@ def next_action(batch_id: str) -> dict:
                         sys.executable, "-m", "pipeline.topic_review", "run", "--job", batch_id])
                     return _set_action(batch_id, orchestration, "reviewing_topics", action)
                 report = load_report(batch_id)
+                from .feishu_sync import review_exceptions_presented
+                if not review_exceptions_presented(batch_id, report):
+                    action = _command(batch_id, "reviewing_topics", "review_exceptions", [
+                        sys.executable, "-m", "pipeline.feishu_sync", "review-exceptions", "--job", batch_id])
+                    return _set_action(batch_id, orchestration, "reviewing_topics", action)
                 if not report["approvedCandidates"]:
                     return _result("wait_human", batch_id, "reviewing_topics", "topic_review_exception",
-                        "独立审核没有可自动制作的选题，请查看 topic-review-report.json；未自动放行。",
-                        waitingFor="controller", reportFile=str(directory / REPORT_JSON))
+                        "独立审核没有可自动制作的选题，结论和原因已保存到审核台；未自动放行。",
+                        waitingFor="controller", reportFile=str(directory / REPORT_JSON), feishuUrl=_feishu_url(batch_id))
             action = _agent(batch_id, "writing_titles", "titles", "pipeline.title_agent",
                             "title-task.md", "title-proposals.json")
             return _set_action(batch_id, orchestration, "writing_titles", action)
