@@ -442,7 +442,7 @@ def apply_proposals(batch_id: str, proposals_path: str | None = None,
     material_type = material_type_from_manifest(manifest)
     rows = build_feishu_rows(
         plan, utterances, manifest.get("sourcePath", ""),
-        material_type, default_accounts=profile["accounts"])
+        material_type, default_accounts=profile["accounts"], source_manifest=manifest)
     if isolated_enabled(manifest):
         from .topic_review import locked_highlight
         from .review_presentation import presentation

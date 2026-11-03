@@ -23,6 +23,7 @@ from .review_presentation import presentation
 from .title_agent import (FORMULA_LIBRARY, formula_library_fingerprint,
                           TitleProposalError, validate_title_payload, build_publish_tags)
 from .topic_agent import source_fingerprint
+from .source_display import source_from_manifest
 
 
 def derive(parent_id: str) -> str:
@@ -148,7 +149,7 @@ def execute_batch(batch_id: str, *, publish=False, execute=run_task) -> dict:
             "coreViewpoint": candidate["coreViewpoint"], "account": candidate["account"],
             "content": "\n".join(f"[{ms_to_clock(u['start_time'], with_ms=False)}] {u['text']}" for u in utterances[a:b+1]),
             "uRange": f"U{a:04d} - U{b:04d}",
-            "source": f"{manifest.get('orchestration', {}).get('origin', {}).get('originalFilename', Path(manifest['sourcePath']).name)}｜母批次 {manifest['derivation']['parentBatchId']}",
+            "source": source_from_manifest(manifest, utterances[a]["start_time"], utterances[b]["end_time"]),
             "materialType": manifest.get("orchestration", {}).get("origin", {}).get("materialType", ""),
             "highlightContent": locked_highlight(candidate, utterances),
             "status": "选中" if yes else "弃选", "productionProgress": "待真人剪辑审字幕" if yes else "未选中·不制作",

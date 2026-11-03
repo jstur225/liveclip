@@ -1,9 +1,8 @@
 """Human-readable Feishu projection of the audited model decisions."""
 from __future__ import annotations
 
-from pathlib import Path
-
 from .core.utils import ms_to_clock
+from .source_display import source_from_manifest
 
 REVIEW_FIELDS = [
     {"field_name": "AI审核结论", "type": 3, "property": {"options": [
@@ -96,7 +95,7 @@ def exception_rows(manifest: dict, report: dict, utterances: list) -> list:
             "batchId": manifest["batchId"], "index": item["topicIndex"],
             "title": f"D{item['topicIndex']}｜{candidate['coreViewpoint']}",
             "coreViewpoint": candidate["coreViewpoint"], "account": candidate["account"],
-            "source": Path(manifest.get("sourcePath", "")).name,
+            "source": source_from_manifest(manifest, utterances[start]["start_time"], utterances[end]["end_time"]),
             "content": "\n".join(
                 f"[{ms_to_clock(row['start_time'], with_ms=False)}] {row['text']}"
                 for row in utterances[start:end + 1]),

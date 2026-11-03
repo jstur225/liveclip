@@ -414,21 +414,22 @@ def material_type_from_manifest(manifest: dict) -> str:
 
 def build_feishu_rows(plan: list, utterances: list, source_path: str,
                        material_type: str = "",
-                       default_accounts: list[str] | tuple[str, ...] | None = None) -> list:
+                       default_accounts: list[str] | tuple[str, ...] | None = None,
+                       source_manifest: dict | None = None) -> list:
     """plan → 飞书表格行数据。"""
-    episode = _episode_tag(source_path)
+    from .source_display import source_from_manifest
+    source_manifest = source_manifest or {"sourcePath": source_path}
     rows = []
     for item in plan:
         s, e = item["startUtteranceIndex"], item["endUtteranceIndex"]
         u0, u1 = utterances[s], utterances[e]
-        text = "".join(u["text"] for u in utterances[s:e + 1])
         rows.append({
             "index": item["index"],
             "title": f"D{item['index']}｜{_composed_title(item)}",
             "shortTitle": item.get("shortTitle", ""),
             "videoDescription": item.get("videoDescription", ""),
             "publishTags": item.get("publishTags") or [],
-            "source": _source_line(episode, u0, u1, text).removeprefix("来源："),
+            "source": source_from_manifest(source_manifest, u0["start_time"], u1["end_time"]),
             "coreViewpoint": item.get("coreViewpoint", ""),
             "content": "\n".join(_content_lines(utterances, s, e)),
             "uRange": f"U{str(s).zfill(4)} - U{str(e).zfill(4)}",
@@ -543,7 +544,7 @@ def main() -> int:
     manifest = read_json(d / "manifest.json")
     source_path = manifest.get("sourcePath", manifest.get("video", ""))
     material_type = material_type_from_manifest(manifest)
-    rows = build_feishu_rows(plan, utterances, source_path, material_type)
+    rows = build_feishu_rows(plan, utterances, source_path, material_type, source_manifest=manifest)
     write_json(d / "feishu-rows.json", {"batchId": args.job, "rows": rows})
     write_review_doc(plan, utterances, args.job)
 
