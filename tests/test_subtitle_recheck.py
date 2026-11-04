@@ -437,6 +437,41 @@ def test_display_normalization_is_equal_on_proposed_word_and_audio(before, after
     assert patches == [] and len(unresolved) == 1
 
 
+def test_model_frame_rounding_keeps_text_and_audits_the_original_tail():
+    from pipeline.subtitle_asr import normalize_model_segments
+    raw = [{'startMs': 2250560, 'endMs': 2252010, 'text': '实女神有的时候很孤独。'}]
+    result = normalize_model_segments(raw, 2218000, 2252000)
+    assert result['segments'] == [{**raw[0], 'endMs': 2252000}]
+    assert raw[0]['endMs'] == 2252010
+    assert result['timestampAdjustments'] == [{'segmentIndex': 0, 'rawEndMs': 2252010, 'endMs': 2252000}]
+    assert normalize_recognition(result, 2218000, 2252000) == result
+    for segment in ({**raw[0], 'endMs': 2252021},
+                    {**raw[0], 'startMs': 2252000},
+                    {**raw[0], 'startMs': 2217999}):
+        with pytest.raises(SubtitleAsrError, match='越界'):
+            normalize_model_segments([segment], 2218000, 2252000)
+
+
+def test_partial_failure_retry_reuses_completed_corrections(correctable_batch):
+    batch = correctable_batch
+    def fail_second(directory, task, prompt, material):
+        if 'original' in material and material['original'][0]['index'] == 1:
+            raise recheck.IsolatedAgentError('temporary comparison failure')
+        return automatic_compare(directory, task, prompt, material)
+    first = run(batch, recognizer=CorrectRecognizer(), execute=fail_second)
+    assert first['status'] == 'failed'
+    completed = copy.deepcopy(first['items'][0])
+    assert completed['status'] == 'complete' and len(completed['automaticCorrections']) == 4
+    calls = []
+    def retry(directory, task, prompt, material):
+        calls.append(material)
+        return automatic_compare(directory, task, prompt, material)
+    result = run(batch, recognizer=CorrectRecognizer(), execute=retry)
+    assert result['status'] == 'complete' and result['items'][0] == completed
+    assert all(0 not in [part['index'] for part in call.get('original', [])] for call in calls)
+    assert calls  # The failed clip was actually processed.
+
+
 def test_narrow_correction_preserves_display_pronoun_and_existing_numbers():
     from pipeline.subtitle_resolution import _validated
     issue = {"utteranceIndex": 1, "originalQuote": "老带薪Ta的转化率4", "suggestion": "老带新Ta的转化率4",

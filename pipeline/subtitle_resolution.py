@@ -214,7 +214,7 @@ def _highlight(row, candidate, changes):
 
 
 def resolve_report(directory: Path, report: dict, rows: list, utterances: list,
-                   review: dict, lexicon, execute) -> None:
+                   review: dict, lexicon, execute, *, skip_indexes=frozenset()) -> None:
     """Apply only validated, evidence-backed edits to the supplied row copies."""
     candidates = {item["topicIndex"]: item["effectiveCandidate"] for item in review["items"]}
     by_index = {int(row["index"]): row for row in rows}
@@ -224,7 +224,7 @@ def resolve_report(directory: Path, report: dict, rows: list, utterances: list,
         budget = int((read_manifest(report["batchId"]).get("isolatedTopics") or {}).get("requestBytes", 24000))
         execute = lambda folder, task, prompt, material: run_task(folder, task, prompt, material, max_input_bytes=budget)
     for item in report["items"]:
-        if item["status"] != "complete":
+        if item["status"] != "complete" or item["index"] in skip_indexes:
             continue
         index, row = item["index"], by_index[item["index"]]
         already_resolved = bool(report.get("resolutionRulesFingerprint") and row["content"] == item.get("afterContent"))

@@ -40,12 +40,35 @@ def validate_segments(raw: object, start_ms: int, end_ms: int) -> list[dict]:
 
 
 def normalize_recognition(raw, start_ms: int, end_ms: int) -> dict:
+    adjustments = raw.get("timestampAdjustments") if isinstance(raw, dict) else None
     if isinstance(raw, dict):
         if (raw.get("segments") == [] and raw.get("silenceConfirmed") is True
                 and isinstance(raw.get("vadModel"), str) and raw["vadModel"]):
             return raw
         raw = raw.get("segments")
-    return {"segments": validate_segments(raw, start_ms, end_ms), "silenceConfirmed": False}
+    result = {"segments": validate_segments(raw, start_ms, end_ms), "silenceConfirmed": False}
+    if adjustments:
+        result["timestampAdjustments"] = adjustments
+    return result
+
+
+def normalize_model_segments(segments: list[dict], start_ms: int, end_ms: int) -> dict:
+    """Clamp only Paraformer's one-frame tail rounding; retain every word.
+
+    The installed timestamp generator uses 10 ms * 6 / 3 = 20 ms frames.
+    Cache validation remains strict. Larger overruns and collapsed spans fail.
+    """
+    normalized, adjustments = [], []
+    for index, segment in enumerate(segments):
+        part = dict(segment)
+        if end_ms < part["endMs"] <= end_ms + 20:
+            adjustments.append({"segmentIndex": index, "rawEndMs": part["endMs"], "endMs": end_ms})
+            part["endMs"] = end_ms
+        normalized.append(part)
+    result = {"segments": validate_segments(normalized, start_ms, end_ms), "silenceConfirmed": False}
+    if adjustments:
+        result["timestampAdjustments"] = adjustments
+    return result
 
 
 class ParaformerRecognizer:
@@ -117,4 +140,4 @@ class ParaformerRecognizer:
             if speech:
                 raise SubtitleAsrError("窗口有人声但未返回文字，需重试或人工核听")
             return {"segments": [], "silenceConfirmed": True, "vadModel": vad_model}
-        return validate_segments(segments, start_ms, end_ms)
+        return normalize_model_segments(segments, start_ms, end_ms)

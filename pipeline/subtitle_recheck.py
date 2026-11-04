@@ -251,6 +251,7 @@ def _run(batch_id: str, *, rows, recognizer, execute, lexicon_client) -> dict:
     folder = directory / "subtitle-recheck"
     folder.mkdir(exist_ok=True)
     lexicon = None
+    reused_indexes = set()
     try:
         recognizer = recognizer if recognizer is not None else ParaformerRecognizer()
         lexicon = (lexicon_client or CorrectionLexiconClient.from_config()).fetch()
@@ -258,11 +259,25 @@ def _run(batch_id: str, *, rows, recognizer, execute, lexicon_client) -> dict:
         report["lexiconFingerprint"] = lexicon.fingerprint
         source_id = _fingerprint_path(source)
         report["sourceIdentity"] = source_id
+        from .subtitle_resolution import RULES_FP as resolution_fp
+        can_resume = (previous_report.get("status") == "failed"
+                      and previous_report.get("resolutionRulesFingerprint") == resolution_fp
+                      and all(previous_report.get(key) == report.get(key) for key in (
+                          "policy", "contentFingerprint", "reviewFingerprint", "semanticFingerprint",
+                          "sourceSignature", "comparisonRulesFingerprint", "runtimeSettings",
+                          "recognizer", "lexiconFingerprint", "sourceIdentity")))
+        completed = {item["index"]: item for item in previous_report.get("items", [])
+                     if item["status"] == "complete"} if can_resume else {}
         duration = int(manifest.get("artifacts", {}).get("mediaDurationMs")
                        or manifest.get("artifacts", {}).get("durationMs") or utterances[-1]["end_time"])
         windows = audio_windows(utterances, duration)
         for row in selected:
             index = int(row["index"])
+            if index in completed and completed[index].get("afterContent") == row["content"]:
+                report["items"].append(copy.deepcopy(completed[index]))
+                reused_indexes.add(index)
+                print(f"[字幕二次识别] D{index}，复用已完成复核", flush=True)
+                continue
             print(f"[字幕二次识别] D{index}，共{len(selected)}条", flush=True)
             item = {"index": index, "status": "running", "issues": [], "windows": []}
             report["items"].append(item)
@@ -356,7 +371,8 @@ def _run(batch_id: str, *, rows, recognizer, execute, lexicon_client) -> dict:
     report["status"] = "complete" if all(item["status"] == "complete" for item in report["items"]) else "failed"
     write_json(directory / REPORT_JSON, report)
     if lexicon is not None:
-        resolve_report(directory, report, rows, utterances, review, lexicon, execute)
+        resolve_report(directory, report, rows, utterances, review, lexicon, execute,
+                       skip_indexes=reused_indexes)
     for item in report["items"]:
         next(row for row in rows if int(row["index"]) == item["index"])[ROW_KEY] = doubt_text(item)
     return _save_result(batch_id, report, rows, local_before)
