@@ -420,6 +420,24 @@ def test_approved_display_spelling_is_preserved_without_a_false_doubt():
     assert patches == [] and len(retained) == 1 and unresolved == []
 
 
+@pytest.mark.parametrize('before,after,audio,pairs', [
+    ('甚至上', '甚至Ta', '甚至他在这十年', [('pronoun', '他', 'Ta', '')]),
+    ('这不叫行期公寓', '叫不叫行七gong运', '叫不叫行七公运啊', [('palace', '七公', '七gong', '')]),
+])
+def test_display_normalization_is_equal_on_proposed_word_and_audio(before, after, audio, pairs):
+    from pipeline.subtitle_resolution import _validated
+    issue = {'utteranceIndex': 1, 'originalQuote': before, 'suggestion': after,
+             'audioEvidence': {'text': audio}}
+    result = {'corrections': [{'issueIds': [0], 'utteranceIndex': 1, 'before': before,
+                              'after': after, 'confidence': 'high', 'reason': '二次音频与语境一致'}],
+              'retained': [], 'unresolved': []}
+    patches, _, unresolved = _validated(result, [issue], {1: {'approvedText': before}}, build_snapshot(pairs))
+    assert patches[0]['after'] == after and unresolved == []
+    issue['audioEvidence']['text'] = '与目标词无关的转写'
+    patches, _, unresolved = _validated(result, [issue], {1: {'approvedText': before}}, build_snapshot(pairs))
+    assert patches == [] and len(unresolved) == 1
+
+
 def test_narrow_correction_preserves_display_pronoun_and_existing_numbers():
     from pipeline.subtitle_resolution import _validated
     issue = {"utteranceIndex": 1, "originalQuote": "老带薪Ta的转化率4", "suggestion": "老带新Ta的转化率4",

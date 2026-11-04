@@ -53,7 +53,7 @@ SCHEMA_REPAIR = """修正具体结构错误，保持其他已确认项。
 程序会逐处替换并保留原有重复。否则扩取上下文唯一定位。
 同句嵌套、重复问题应合并issueIds；不要将相同问题重复分配。"""
 RULES_FP = fingerprint({"instructions": INSTRUCTIONS, "schemaRepair": SCHEMA_REPAIR,
-                        "contextVerification": CONTEXT_VERIFICATION})
+                        "contextVerification": CONTEXT_VERIFICATION, "validationVersion": 2})
 
 
 class ResolutionError(ValueError):
@@ -95,11 +95,14 @@ def _validated(result, issues, lines, lexicon):
         has_context = (group.get("evidenceType") == "context" and isinstance(context, str)
                        and len(context.strip()) >= 4
                        and context in "\n".join(part["approvedText"] for part in lines.values()))
-        if not any(_spoken_key(raw_after) in _spoken_key(quote) for quote in evidence) and not has_context:
+        # Compare both sides using the same approved display vocabulary. The
+        # proposer may already use Ta or a pinyin spelling while ASR uses Hanzi.
+        after, _ = rewrite_generated_text(raw_after, lexicon)
+        if not any(_spoken_key(after) in _spoken_key(rewrite_generated_text(quote, lexicon)[0])
+                   for quote in evidence) and not has_context:
             covered.extend(ids)
             unresolved.extend({"issueId": i, "reason": "二次识别也未能确认建议写法，需核听"} for i in ids)
             continue
-        after, _ = rewrite_generated_text(raw_after, lexicon)
         suggestions = [rewrite_generated_text(issues[i]["suggestion"], lexicon)[0] for i in ids]
         if not has_context and any(suggestion and (_spoken_key(suggestion) not in _spoken_key(after)
                               and _spoken_key(after) not in _spoken_key(suggestion)) for suggestion in suggestions):
