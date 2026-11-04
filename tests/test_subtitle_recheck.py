@@ -26,6 +26,10 @@ class Lexicon:
 
 
 def compare(directory, task, instructions, material):
+    if "issues" in material:
+        return {"sessionId": "test-" + task, "result": {"corrections": [], "retained": [],
+            "unresolved": [{"issueId": issue["issueId"], "reason": "证据仍有不同解释，需要核听"}
+                           for issue in material["issues"]]}}
     original = material["original"]
     return {"sessionId": "test-" + task, "result": {
         "reviewedIndexes": [row["index"] for row in original],
@@ -101,7 +105,7 @@ def test_completed_empty_issues_and_failed_recognition_are_distinct(batch):
             "reviewedIndexes": [row["index"] for row in material["original"]], "issues": []}}
     assert run(batch, execute=no_issues)["status"] == "complete"
     rows = read_json(batch[1] / "feishu-rows.json")["rows"]
-    assert "本轮未发现字幕疑点" in rows[0][recheck.ROW_KEY]
+    assert "本轮无待核听疑点" in rows[0][recheck.ROW_KEY]
     assert recheck.artifact_is_current(batch[0])
     # A failed, differently configured backend cannot reuse the successful audio cache.
     class BrokenRecognizer(Recognizer):
@@ -133,6 +137,9 @@ def test_stale_source_draft_and_rules_invalidate_the_report(batch, monkeypatch):
     run(batch)
     assert recheck.artifact_is_current(batch[0])
     rows = read_json(batch[1] / "feishu-rows.json")["rows"]
+    for row in rows:
+        row["index"] = str(row["index"])
+    assert recheck.artifact_is_current(batch[0], rows)
     rows[0]["content"] += "新增文字"
     assert not recheck.artifact_is_current(batch[0], rows)
     monkeypatch.setattr(recheck, "INSTRUCTIONS", recheck.INSTRUCTIONS + "规则变更")
@@ -293,3 +300,197 @@ def test_audio_windows_cover_source_gaps_and_use_absolute_times():
     assert windows[0]["endMs"] >= windows[1]["startMs"]
     assert windows[-1]["endMs"] == 162000
     assert all(window["endMs"] - window["startMs"] <= 34000 for window in windows)
+
+
+@pytest.fixture
+def correctable_batch(batch):
+    path = batch[1] / "semantic-source.json"
+    source = read_json(path)
+    for row in source["result"]["utterances"]:
+        row["text"] = row["text"].replace("责任", "折任")
+        chars = list(row["text"].rstrip("。"))
+        step = (row["end_time"] - row["start_time"]) / len(chars)
+        row["words"] = [{"text": char, "start_time": round(row["start_time"] + i * step),
+                         "end_time": round(row["start_time"] + (i + 1) * step)} for i, char in enumerate(chars)]
+    write_json(path, source)
+    for row in batch[2]:
+        row["content"] = row["content"].replace("责任", "折任")
+    write_json(batch[1] / "feishu-rows.json", {"batchId": batch[0], "rows": batch[2]})
+    return batch
+
+
+class CorrectRecognizer(Recognizer):
+    def __call__(self, source, output, start, end):
+        self.calls.append((start, end))
+        return [{"startMs": start + 1, "endMs": end - 1, "text": "团队分工需要明确责任。"}]
+
+
+def automatic_compare(directory, task, instructions, material):
+    if "issues" in material:
+        return {"sessionId": task, "result": {"retained": [], "unresolved": [],
+            "corrections": [{"issueIds": [issue["issueId"]], "utteranceIndex": issue["utteranceIndex"],
+                             "before": "折任", "after": "责任", "confidence": "high",
+                             "reason": "两轮判断与二次识别一致，团队责任语义明确"} for issue in material["issues"]]}}
+    result = compare(directory, task, instructions, material)
+    for issue in result["result"]["issues"]:
+        issue.update(originalQuote="折任", secondaryQuote="责任", suggestion="责任")
+    return result
+
+
+def test_evidenced_typo_is_fixed_in_content_and_removed_from_doubts(correctable_batch):
+    batch = correctable_batch
+    batch[2][0]["content"] = batch[2][0]["content"].replace("团队", "团队的", 1)
+    report = run(batch, rows=batch[2], recognizer=CorrectRecognizer(), execute=automatic_compare)
+    assert report["status"] == "complete"
+    assert len(report["items"][0]["automaticCorrections"]) == 4
+    assert all(not item["issues"] for item in report["items"])
+    rows = read_json(batch[1] / "feishu-rows.json")["rows"]
+    assert "明确责任" in rows[0]["content"] and "折任" not in rows[0]["content"]
+    assert "团队的" in rows[0]["content"]  # Preserve earlier human wording.
+    assert "已自动修正4项" in rows[0][recheck.ROW_KEY]
+    assert "本轮无待核听疑点" in rows[0][recheck.ROW_KEY]
+    assert recheck.artifact_is_current(batch[0])
+
+
+def test_automatic_content_write_is_verified_and_retriable(correctable_batch, monkeypatch):
+    batch = correctable_batch
+    run(batch, recognizer=CorrectRecognizer(), execute=automatic_compare)
+    remote, updates = mock_remote(batch, monkeypatch)
+    def apply(payload, batch_id):
+        updates.extend(payload)
+        for change in payload:
+            assert set(change["fields"]) == {"内容", recheck.COL_DOUBTS}
+            row = next(row for row in remote if row["recordId"] == change["record_id"])
+            row["content"] = change["fields"]["内容"]
+            row[recheck.ROW_KEY] = change["fields"][recheck.COL_DOUBTS]
+    monkeypatch.setattr(feishu, "_batch_update_for_job", apply)
+    recheck.publish(batch[0], copy.deepcopy(remote))
+    assert "折任" not in remote[0]["content"]
+    recheck.publish(batch[0], copy.deepcopy(remote))
+    assert len(updates) == 2
+
+
+def test_precise_highlight_keeps_audited_times_after_auto_correction(correctable_batch):
+    from pipeline.subtitle_reader import _compile_highlight_choice, align_content, parse_approved_content
+    batch = correctable_batch
+    source = read_json(batch[1] / "semantic-source.json")["result"]["utterances"]
+    hook = {"startUtteranceIndex": 1, "endUtteranceIndex": 1, "quote": "明确折任",
+            "sourceStartMs": 18600, "sourceEndMs": 21000, "reason": "原始片内高光"}
+    recheck.load_report(batch[0])["items"][0]["effectiveCandidate"]["hook"] = hook
+    batch[2][0]["highlightContent"] = "[00:00:15] 明确折任"
+    report = run(batch, rows=batch[2], recognizer=CorrectRecognizer(), execute=automatic_compare)
+    assert report["status"] == "complete"
+    row = read_json(batch[1] / "feishu-rows.json")["rows"][0]
+    assert row["highlightContent"] == "[00:00:15] 明确责任"
+    aligned = align_content(parse_approved_content(row["content"], clip_index=1), source, start=0, end=3, clip_index=1)
+    result = _compile_highlight_choice(row, aligned, source, clip_index=1, body_start_index=0,
+                                       locked_hook=hook, batch_id=batch[0])
+    assert result["hook"]["sourceStartMs"] == 18600
+    assert result["hook"]["sourceEndMs"] == 21000
+
+
+def test_auto_correction_requires_consensus_and_exact_audio_evidence():
+    from pipeline.subtitle_resolution import _validated, ResolutionError
+    issue = {"utteranceIndex": 43, "originalQuote": "产品先", "suggestion": "产品线",
+             "audioEvidence": {"text": "产品线进行改革"}}
+    lines = {43: {"approvedText": "产品先进行改革"}}
+    result = {"corrections": [{"issueIds": [0], "utteranceIndex": 43, "before": "产品先",
+                              "after": "产品线", "confidence": "high", "reason": "同音错字，上下文明确"}],
+              "retained": [], "unresolved": []}
+    patches, _, _ = _validated(result, [issue], lines, Lexicon().fetch())
+    assert patches[0]["after"] == "产品线"
+    result["corrections"][0]["after"] = "产品经理"
+    patches, _, unresolved = _validated(result, [issue], lines, Lexicon().fetch())
+    assert patches == [] and len(unresolved) == 1
+    result["corrections"][0]["after"] = "产品线"
+    issue["suggestion"] = "产品现"
+    patches, _, unresolved = _validated(result, [issue], lines, Lexicon().fetch())
+    assert patches == [] and "分歧" in unresolved[0]["reason"]
+
+
+def test_approved_display_spelling_is_preserved_without_a_false_doubt():
+    from pipeline.subtitle_resolution import _validated
+    snapshot = build_snapshot([("one", "一定", "一ding", "")])
+    issue = {"utteranceIndex": 1, "originalQuote": "一ding", "suggestion": "一定",
+             "audioEvidence": {"text": "一定能够完成"}}
+    result = {"corrections": [{"issueIds": [0], "utteranceIndex": 1, "before": "一ding",
+                              "after": "一定", "confidence": "high", "reason": "同音写法"}],
+              "retained": [], "unresolved": []}
+    patches, retained, unresolved = _validated(result, [issue], {1: {"approvedText": "一ding能够完成"}}, snapshot)
+    assert patches == [] and len(retained) == 1 and unresolved == []
+
+
+def test_narrow_correction_preserves_display_pronoun_and_existing_numbers():
+    from pipeline.subtitle_resolution import _validated
+    issue = {"utteranceIndex": 1, "originalQuote": "老带薪Ta的转化率4", "suggestion": "老带新Ta的转化率4",
+             "audioEvidence": {"text": "老带新它的转化率四"}}
+    result = {"corrections": [{"issueIds": [0], "utteranceIndex": 1, "before": "老带薪",
+                              "after": "老带新", "confidence": "high", "reason": "原音及语境明确"}],
+              "retained": [], "unresolved": []}
+    patches, _, unresolved = _validated(result, [issue], {1: {"approvedText": "老带薪Ta的转化率4"}}, Lexicon().fetch())
+    assert patches[0]["before"] == "老带薪" and patches[0]["after"] == "老带新"
+    assert unresolved == []
+
+
+def test_human_already_corrected_word_clears_the_old_doubt():
+    from pipeline.subtitle_resolution import _validated
+    issue = {"utteranceIndex": 43, "originalQuote": "产品先", "suggestion": "产品线",
+             "audioEvidence": {"text": "产品线进行改革"}}
+    result = {"corrections": [], "retained": [], "unresolved": [{"issueId": 0, "reason": "需确认"}]}
+    patches, retained, unresolved = _validated(result, [issue], {43: {"approvedText": "产品线进行改革"}}, Lexicon().fetch())
+    assert patches == [] and len(retained) == 1 and unresolved == []
+
+
+def test_context_can_resolve_an_initially_unspecified_suggestion():
+    from pipeline.subtitle_resolution import _validated
+    issue = {"utteranceIndex": 1, "originalQuote": "这是什么意", "suggestion": "",
+             "audioEvidence": {"text": "这是什么音，雨棍的声音"}}
+    result = {"corrections": [{"issueIds": [0], "utteranceIndex": 1, "before": "这是什么意",
+                              "after": "这是什么音", "confidence": "high", "reason": "听雨棍声音的场景明确"}],
+              "retained": [], "unresolved": []}
+    patches, _, unresolved = _validated(result, [issue], {1: {"approvedText": "这是什么意"}}, Lexicon().fetch())
+    assert patches[0]["after"] == "这是什么音" and unresolved == []
+
+
+def test_context_correction_requires_a_real_quote_and_independent_confirmation(tmp_path):
+    from pipeline.subtitle_resolution import _validated, _verify_context
+    issue = {"utteranceIndex": 1, "originalQuote": "半沙龙", "suggestion": "办沙龙",
+             "audioEvidence": {"text": "LP每一次半沙龙"}}
+    lines = {1: {"approvedText": "LP每一次半沙龙"}}
+    result = {"corrections": [{"issueIds": [0], "utteranceIndex": 1, "before": "半沙龙", "after": "办沙龙",
+                              "confidence": "high", "reason": "组织活动的动词应为办", "evidenceType": "context",
+                              "contextQuote": "LP每一次半沙龙"}], "retained": [], "unresolved": []}
+    patches, _, remaining = _validated(result, [issue], lines, Lexicon().fetch())
+    assert len(patches) == 1 and patches[0]["requiresContextVerification"] and remaining == []
+    material = {"current": [{"index": 1, "text": "LP每一次半沙龙"}], "issues": [issue], "correctedDisplayTerms": {}}
+    def confirm(directory, task, prompt, evidence):
+        assert "reason" not in evidence["proposedCorrections"][0]
+        return {"sessionId": "independent", "result": {"approved": [0], "unresolved": []}}
+    approved, remaining = _verify_context(tmp_path, "fixture", material, copy.deepcopy(patches), confirm, "producer")
+    assert approved[0]["verificationSessionId"] == "independent" and remaining == []
+    def reject(*args):
+        return {"sessionId": "independent", "result": {"approved": [],
+            "unresolved": [{"correctionId": 0, "reason": "当前语境仍有两个解释"}]}}
+    approved, remaining = _verify_context(tmp_path, "fixture", material, copy.deepcopy(patches), reject, "producer")
+    assert approved == [] and len(remaining) == 1
+    result["corrections"][0]["contextQuote"] = "原稿中不存在的证据"
+    patches, _, remaining = _validated(result, [issue], lines, Lexicon().fetch())
+    assert patches == [] and len(remaining) == 1
+
+
+def test_explicit_repeated_typo_corrections_merge_nested_ranges():
+    from pipeline.subtitle_resolution import _validated
+    issues = [{"utteranceIndex": 1, "originalQuote": "八卦九单", "suggestion": "八卦酒单",
+               "audioEvidence": {"text": "八卦酒单，酒单"}},
+              {"utteranceIndex": 1, "originalQuote": "九单", "suggestion": "酒单",
+               "audioEvidence": {"text": "八卦酒单，酒单"}}]
+    result = {"corrections": [
+        {"issueIds": [0], "utteranceIndex": 1, "before": "八卦九单", "after": "八卦酒单",
+         "confidence": "high", "reason": "转写及语义一致"},
+        {"issueIds": [1], "utteranceIndex": 1, "before": "九单", "after": "酒单", "allOccurrences": True,
+         "confidence": "high", "reason": "同句两处均为酒单"}], "retained": [], "unresolved": []}
+    patches, _, remaining = _validated(result, issues, {1: {"approvedText": "八卦九单，九单"}}, Lexicon().fetch())
+    text = "八卦九单，九单"
+    for patch in sorted(patches, key=lambda p: p["start"], reverse=True):
+        text = text[:patch["start"]] + patch["after"] + text[patch["end"]:]
+    assert text == "八卦酒单，酒单" and remaining == []

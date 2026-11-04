@@ -143,6 +143,8 @@ def execute_batch(batch_id: str, *, publish=False, execute=run_task) -> dict:
     previous_path = directory / "feishu-rows.json"
     previous = read_json(previous_path)["rows"] if previous_path.exists() else []
     previous_by_index = {int(row["index"]): row for row in previous}
+    from .subtitle_recheck import artifact_is_current as recheck_current
+    preserve_corrected = bool(previous and recheck_enabled(manifest) and recheck_current(batch_id, previous))
     rows = []
     for item in report["items"]:
         candidate = item["effectiveCandidate"]
@@ -166,6 +168,9 @@ def execute_batch(batch_id: str, *, publish=False, execute=run_task) -> dict:
         rows[-1]["aiReviewOpinion"] = f"结论：{'要' if yes else '不要'}\n" + rows[-1]["aiReviewOpinion"]
         if yes and recheck_enabled(manifest):
             rows[-1][ROW_KEY] = previous_by_index.get(item["topicIndex"], {}).get(ROW_KEY, PENDING_TEXT)
+            if preserve_corrected:
+                for key in ("content", "highlightContent"):
+                    rows[-1][key] = previous_by_index[item["topicIndex"]][key]
     write_json(directory / "feishu-rows.json", {"batchId": batch_id, "rows": rows})
     if publish:
         timed("publish", lambda: publish_rows(batch_id, rows, report))

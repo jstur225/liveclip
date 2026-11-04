@@ -83,7 +83,7 @@ corrected/sanitized
 → 通过集合交给现有标题 Agent
 → planned：锁定正文、账号和已审核高光开头
 → 写飞书并回读
-→ 带subtitleRecheck v1契约的批次：本地Paraformer独立转写，独立比对并只回写ai字幕疑点
+→ 带subtitleRecheck v1契约的批次：本地Paraformer独立转写、独立比对，明确错字自动修正，ai字幕疑点只留无法确认项
 → 自动 selection_done：冻结审核通过集合
 → 等待原有真人字幕精修节点
 ```

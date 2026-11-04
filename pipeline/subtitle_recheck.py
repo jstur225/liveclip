@@ -95,7 +95,7 @@ def _selected_rows(rows: list[dict], report: dict) -> list[dict]:
 
 
 def _content_fingerprint(rows: list[dict], report: dict) -> str:
-    return fingerprint([{key: row.get(key) for key in ("index", "content", "uRange")}
+    return fingerprint([{"index": int(row["index"]), "content": row.get("content"), "uRange": row.get("uRange")}
                         for row in _selected_rows(rows, report)])
 
 
@@ -150,9 +150,11 @@ def doubt_text(item: dict) -> str:
         return ("音频二次识别或比对失败，尚未完成。请重试本批次字幕二次识别。\n原因："
                 + item.get("errorReason", "任务未完成"))
     issues = item["issues"]
+    corrected = len(item.get("automaticCorrections", []))
+    prefix = f"已完成音频二次识别，已自动修正{corrected}项。"
     if not issues:
-        return "已完成音频二次识别，本轮未发现字幕疑点。"
-    lines = [f"已完成音频二次识别，发现{len(issues)}处疑点，待核对。"]
+        return prefix + "本轮无待核听疑点。"
+    lines = [prefix + f"剩余{len(issues)}处无法确认，待核听。"]
     for issue in issues:
         stamp = ms_to_clock(issue["startMs"], with_ms=False)
         lines.extend(["", f"[{stamp}] 原稿“{issue['originalQuote']}”｜二次识别“{issue['secondaryQuote']}”",
@@ -166,7 +168,7 @@ def _failure(error: Exception) -> dict:
             "errorReason": str(error) if safe else type(error).__name__}
 
 
-def artifact_is_current(batch_id: str, rows: list[dict] | None = None) -> bool:
+def artifact_is_current(batch_id: str, rows: list[dict] | None = None, *, require_resolution: bool = True) -> bool:
     directory = job_dir(batch_id)
     path = directory / REPORT_JSON
     if not path.exists():
@@ -177,6 +179,7 @@ def artifact_is_current(batch_id: str, rows: list[dict] | None = None) -> bool:
         review = load_report(batch_id)
         rows = rows if rows is not None else read_json(directory / "feishu-rows.json")["rows"]
         expected = {int(row["index"]) for row in _selected_rows(rows, review)}
+        from .subtitle_resolution import RULES_FP as resolution_fp
         return (report.get("version") == 1 and report.get("status") == "complete"
                 and report.get("policy") == manifest.get("subtitleRecheck") == POLICY
                 and report.get("contentFingerprint") == _content_fingerprint(rows, review)
@@ -186,6 +189,7 @@ def artifact_is_current(batch_id: str, rows: list[dict] | None = None) -> bool:
                     read_json(directory / "semantic-source.json")["result"]["utterances"])
                 and report.get("comparisonRulesFingerprint") == fingerprint(INSTRUCTIONS)
                 and report.get("runtimeSettings") == _runtime_settings()
+                and (not require_resolution or report.get("resolutionRulesFingerprint") == resolution_fp)
                 and all(file_signature(Path(entry["path"])) == entry
                         for entry in report.get("recognizer", {}).get("files", []))
                 and {item["index"] for item in report["items"]} == expected
@@ -222,8 +226,11 @@ def _run(batch_id: str, *, rows, recognizer, execute, lexicon_client) -> dict:
     if not enabled(manifest):
         raise SubtitleRecheckError("本批次未登记字幕二次识别契约")
     rows = copy.deepcopy(rows if rows is not None else read_json(directory / "feishu-rows.json")["rows"])
-    if recognizer is None and artifact_is_current(batch_id, rows):
-        return read_json(directory / REPORT_JSON)
+    if recognizer is None and artifact_is_current(batch_id, rows, require_resolution=False):
+        report = read_json(directory / REPORT_JSON)
+        if artifact_is_current(batch_id, rows):
+            return report
+        return _resolve_saved(batch_id, rows=rows, execute=execute, lexicon_client=lexicon_client)
     local_path = directory / "feishu-rows.json"
     local_before = local_path.read_bytes() if local_path.exists() else None
     review = load_report(batch_id)
@@ -236,8 +243,12 @@ def _run(batch_id: str, *, rows, recognizer, execute, lexicon_client) -> dict:
               "reviewFingerprint": fingerprint(review), "semanticFingerprint": source_fingerprint(utterances),
               "sourceSignature": _source_signature(source), "items": [], "status": "running"}
     report.update(comparisonRulesFingerprint=fingerprint(INSTRUCTIONS), runtimeSettings=_runtime_settings())
+    previous_report = read_json(directory / REPORT_JSON) if (directory / REPORT_JSON).exists() else {}
+    if previous_report.get("semanticFingerprint") == report["semanticFingerprint"]:
+        report["autoCorrectionHistory"] = previous_report.get("autoCorrectionHistory", [])
     folder = directory / "subtitle-recheck"
     folder.mkdir(exist_ok=True)
+    lexicon = None
     try:
         recognizer = recognizer if recognizer is not None else ParaformerRecognizer()
         lexicon = (lexicon_client or CorrectionLexiconClient.from_config()).fetch()
@@ -339,6 +350,20 @@ def _run(batch_id: str, *, rows, recognizer, execute, lexicon_client) -> dict:
         report["items"] = [{"index": int(row["index"]), "issues": [], **_failure(error)} for row in selected]
         for row, item in zip(selected, report["items"]):
             row[ROW_KEY] = doubt_text(item)
+    from .subtitle_resolution import resolve_report
+    report["status"] = "complete" if all(item["status"] == "complete" for item in report["items"]) else "failed"
+    write_json(directory / REPORT_JSON, report)
+    if lexicon is not None:
+        resolve_report(directory, report, rows, utterances, review, lexicon, execute)
+    for item in report["items"]:
+        next(row for row in rows if int(row["index"]) == item["index"])[ROW_KEY] = doubt_text(item)
+    return _save_result(batch_id, report, rows, local_before)
+
+
+def _save_result(batch_id, report, rows, local_before):
+    directory = job_dir(batch_id)
+    local_path = directory / "feishu-rows.json"
+    report["contentFingerprint"] = _content_fingerprint(rows, load_report(batch_id))
     report["status"] = "complete" if all(item["status"] == "complete" for item in report["items"]) else "failed"
     report["completedAt"] = int(time.time())
     write_json(directory / REPORT_JSON, report)
@@ -347,12 +372,45 @@ def _run(batch_id: str, *, rows, recognizer, execute, lexicon_client) -> dict:
     write_json(local_path, {"batchId": batch_id, "rows": rows})
     update_manifest(batch_id, artifacts={"subtitleRecheckReport": REPORT_JSON,
                     "subtitleRecheckStatus": report["status"],
-                    "subtitleDoubtCount": sum(len(item["issues"]) for item in report["items"])})
+                    "subtitleDoubtCount": sum(len(item["issues"]) for item in report["items"]),
+                    "subtitleAutoCorrectionCount": sum(len(item.get("automaticCorrections", [])) for item in report["items"])})
     return report
 
 
+def resolve_saved(batch_id, *, rows=None, execute=run_task, lexicon_client=None):
+    """Resolve a completed discovery report without repeating audio recognition."""
+    with _lock(job_dir(batch_id)):
+        return _resolve_saved(batch_id, rows=rows, execute=execute, lexicon_client=lexicon_client)
+
+
+def _resolve_saved(batch_id, *, rows, execute, lexicon_client):
+    directory = job_dir(batch_id)
+    report = copy.deepcopy(read_json(directory / REPORT_JSON))
+    if report.get("status") != "complete":
+        raise SubtitleRecheckError("已有音频比对尚未完成，请先恢复二次识别")
+    source = read_json(directory / "semantic-source.json")["result"]["utterances"]
+    if report.get("semanticFingerprint") != source_fingerprint(source):
+        raise SubtitleRecheckError("字幕源已变化，不能复用旧识别证据")
+    review = load_report(batch_id)
+    if (report.get("reviewFingerprint") != fingerprint(review)
+            or report.get("sourceSignature") != _source_signature(Path(read_manifest(batch_id)["sourcePath"]))):
+        raise SubtitleRecheckError("选题或原素材已变化，不能复用旧识别证据")
+    rows = copy.deepcopy(rows if rows is not None else read_json(directory / "feishu-rows.json")["rows"])
+    local_path = directory / "feishu-rows.json"
+    local_before = local_path.read_bytes()
+    backup = directory / "subtitle-recheck-before-auto-correction.json"
+    if not backup.exists():
+        write_json(backup, report)
+    from .subtitle_resolution import resolve_report
+    lexicon = (lexicon_client or CorrectionLexiconClient.from_config()).fetch()
+    resolve_report(directory, report, rows, source, review, lexicon, execute)
+    for item in report["items"]:
+        next(row for row in rows if int(row["index"]) == item["index"])[ROW_KEY] = doubt_text(item)
+    return _save_result(batch_id, report, rows, local_before)
+
+
 def publish(batch_id: str, before: list[dict]) -> None:
-    """Patch only the doubt column after checking the current draft and field."""
+    """Patch audited text corrections and remaining doubts after draft checks."""
     with _lock(job_dir(batch_id)):
         _publish(batch_id, before)
 
@@ -379,25 +437,40 @@ def _publish(batch_id: str, before: list[dict]) -> None:
         if index not in wanted:
             continue
         previous, now = snapshots[index], by_index[index]
-        for key in ("recordId", "content", "uRange", "status", ROW_KEY):
+        for key in ("recordId", "content", "highlightContent", "uRange", "status", ROW_KEY):
             if previous.get(key) != now.get(key):
                 raise SubtitleRecheckError(f"D{index} 的{key}已被修改，请读取当前表格后重新比对")
         if previous.get(ROW_KEY) not in (None, "", PENDING_TEXT, row[ROW_KEY], last_values.get(str(index))):
             raise SubtitleRecheckError(f"D{index} 疑点字段包含人工修改，请先保留并处理")
-        if now["content"] != row["content"] or now["uRange"] != row["uRange"]:
+        item = wanted[index]
+        expected_before = item.get("beforeContent", row["content"])
+        if now["content"] not in (expected_before, row["content"]) or now["uRange"] != row["uRange"]:
             raise SubtitleRecheckError(f"D{index} 当前字幕与二次识别稿不同，请重新比对")
+        fields = {}
         if now.get(ROW_KEY) != row[ROW_KEY]:
-            updates.append({"record_id": now["recordId"], "fields": {COL_DOUBTS: row[ROW_KEY]}})
+            fields[COL_DOUBTS] = row[ROW_KEY]
+        if now["content"] != row["content"]:
+            fields[f.COL_CONTENT] = row["content"]
+        before_hook = item.get("beforeHighlightContent", row.get("highlightContent"))
+        if now.get("highlightContent") not in (before_hook, row.get("highlightContent")):
+            raise SubtitleRecheckError(f"D{index} 高光已被修改，请重新核对")
+        if now.get("highlightContent") != row.get("highlightContent"):
+            fields[f.COL_HIGHLIGHT] = row["highlightContent"]
+        if fields:
+            updates.append({"record_id": now["recordId"], "fields": fields})
     write_json(job_dir(batch_id) / "subtitle-recheck-write-request.json", updates)
     f._batch_update_for_job(updates, batch_id)
     after = f.fetch_remote_rows(batch_id)
     found = {int(row["index"]): row for row in after}
     for row in local:
-        if int(row["index"]) in wanted and found[int(row["index"])].get(ROW_KEY) != row[ROW_KEY]:
-            raise SubtitleRecheckError("字幕疑点写后回读不一致")
+        if int(row["index"]) in wanted:
+            for key in (ROW_KEY, "content", "highlightContent"):
+                if found[int(row["index"])].get(key) != row.get(key):
+                    raise SubtitleRecheckError(f"字幕自动修正写后回读不一致：{key}")
     write_json(job_dir(batch_id) / "subtitle-recheck-publish-audit.json", {
         "reportFingerprint": fingerprint(report), "updatedCount": len(updates),
         "values": {str(row["index"]): row[ROW_KEY] for row in local if int(row["index"]) in wanted},
+        "contentValues": {str(row["index"]): row["content"] for row in local if int(row["index"]) in wanted},
         "records": {str(index): by_index[index]["recordId"] for index in wanted}})
 
 
