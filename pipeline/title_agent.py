@@ -445,7 +445,7 @@ def apply_proposals(batch_id: str, proposals_path: str | None = None,
         material_type, default_accounts=profile["accounts"], source_manifest=manifest)
     if isolated_enabled(manifest):
         from .topic_review import locked_highlight
-        from .review_presentation import presentation
+        from .review_presentation import presentation, brief_acceptance_reason
         review_report = load_report(batch_id)
         decisions = {item["topicIndex"]: item for item in review_report["items"]}
         plan_by_index = {item["index"]: item for item in plan}
@@ -453,8 +453,13 @@ def apply_proposals(batch_id: str, proposals_path: str | None = None,
             row.update(presentation(decisions[row["index"]], review_report, utterances))
             row["status"] = "选中"
             row["productionProgress"] = "待真人剪辑审字幕"
-            row["progressNote"] = "独立AI审核通过，等待真人精修字幕"
+            row["progressNote"] = (
+                f"AI结论：要；原因：{brief_acceptance_reason(decisions[row['index']])}；等待真人精修字幕")
             row["highlightContent"] = locked_highlight(plan_by_index[row["index"]], utterances)
+        from .subtitle_recheck import enabled as recheck_enabled, ROW_KEY, PENDING_TEXT
+        if recheck_enabled(manifest):
+            for row in rows:
+                row[ROW_KEY] = PENDING_TEXT
     write_json(directory / PLAN_JSON, plan)
     write_json(directory / FEISHU_ROWS_JSON, {"batchId": batch_id, "rows": rows})
     _write_final_review(batch_id, plan, utterances)

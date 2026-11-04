@@ -19,7 +19,7 @@ from .core.utils import ms_to_clock, read_json, write_json
 from .isolated_agent import IsolatedAgentError, fingerprint, run_task
 from .isolated_topics import POLICY, run as generate, source_rows
 from .topic_review import load_report, locked_highlight, run as review
-from .review_presentation import presentation, brief_rejection_reason
+from .review_presentation import presentation, brief_acceptance_reason, brief_rejection_reason
 from .title_agent import (FORMULA_LIBRARY, formula_library_fingerprint,
                           TitleProposalError, validate_title_payload, build_publish_tags)
 from .topic_agent import source_fingerprint
@@ -41,6 +41,8 @@ def derive(parent_id: str) -> str:
     new["stage"] = "corrected"
     new["isolatedTopics"] = {**POLICY, "sourceWindowBytes": 60000,
                               "requestBytes": 76000, "binaryDecisions": True}
+    from .subtitle_recheck import POLICY as subtitle_policy
+    new["subtitleRecheck"] = dict(subtitle_policy)
     new["derivation"] = {"parentBatchId": parent_id, "purpose": "fresh-topics-and-blind-review",
         "sourceFingerprint": source_fingerprint(utterances), "inputFiles": ["semantic-source.json"],
         "excluded": ["oldCandidates", "oldTitles", "oldHighlights", "oldTeacherLabels"],
@@ -137,6 +139,10 @@ def execute_batch(batch_id: str, *, publish=False, execute=run_task) -> dict:
     if not (directory / "topic-review-report.json").exists():
         timed("review", lambda: review(batch_id, execute=call, prepare_candidate=title, binary=True, workers=2))
     report = load_report(batch_id)
+    from .subtitle_recheck import enabled as recheck_enabled, PENDING_TEXT, ROW_KEY
+    previous_path = directory / "feishu-rows.json"
+    previous = read_json(previous_path)["rows"] if previous_path.exists() else []
+    previous_by_index = {int(row["index"]): row for row in previous}
     rows = []
     for item in report["items"]:
         candidate = item["effectiveCandidate"]
@@ -154,13 +160,25 @@ def execute_batch(batch_id: str, *, publish=False, execute=run_task) -> dict:
             "highlightContent": locked_highlight(candidate, utterances),
             "status": "选中" if yes else "弃选", "productionProgress": "待真人剪辑审字幕" if yes else "未选中·不制作",
             "progressNote": (f"AI结论：{'要' if yes else '不要'}"
-                + (f"；原因：{brief_rejection_reason(item)}" if not yes else "")
+                + f"；原因：{brief_acceptance_reason(item) if yes else brief_rejection_reason(item)}"
                 + "；本轮仅选题审核，未启动制作。"),
             **presentation(item, report, utterances)})
         rows[-1]["aiReviewOpinion"] = f"结论：{'要' if yes else '不要'}\n" + rows[-1]["aiReviewOpinion"]
+        if yes and recheck_enabled(manifest):
+            rows[-1][ROW_KEY] = previous_by_index.get(item["topicIndex"], {}).get(ROW_KEY, PENDING_TEXT)
     write_json(directory / "feishu-rows.json", {"batchId": batch_id, "rows": rows})
     if publish:
         timed("publish", lambda: publish_rows(batch_id, rows, report))
+    subtitle_report = None
+    if recheck_enabled(manifest):
+        from .subtitle_recheck import run as recheck_run, publish as recheck_publish
+        before = None
+        if publish:
+            from .feishu_sync import fetch_remote_rows
+            before = fetch_remote_rows(batch_id)
+        subtitle_report = timed("subtitleRecheck", lambda: recheck_run(batch_id, rows=rows, execute=call))
+        if publish:
+            recheck_publish(batch_id, before)
     generation_audit = read_json(directory / "topic-generation-audit.json")
     completed_tasks = len(list((directory / "isolated-tasks").glob("*.json")))
     failed_tasks = len(list((directory / "isolated-tasks" / "failed").glob("*.json")))
@@ -176,6 +194,9 @@ def execute_batch(batch_id: str, *, publish=False, execute=run_task) -> dict:
         "completedModelTasks": completed_tasks, "failedWorkerAttempts": failed_tasks,
         "schemaCorrectionTasks": len(list((directory / "isolated-tasks").glob("*schema*.json"))),
         "reportFile": str(directory / "topic-review-report.json"), "published": publish}
+    if subtitle_report is not None:
+        summary["subtitleRecheckStatus"] = subtitle_report["status"]
+        summary["subtitleDoubtCount"] = sum(len(item["issues"]) for item in subtitle_report["items"])
     write_json(directory / "rerun-summary.json", summary)
     update_manifest(batch_id, artifacts={"rerunSummary": "rerun-summary.json", "feishuRows": "feishu-rows.json"})
     return summary
@@ -186,6 +207,9 @@ def publish_rows(batch_id: str, rows: list, report: dict):
     base, table, _ = f._target(batch_id)
     fields = f._api("GET", f"/bitable/v1/apps/{base}/tables/{table}/fields").get("items", [])
     by_name = {item["field_name"]: item for item in fields}
+    from .subtitle_recheck import enabled as recheck_enabled
+    if recheck_enabled(read_manifest(batch_id)):
+        f.require_subtitle_doubt_field(base, table)
     if by_name.get("AI审核结论", {}).get("type") != 3 or by_name.get("AI审核意见", {}).get("type") != 1:
         raise IsolatedAgentError("AI审核两列类型与约定不符，未写入")
     write_json(job_dir(batch_id) / "feishu-fields-before.json", fields)
@@ -203,9 +227,10 @@ def publish_rows(batch_id: str, rows: list, report: dict):
             for key in ("title", "shortTitle", "content", "account", "source", "uRange", "status", "highlightContent", "productionProgress"):
                 if previous.get(key) != row.get(key):
                     raise IsolatedAgentError(f"D{row['index']} 已有人工字段与锁定方案不同，停止而不覆盖：{key}")
-            if any(previous.get(key) != row[key] for key in ("aiReviewVerdict", "aiReviewOpinion")):
+            if any(previous.get(key) != row[key] for key in ("aiReviewVerdict", "aiReviewOpinion", "progressNote")):
                 ai_updates.append({"record_id": previous["recordId"], "fields": {
-                    "AI审核结论": row["aiReviewVerdict"], "AI审核意见": row["aiReviewOpinion"]}})
+                    "AI审核结论": row["aiReviewVerdict"], "AI审核意见": row["aiReviewOpinion"],
+                    f.COL_PROGRESS_NOTE: row["progressNote"]}})
     missing = [{"fields": expected_fields[row["index"]]} for row in rows if row["index"] not in existing]
     for offset in range(0, len(missing), 200):
         response = f._api("POST", f"/bitable/v1/apps/{base}/tables/{table}/records/batch_create",
@@ -220,7 +245,7 @@ def publish_rows(batch_id: str, rows: list, report: dict):
         raise IsolatedAgentError("飞书新增条数不一致")
     for row in rows:
         actual = found[row["index"]]
-        for key in ("title", "shortTitle", "content", "account", "source", "uRange", "aiReviewVerdict", "aiReviewOpinion", "status", "highlightContent", "productionProgress"):
+        for key in ("title", "shortTitle", "content", "account", "source", "uRange", "aiReviewVerdict", "aiReviewOpinion", "status", "highlightContent", "productionProgress", "progressNote"):
             if actual.get(key) != row.get(key):
                 raise IsolatedAgentError(f"D{row['index']} 写后核验字段不一致：{key}")
     write_json(job_dir(batch_id) / "feishu-publish-audit.json", {
@@ -247,8 +272,10 @@ def main():
         parser.error("必须二选一提供 --parent（新建）或 --job（恢复）")
     batch_id = args.job or derive(args.parent)
     print(json.dumps({"derivedBatchId": batch_id}, ensure_ascii=False), flush=True)
-    print(json.dumps(execute_batch(batch_id, publish=args.publish), ensure_ascii=False), flush=True)
+    summary = execute_batch(batch_id, publish=args.publish)
+    print(json.dumps(summary, ensure_ascii=False), flush=True)
+    return 1 if summary.get("subtitleRecheckStatus") == "failed" else 0
 
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(main())

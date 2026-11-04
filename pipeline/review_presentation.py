@@ -29,6 +29,16 @@ def verdict_label(item: dict) -> str:
     return {"reject": "淘汰", "needs_human": "需人工判断"}[item["decision"]]
 
 
+def brief_acceptance_reason(item: dict) -> str:
+    """Keep a short reason from the final review, after any repair."""
+    review = item["review"]
+    reason = re.sub(r"^(?:建议保留|可以使用|保留|要)(?:[。；;，,：:\s]+|$)", "",
+                    str(review["summary"]).strip())
+    reason = reason or review["completenessReason"]
+    reason = re.split(r"[。；;\n]", reason, maxsplit=1)[0].strip()
+    return reason if len(reason) <= 80 else reason[:79] + "…"
+
+
 def brief_rejection_reason(item: dict) -> str:
     """Summarize actual gate blockers, never a model summary that may say '要'."""
     if item.get("deduplication"):

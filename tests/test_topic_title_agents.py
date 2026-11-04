@@ -158,10 +158,26 @@ def test_topic_agent_accepts_protected_brand_spelling():
 
 def test_topic_agent_rejects_short_clip_and_title_leakage():
     rows = utterances(step_ms=9000)
-    with pytest.raises(TopicProposalError, match="40~600"):
+    with pytest.raises(TopicProposalError, match="40~360"):
         validate_topic_payload(
             topic_payload([topic()], rows, 1), rows,
             batch_id="b1", fingerprint=source_fingerprint(rows), target_count=1)
+
+
+def test_topic_agent_enforces_six_minute_limit_at_millisecond_precision():
+    rows = utterances(count=24)
+    proposal = topic(end=23)
+    rows[-1]["end_time"] = 360000
+    checked = validate_topic_payload(
+        topic_payload([proposal], rows), rows,
+        batch_id="b1", fingerprint=source_fingerprint(rows))
+    assert checked[0]["durationMs"] == 360000
+
+    rows[-1]["end_time"] += 1
+    with pytest.raises(TopicProposalError, match=r"360\.001s.*40~360"):
+        validate_topic_payload(
+            topic_payload([proposal], rows), rows,
+            batch_id="b1", fingerprint=source_fingerprint(rows))
 
 
 def test_topic_agent_rejects_hook_in_first_five_seconds_over_three_sentences_or_five_seconds():

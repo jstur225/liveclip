@@ -9,24 +9,24 @@ from .core.job import job_dir, read_manifest
 from .core.utils import read_json, write_json
 from .ip_profiles import profile_from_manifest
 from .isolated_agent import IsolatedAgentError, fingerprint, run_task
-from .topic_agent import (MAX_DURATION_S, SEMANTIC_COMPLETENESS_RULES,
+from .topic_agent import (DURATION_RANGE, SEMANTIC_COMPLETENESS_RULES,
                           TopicProposalError, apply_proposals, prepare_task, source_fingerprint, validate_topic_payload)
 
 AUDIT_JSON = "topic-generation-audit.json"
+SOURCE_WINDOW_OVERLAP_S = 600
 POLICY = {"version": 1, "enabled": True, "backend": "fresh-hermes-no-tools-v1",
           "storyFirst": True, "openingSearch": True, "binaryDecisions": True,
           "sourceWindowBytes": 60000, "requestBytes": 76000}
 STORY_INSTRUCTIONS = """你先为直播原文识别完整故事或完整论述，不制作短切片、不写标题。
-找出背景或问题、展开、结果或结论所在的连续范围。三到七分钟的完整表达正常保留，
-40秒不是选段目标；不要只寻找一句金句或一分钟知识点。窗口不含完整故事时明确标记缺口，
+找出背景或问题、展开、结果或结论所在的连续范围。超过6分钟的完整故事也记录其范围，供下一步识别可独立成立的分点。
+不要只寻找一句金句或一分钟知识点。窗口不含完整故事时明确标记缺口，
 不要发明外部内容。只返回JSON：{"stories":[{"startUtteranceIndex":全局U编号,
 "endUtteranceIndex":全局U编号,"summary":"这一整体在讲什么","complete":true或false,
 "reason":"背景、展开和收束在哪里；若不完整说明缺什么"}]}。没有独立主题可返回空数组。"""
-INSTRUCTIONS = """从提供的连续原文选出可独立发布的片段，不写传播标题。没有数量配额，
-先依据storyMap保留有价值的完整故事/论述，再选择可独立成立且观看价值不同的分点或相邻分点组合，
-不机械穷举。没有storyMap时也先识别整体。三到七分钟的完整故事不要压成一分钟；
-分点依赖整体才能理解时保留整体。只使用材料里的全局U编号。
-每条40~600秒，无偏好时长；40秒是下限而非目标。正文不能拼接不连续原文。
+INSTRUCTIONS = f"正文时长为{DURATION_RANGE}（含两端）。" + """从提供的连续原文选出可独立发布的片段，不写传播标题。没有数量配额，
+先依据storyMap保留符合时长且有价值的完整故事/论述，再选择可独立成立且观看价值不同的分点或相邻分点组合，
+不机械穷举。没有storyMap时也先识别整体。整体超时且无法拆出合格分点时跳过。
+只使用材料里的全局U编号。正文不能拼接不连续原文。
 允许把正文内部<=5秒的连续原话作为片头高光，再接回连续正文；这是合法前置，不是拼接正文。
 不得改写原文。没有合格内容就返回空proposals和原因。
 每条包括 topicIndex(从1连续), startUtteranceIndex, endUtteranceIndex,
@@ -69,7 +69,7 @@ def validate_story_map(result: dict, start: int, end: int) -> list:
 
 
 def source_windows(utterances: list, *, max_bytes: int = 16000) -> list[tuple[int, int]]:
-    """600s overlap ensures any permitted <=600s clip can cross a chunk boundary.
+    """Keep surrounding context for story mapping and clips at window boundaries.
 
     If the configured byte budget cannot hold that overlap plus forward progress,
     fail explicitly instead of silently losing a whole story.
@@ -89,12 +89,12 @@ def source_windows(utterances: list, *, max_bytes: int = 16000) -> list[tuple[in
         windows.append((start, end))
         if end == len(utterances) - 1:
             break
-        cutoff = utterances[end]["end_time"] - MAX_DURATION_S * 1000
+        cutoff = utterances[end]["end_time"] - SOURCE_WINDOW_OVERLAP_S * 1000
         next_start = start
         while next_start <= end and utterances[next_start]["end_time"] <= cutoff:
             next_start += 1
         if next_start <= start:
-            raise IsolatedAgentError("输入预算不能容纳600秒重叠和新原文，请提高预算；未切断完整故事")
+            raise IsolatedAgentError(f"输入预算不能容纳{SOURCE_WINDOW_OVERLAP_S}秒重叠和新原文，请提高预算；未切断完整故事")
         start = next_start
     return windows
 
@@ -216,7 +216,7 @@ def run(batch_id: str, *, execute=run_task) -> dict:
                 except TopicProposalError as remaining_error:
                     final_fix = execute(directory, f"topics-{number:04d}-point-{position:04d}", INSTRUCTIONS +
                         "\n这是指定候选最后一次结构纠错，只返回这一条候选的proposals数组。"
-                        "按毫秒时间戳计算40~600秒。缺少40秒时只能补当前意思的必要连续上下文，不能凑入无关句。",
+                        f"按毫秒时间戳计算{DURATION_RANGE}。不足40秒时只能补当前意思的必要连续上下文，不能凑入无关句。",
                         {"batchId": batch_id, "accounts": profile["accounts"],
                          "source": source_rows(utterances, start, end), "targetPosition": position,
                          "previousCandidate": item, "validationError": str(remaining_error)})

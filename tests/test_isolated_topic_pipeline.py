@@ -12,7 +12,7 @@ import pipeline.topic_review as review
 import pipeline.title_agent as titles
 import pipeline.workflow as workflow
 import pipeline.feishu_sync as feishu
-from pipeline.review_presentation import REVIEW_FIELDS, ROW_FIELDS, presentation
+from pipeline.review_presentation import REVIEW_FIELDS, ROW_FIELDS, presentation, brief_acceptance_reason
 from pipeline.correction_lexicon import build_snapshot
 from pipeline.core.utils import read_json, write_json
 
@@ -58,6 +58,19 @@ def judgment(material, **overrides):
     return result
 
 
+@pytest.mark.parametrize("summary, expected", [
+    ("要。正文完整回答职业选择问题；受众较垂直。", "正文完整回答职业选择问题"),
+    ("建议保留。拒客故事完整，有明确客群筛选建议。", "拒客故事完整，有明确客群筛选建议"),
+    ("要求明确分工的案例能独立看懂。", "要求明确分工的案例能独立看懂"),
+    ("要。", "对象、展开和结论齐备"),
+])
+def test_brief_acceptance_reason_uses_final_review(summary, expected):
+    item = {"decision": "pass", "review": {
+        "summary": summary, "completenessReason": "对象、展开和结论齐备"},
+        "initialReview": {"summary": "修复前没有交代背景"}}
+    assert brief_acceptance_reason(item) == expected
+
+
 @pytest.fixture
 def batch(tmp_path, monkeypatch):
     monkeypatch.setattr(jobs, "JOBS_DIR", tmp_path / "jobs")
@@ -93,7 +106,7 @@ def test_source_windows_preserve_every_allowed_clip_across_boundaries():
     assert windows[0][0] == 0 and windows[-1][1] == len(rows) - 1
     for start in range(len(rows)):
         for end in range(start, len(rows)):
-            if rows[end]["end_time"] - rows[start]["start_time"] <= 600000:
+            if rows[end]["end_time"] - rows[start]["start_time"] <= 360000:
                 assert any(a <= start <= end <= b for a, b in windows)
 
 
@@ -106,18 +119,18 @@ def test_story_first_preserves_long_whole_and_distinct_independent_point(batch):
     batch_id, directory = batch
     jobs.update_manifest(batch_id, isolated_topics=dict(producer.POLICY))
     write_json(directory / "semantic-source.json", {"result": {"utterances": source(40)}})
-    whole = candidate(end=27)
+    whole = candidate(end=23)
     point = {**candidate(index=2, start=4, end=8), "coreViewpoint": "团队分工的独立成交方法",
              "overlapReason": "前条为完整故事，本条单独说明成交方法的执行分工"}
     calls = []
     def execute(_, task, prompt, material):
         calls.append(task)
         if task.startswith("stories-"):
-            result = {"stories": [{"startUtteranceIndex": 0, "endUtteranceIndex": 27,
+            result = {"stories": [{"startUtteranceIndex": 0, "endUtteranceIndex": 23,
                 "summary": "从团队问题展开到成交办法的完整故事", "complete": True,
                 "reason": "开头提出问题，中段展开案例，末尾给出执行结论"}]}
         elif task.startswith("topics-"):
-            assert material["storyMap"][0]["endUtteranceIndex"] == 27
+            assert material["storyMap"][0]["endUtteranceIndex"] == 23
             assert "40秒是下限而非目标" in prompt
             result = {"proposals": [whole, point]}
         else:
@@ -125,10 +138,11 @@ def test_story_first_preserves_long_whole_and_distinct_independent_point(batch):
         return receipt("story-" + task, result)
     result = producer.run(batch_id, execute=execute)
     assert result["candidateCount"] == 2
-    assert result["candidates"][0]["durationMs"] == 409000
+    assert result["candidates"][0]["durationMs"] == 349000
     assert calls[0] == "stories-0001" and calls[1] == "topics-0001"
     assert read_json(directory / "story-map.json")["windows"][0]["stories"][0]["complete"]
     task = read_json(directory / topics.TASK_JSON)
+    assert task["policy"]["duration"]["maxSeconds"] == 360
     assert "preferredSeconds" not in task["policy"]["duration"]
 
 
@@ -242,8 +256,9 @@ def test_short_hook_includes_return_to_body_in_real_opening():
     assert "团队分工" in opening[1]["text"]
 
 
-def test_derived_rerun_prepares_titles_before_blind_binary_review(batch):
+def test_derived_rerun_prepares_titles_before_blind_binary_review(batch, monkeypatch):
     from pipeline import derived_topic_run as rerun
+    from pipeline import subtitle_recheck
     from pipeline.ip_profiles import build_profile_snapshot
     batch_id, directory = batch
     manifest = jobs.read_manifest(batch_id)
@@ -255,6 +270,12 @@ def test_derived_rerun_prepares_titles_before_blind_binary_review(batch):
     assert jobs.read_manifest(derived)["derivation"]["parentBatchId"] == batch_id
     assert not (jobs.job_dir(derived) / "topic-candidates.json").exists()
     calls = []
+    rechecked = []
+    def recheck(batch_id, *, rows, execute):
+        rechecked.append([row["index"] for row in rows if row["status"] == "选中"])
+        assert rows[0][subtitle_recheck.ROW_KEY] == subtitle_recheck.PENDING_TEXT
+        return {"status": "complete", "items": []}
+    monkeypatch.setattr(subtitle_recheck, "run", recheck)
 
     def execute(_, task, instructions, material, **kwargs):
         assert "OLD_CANDIDATE_SENTINEL" not in json.dumps(material)
@@ -275,6 +296,11 @@ def test_derived_rerun_prepares_titles_before_blind_binary_review(batch):
     result = rerun.execute_batch(derived, execute=execute)
     assert calls == ["stories-0001", "topics-0001", "title-0001", "open-0001", "review-0001"]
     assert result["要"] == 1 and result["不要"] == 0
+    assert rechecked == [[1]]
+    assert result["subtitleRecheckStatus"] == "complete"
+    rows = read_json(jobs.job_dir(derived) / "feishu-rows.json")["rows"]
+    assert rows[0]["progressNote"] == (
+        "AI结论：要；原因：目标受众能独立理解且获得执行办法；本轮仅选题审核，未启动制作。")
     assert review.load_report(derived)["items"][0]["sessionIds"][0] == "derived-title-0001"
     assert jobs.read_manifest(batch_id) == manifest
 
@@ -662,6 +688,7 @@ def test_reviewed_plan_push_and_freeze_need_no_human_selection(batch, monkeypatc
     rows = read_json(directory / "feishu-rows.json")["rows"]
     assert rows[0]["status"] == "选中"
     assert rows[0]["aiReviewVerdict"] == "通过"
+    assert "AI结论：要；原因：目标受众能独立理解且获得执行办法" in rows[0]["progressNote"]
     fields = feishu._record_fields(rows[0], batch_id)
     assert all(label in fields for label in ROW_FIELDS.values())
     assert "依据：" in fields["AI审核意见"]

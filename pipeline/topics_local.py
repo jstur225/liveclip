@@ -23,13 +23,14 @@ from pathlib import Path
 from .config import ensure_utf8_stdout
 from .core.job import job_dir, require_stage, advance_stage, read_manifest
 from .core.utils import is_punct, ms_to_clock, read_json, write_json
+from .topic_agent import MAX_DURATION_S, MIN_DURATION_S
 
 # 适用账号
 ACCOUNTS = ["研究院星座号", "商学院商业号"]
 HIGHLIGHT_PENDING_MARKER = "待高光Agent审核"
 NO_HIGHLIGHT_MARKER = "运用视频本身前5秒"
-MIN_CLIP_S = 40.0
-MAX_CLIP_S = 600.0
+MIN_CLIP_S = MIN_DURATION_S
+MAX_CLIP_S = MAX_DURATION_S
 MAX_EXTEND_S = 20.0
 
 

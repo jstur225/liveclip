@@ -105,7 +105,7 @@ Hermes 流程在字幕精修后使用受 run-id 约束的直接整批渲染；�
 
 ## 硬性规则
 
-1. 转录只用 SenseVoice，不得接回 faster-whisper。
+1. 首轮转录只用 SenseVoice，不得接回 faster-whisper。新登记独立选题批次的 `subtitleRecheck` v1 在选题后另用本地 Paraformer 做音频二次识别，差异只写 `ai字幕疑点`，人工确认后才修改 `内容`。完整契约见 `docs/AI_SUBTITLE_RECHECK_PLAN.md`。
 2. 转录和纠错结果统一为简体中文。
 3. 不复用旧选题、旧人工审核或历史字幕修改结果来冒充本轮纠错。
 4. 纠错提案必须由本地 Agent 结合前后文判断；不得用固定替换表冒充 Agent。

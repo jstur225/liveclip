@@ -91,6 +91,7 @@ FIELDS = [
          "未选中·不制作", "需人工处理")]}},
     {"field_name": "进度说明", "type": 1},
     *REVIEW_FIELDS,
+    {"field_name": "ai字幕疑点", "type": 1},
 ]
 COL_INDEX = "序号"
 COL_BATCH = "批次"
@@ -470,7 +471,30 @@ def _record_fields(row: dict, batch_id: str | None = None) -> dict:
     # Legacy rows must not clear AI columns or require a schema migration.
     if row.get("aiReviewVerdict"):
         fields.update({label: row[key] for key, label in ROW_FIELDS.items() if key in row})
+    from .subtitle_recheck import COL_DOUBTS, ROW_KEY
+    if ROW_KEY in row:
+        fields[COL_DOUBTS] = row[ROW_KEY]
     return fields
+
+
+def require_subtitle_doubt_field(base_token: str, table_id: str) -> None:
+    """Use the existing text field without changing any table schema."""
+    from .subtitle_recheck import COL_DOUBTS
+    page = ""
+    while True:
+        path = f"/bitable/v1/apps/{base_token}/tables/{table_id}/fields?page_size=100"
+        if page:
+            from urllib.parse import quote
+            path += "&page_token=" + quote(page, safe="")
+        response = _api("GET", path)
+        for field in response.get("items", []):
+            if field["field_name"] == COL_DOUBTS:
+                if field.get("type") != 1:
+                    raise FeishuError(f"{COL_DOUBTS}必须是文本字段")
+                return
+        page = response.get("page_token", "")
+        if not response.get("has_more") or not page:
+            raise FeishuError(f"选题表缺少已有的{COL_DOUBTS}文本字段")
 
 
 def ensure_ai_review_fields(base_token: str, table_id: str, *, apply: bool = True) -> list[str]:
@@ -615,6 +639,9 @@ def cmd_push(batch_id: str, replace: bool = False) -> int:
         if feishu_configured():
             base_token, table_id, _ = _target(batch_id)
             ensure_ai_review_fields(base_token, table_id)
+            from .subtitle_recheck import enabled as recheck_enabled
+            if recheck_enabled(manifest):
+                require_subtitle_doubt_field(base_token, table_id)
     d = job_dir(batch_id)
     from .publish_text_policy import (
         PublishTextPolicyError,
@@ -758,6 +785,8 @@ def fetch_remote_rows(batch_id: str | None = None) -> list[dict]:
                 "cover": fields.get("封面") or [],
                 "productionProgress": fields.get(COL_PRODUCTION_PROGRESS, ""),
                 "progressNote": _text_field(fields.get(COL_PROGRESS_NOTE)),
+                **({"aiSubtitleDoubts": _text_field(fields["ai字幕疑点"])}
+                   if "ai字幕疑点" in fields else {}),
                 **{key: _text_field(fields.get(label))
                    for key, label in ROW_FIELDS.items()},
             })

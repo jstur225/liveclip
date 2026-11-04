@@ -36,21 +36,24 @@ PROPOSALS_JSON = "topic-proposals.json"
 CANDIDATES_JSON = "topic-candidates.json"
 REVIEW_MD = "选题候选审阅稿.md"
 MIN_DURATION_S = 40.0
-MAX_DURATION_S = 600.0
+MAX_DURATION_S = 360.0
+DURATION_RANGE = f"{MIN_DURATION_S:g}~{MAX_DURATION_S:g} 秒"
+DURATION_POLICY = "40秒是下限而非目标。6分钟是上限；整体超时，只选能独立成立的分点或相邻分点组合。区间内按表达所需定边界。"
 COUNT_POLICY = "按素材实际内容产出，不设固定条数、最低配额或按时长折算的配额；不得凑数"
 SEMANTIC_COMPLETENESS_RULES = [
     "开头脱离前文也能理解，不从悬空指代或半句话开始",
     "开头不得是口头重启或前一句的重复复述；发现相邻复述必须人工判断边界",
     "中间包含观点展开、论据、方法或故事进展，结尾完成当前片段承诺的表达",
-    "先识别完整故事或完整论述的范围，保留理解所需的背景、展开、结果和收束；三到七分钟的完整故事应按实际需要保留，不优先切成一分钟",
-    "完整性以当前片段的意思为单位；先保留有价值的整体，再判断其中的分点能否独立成立",
+    "先识别完整故事或完整论述的范围，保留理解所需的背景、展开、结果和收束；符合时长范围的完整故事应按实际需要保留",
+    "完整性以当前片段的意思为单位；先保留符合时长且有价值的整体，再判断其中的分点能否独立成立",
     "完整故事、独立分点、相邻分点组合都可成为候选，但必须分别说明对象、核心意思和收束",
     "单点或组合若依赖被省略的案例、定义、前提或指代，必须补入连续上下文，否则不选",
     "开头承诺三个原因而只保留一个不算完整；应在原话允许时调整边界，不能改写口播补救",
     "不得因省略关键条件、否定、转折或限定范围而改变老师原意；结尾不带下一话题的无效尾巴",
     "不机械枚举所有分点组合；只保留能独立成立且有不同观看价值的版本",
     "completenessReason 必须说明本条属于整体、独立分点还是相邻分点组合，以及省略内容为何不影响理解",
-    "40秒是下限而非目标；无偏好时长，不为短而短，也不为凑40秒机械拼接无关句子",
+    DURATION_POLICY,
+    "不得为了凑40秒拼接无关句子，也不得为了卡6分钟截断关键背景、转折或结论",
 ]
 OVERLAP_POLICY = (
     "完全相同的范围禁止重复；覆盖较短片段达到60%仅触发差异说明，不能单凭重叠淘汰。"
@@ -281,7 +284,7 @@ def validate_topic_payload(payload: dict, utterances: list, *, batch_id: str,
         duration = _duration_s(utterances, start, end)
         if duration < MIN_DURATION_S or duration > MAX_DURATION_S:
             raise TopicProposalError(
-                f"D{topic_index} 时长 {duration:.1f}s，不在 40~600 秒范围内")
+                f"D{topic_index} 时长 {duration:.3f}s，不在 {DURATION_RANGE}范围内")
         pair = (start, end)
         if pair in seen_ranges:
             raise TopicProposalError(f"D{topic_index} 与其他候选范围完全重复")
@@ -367,7 +370,8 @@ def prepare_task(batch_id: str, *, target_count: int | None = None,
         "policy": {
             "ip": {"id": profile["id"], "name": profile["name"]},
             "agentScope": "只判断内容价值和语义边界，不生成标题",
-            "duration": {"minSeconds": 40, "maxSeconds": 600, "policy": "完整表达优先，无偏好时长；40秒是下限而非目标"},
+            "duration": {"minSeconds": int(MIN_DURATION_S), "maxSeconds": int(MAX_DURATION_S),
+                         "policy": DURATION_POLICY},
             "semanticCompleteness": SEMANTIC_COMPLETENESS_RULES,
             "hook": [
                 "可选；只在中后段确有强句时选择连续1~3句",
@@ -402,7 +406,7 @@ def prepare_task(batch_id: str, *, target_count: int | None = None,
     lines = [
         f"# 本地语义选题任务：{batch_id}", "",
         f"- IP：{profile['name']}",
-        f"- 数量：{COUNT_POLICY}", "- 硬门槛：40~600 秒；先保留完整故事或论述，无偏好时长",
+        f"- 数量：{COUNT_POLICY}", f"- 正文时长硬门槛：{DURATION_RANGE}",
         "- 只定内容和边界；禁止生成标题，标题由下一阶段 Agent 完成。",
         "- 每条必须说明开头、结尾、语义完整性和入选理由。",
         *(f"- {rule}" for rule in SEMANTIC_COMPLETENESS_RULES),

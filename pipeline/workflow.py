@@ -36,6 +36,7 @@ STATE_LABELS = {
     "ingested": "素材已登记", "transcribing": "转录中", "correcting": "纠错中",
     "selecting_topics": "选题中", "writing_titles": "标题生成中",
     "reviewing_topics": "独立审核选题中",
+    "rechecking_subtitles": "音频二次识别与字幕比对中",
     "pushing_feishu": "推送飞书中", "selecting_highlights": "高光审核中",
     "waiting_topic_review": "等待老师选题",
     "waiting_subtitle_edit": "等待真人剪辑精修字幕",
@@ -357,6 +358,8 @@ def ingest(source: str, origin: str = "", ip_id: str = "") -> dict:
     if os.environ.get("LIVECLIP_ISOLATED_TOPICS_ENABLED", "false").strip().lower() == "true":
         from .isolated_topics import POLICY as isolated_policy
         update_manifest(batch_id, isolated_topics=dict(isolated_policy))
+        from .subtitle_recheck import POLICY as subtitle_policy
+        update_manifest(batch_id, subtitle_recheck=dict(subtitle_policy))
     return _result(
         "command", batch_id, "transcribing", "ingest",
         f"{ip_profile['name']}素材已登记，批次 {batch_id}，开始执行转录。",
@@ -535,6 +538,17 @@ def next_action(batch_id: str) -> dict:
                 sys.executable, "-m", "pipeline.feishu_sync", "push", "--job", batch_id])
             return _set_action(batch_id, orchestration, "pushing_feishu", action)
         active_retest = (orchestration.get("retest") or {}).get("active")
+        from .subtitle_recheck import (enabled as recheck_enabled, artifact_is_current as recheck_current,
+                                      publication_is_current as recheck_published)
+        if (stage == "awaiting_selection" and not active_retest
+                and not orchestration.get("selectedIndexes") and recheck_enabled(manifest)
+                and (not recheck_current(batch_id) or (feishu_configured() and not recheck_published(batch_id)))):
+            argv = [sys.executable, "-m", "pipeline.subtitle_recheck", "--job", batch_id]
+            if feishu_configured():
+                argv.append("--publish")
+            action = _command(batch_id, "rechecking_subtitles", "subtitle_recheck", argv,
+                f"批次 {batch_id} 正在对通过选题做音频二次识别，疑点写入选题表。")
+            return _set_action(batch_id, orchestration, "rechecking_subtitles", action)
         from .isolated_topics import enabled as isolated_enabled
         if (stage == "awaiting_selection" and not active_retest
                 and isolated_enabled(manifest) and not orchestration.get("selectedIndexes")):
@@ -796,6 +810,12 @@ def signal(batch_id: str, event: str, event_id: str = "") -> dict:
                 return _ignore_signal(
                     batch_id, orchestration, event, event_id,
                     "当前不在等待老师选题节点", state_before)
+            from .subtitle_recheck import (enabled as recheck_enabled, artifact_is_current as recheck_current,
+                                          publication_is_current as recheck_published)
+            if recheck_enabled(manifest) and (not recheck_current(batch_id)
+                    or (feishu_configured() and not recheck_published(batch_id))):
+                return _ignore_signal(batch_id, orchestration, event, event_id,
+                    "字幕二次识别尚未完成，请先执行字幕二次识别", state_before)
             if feishu_configured():
                 from .feishu_sync import freeze_selection
                 selected = freeze_selection(batch_id)
