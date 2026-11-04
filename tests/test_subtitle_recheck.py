@@ -105,7 +105,7 @@ def test_completed_empty_issues_and_failed_recognition_are_distinct(batch):
             "reviewedIndexes": [row["index"] for row in material["original"]], "issues": []}}
     assert run(batch, execute=no_issues)["status"] == "complete"
     rows = read_json(batch[1] / "feishu-rows.json")["rows"]
-    assert "本轮无待核听疑点" in rows[0][recheck.ROW_KEY]
+    assert rows[0][recheck.ROW_KEY] == "无待核听项"
     assert recheck.artifact_is_current(batch[0])
     # A failed, differently configured backend cannot reuse the successful audio cache.
     class BrokenRecognizer(Recognizer):
@@ -347,8 +347,7 @@ def test_evidenced_typo_is_fixed_in_content_and_removed_from_doubts(correctable_
     rows = read_json(batch[1] / "feishu-rows.json")["rows"]
     assert "明确责任" in rows[0]["content"] and "折任" not in rows[0]["content"]
     assert "团队的" in rows[0]["content"]  # Preserve earlier human wording.
-    assert "已自动修正4项" in rows[0][recheck.ROW_KEY]
-    assert "本轮无待核听疑点" in rows[0][recheck.ROW_KEY]
+    assert rows[0][recheck.ROW_KEY] == "自动修正4项｜无待核听项"
     assert recheck.artifact_is_current(batch[0])
 
 

@@ -151,10 +151,12 @@ def doubt_text(item: dict) -> str:
                 + item.get("errorReason", "任务未完成"))
     issues = item["issues"]
     corrected = len(item.get("automaticCorrections", []))
-    prefix = f"已完成音频二次识别，已自动修正{corrected}项。"
+    prefix = f"自动修正{corrected}项｜" if corrected else ""
+    count = "".join(digit + "\ufe0f\u20e3" for digit in str(len(issues)))
+    summary = prefix + (f"待核听 {count} 处" if issues else "无待核听项")
     if not issues:
-        return prefix + "本轮无待核听疑点。"
-    lines = [prefix + f"剩余{len(issues)}处无法确认，待核听。"]
+        return summary
+    lines = [summary]
     for issue in issues:
         stamp = ms_to_clock(issue["startMs"], with_ms=False)
         lines.extend(["", f"[{stamp}] 原稿“{issue['originalQuote']}”｜二次识别“{issue['secondaryQuote']}”",
