@@ -133,7 +133,7 @@ writeback。没有有效封面契约或批次级 `enabled` 不为 `true` 的历�
 
 manifest 带 `isolatedTopics={version:1,enabled:true}` 的批次使用 `pipeline.isolated_topics run` 和 `pipeline.topic_review run` 两个普通 `command` 动作。必须原样执行返回命令；命令内部创建独立无工具会话，不得由群主会话代填结果或自行编写审计收据。审核自动触发，一条一个会话，最多一次修复后新会话复审，不需要老师再发送“开始审核”。
 
-该模式只推送审核通过项，并自动发出 `selection_done` 冻结制作集合，直接到原有真人字幕精修节点；不要插入“待老师选题”人工等待，也不要运行会改变已审核开头的旧高光任务。没有通过项时停止并给出报告；异常项保存在报告中，不得自行猜测通过。默认未启用，只有新登记且明确带契约的批次生效。配置、上下文预算和验证见 `docs/ISOLATED_TOPIC_PIPELINE.md`。
+新登记的 `humanTopicReview=true` 批次将AI通过项以“待选”推送，随后自动执行字幕二次识别和纠错，等待人工二审选题。人工在表格中改成“选中／弃选”，发送原有“选题好了”后才冻结制作集合，再进入真人字幕终稿节点；不得自动把AI通过项改为选中。识别尚未结束时收到的选题完成信号会保存，识别及回写完成后自动继续，无需重复提醒。不要运行会改变已审核开头的旧高光任务。没有通过项时停止并给出报告；缺少新标记的历史独立批次仍沿用原自动冻结方式。默认未启用，只有新登记且明确带契约的批次生效。配置、上下文预算和验证见 `docs/ISOLATED_TOPIC_PIPELINE.md`。
 
 - `command`：按 `command.argv` 原样执行。退出码为 0 后运行 `postSuccessCommand`（如有），再调用 `next`。
 - `agent_task`：普通任务先运行 `prepareCommand`（任务文件不存在时），完整阅读 `taskFile`，只填写 `proposalFile`，再依次运行 `dryRunCommand`、`applyCommand` 和 `postSuccessCommand`。`taskKind=cover_planning` 也按此标准流程执行，并先完整读取动作中声明的 Skill 与参考文件。`taskKind=cover_production` 是生产特例：完整读取不可变任务和同一 Skill，使用 `runnerCommand` 生成或恢复图片，亲自查看每张成图，再用运行脚本的 `record-qa` 记录通过或带完整修改理由的重试。前两次视觉失败必须修改完整提示词后再生成；第 3 次仍只有视觉问题时记录警告并接受。文件损坏、比例错误、缺产物或哈希不一致属于技术失败，不能强制接受。全部记录完成后运行 `finalizeCommand` 和 `postSuccessCommand`，再调用 `next`。

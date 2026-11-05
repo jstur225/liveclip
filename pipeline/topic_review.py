@@ -262,6 +262,8 @@ def locked_highlight(candidate: dict, utterances: list) -> str:
 
 def require_plan_review(batch_id: str) -> None:
     from .review_presentation import ROW_FIELDS, presentation
+    from .isolated_topics import human_review_required
+    expected_status = "待选" if human_review_required(read_manifest(batch_id)) else "选中"
     report = load_report(batch_id)
     directory = job_dir(batch_id)
     approved = {item["topicIndex"]: item for item in report["approvedCandidates"]}
@@ -283,7 +285,7 @@ def require_plan_review(batch_id: str) -> None:
         expected_body = "\n".join(
             f"[{ms_to_clock(u['start_time'], with_ms=False)}] {u['text']}"
             for u in utterances[candidate["startUtteranceIndex"]:candidate["endUtteranceIndex"] + 1])
-        if (row.get("status") != "选中" or row.get("content") != expected_body
+        if (row.get("status") != expected_status or row.get("content") != expected_body
                 or row.get("highlightContent") != locked_highlight(candidate, utterances)):
             raise IsolatedAgentError("飞书待推送内容或开头与审核版本不一致")
         display = presentation(decisions[row["index"]], report, utterances)

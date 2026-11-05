@@ -293,6 +293,68 @@ def test_controller_rechecks_before_freezing_then_keeps_human_confirmation(batch
     assert workflow.next_action(batch_id)["waitingFor"] == "teacher"
 
 
+def pending_batch(batch):
+    job.update_manifest(batch[0], isolated_topics={
+        'version': 1, 'enabled': True, 'backend': 'fresh-hermes-no-tools-v1', 'humanTopicReview': True})
+    for row in batch[2][:2]:
+        row['status'] = '待选'
+    write_json(batch[1] / 'feishu-rows.json', {'batchId': batch[0], 'rows': batch[2]})
+
+
+def test_pending_ai_passes_recheck_once_and_human_status_changes_keep_coverage(batch):
+    pending_batch(batch)
+    batch[2][2]['status'] = '待选'  # A row without an AI pass must still be excluded.
+    report = run(batch)
+    assert report['includePending'] and {i['index'] for i in report['items']} == {1, 2}
+    rows = read_json(batch[1] / 'feishu-rows.json')['rows']
+    assert rows[0]['status'] == rows[1]['status'] == '待选'
+    rows[0]['status'], rows[1]['status'] = '选中', '弃选'
+    assert recheck.artifact_is_current(batch[0], rows)
+    rows[1]['content'] = '弃选条目的后续修改不影响已选项'
+    assert recheck.artifact_is_current(batch[0], rows)
+    rows[1]['status'] = '选中'
+    assert not recheck.artifact_is_current(batch[0], rows)
+
+
+def test_newly_reactivated_unchecked_topic_cannot_bypass_subtitle_gate(batch):
+    pending_batch(batch)
+    batch[2][1]['status'] = '弃选'
+    report = run(batch, rows=batch[2])
+    assert [i['index'] for i in report['items']] == [1]
+    rows = read_json(batch[1] / 'feishu-rows.json')['rows']
+    rows[1]['status'] = '选中'
+    assert not recheck.artifact_is_current(batch[0], rows)
+
+
+def test_human_can_select_or_reject_during_pending_subtitle_check(batch, monkeypatch):
+    pending_batch(batch)
+    run(batch)
+    remote, updates = mock_remote(batch, monkeypatch)
+    before = copy.deepcopy(remote)
+    remote[0]['status'], remote[1]['status'] = '选中', '弃选'
+    recheck.publish(batch[0], before)
+    assert len(updates) == 2
+    assert remote[0]['status'] == '选中' and remote[1]['status'] == '弃选'
+    assert recheck.artifact_is_current(batch[0], remote)
+
+
+def test_pending_review_progress_sync_preserves_ai_rejected_rows(batch, monkeypatch):
+    from pipeline import topic_review
+    pending_batch(batch)
+    monkeypatch.setattr(topic_review, 'load_report', recheck.load_report)
+    monkeypatch.setattr(workflow, '_validate_transcription_duration', lambda *_: None)
+    monkeypatch.setattr(workflow, 'feishu_configured', lambda: True)
+    orchestration = workflow._orchestration(job.read_manifest(batch[0]))
+    orchestration['state'] = 'waiting_topic_review'
+    job.update_manifest(batch[0], orchestration=orchestration)
+    updates = []
+    monkeypatch.setattr(feishu, 'update_production_progress',
+                        lambda batch_id, status, note, indexes: updates.append(indexes))
+    monkeypatch.setattr(feishu, 'cmd_mirror', lambda *_: None)
+    workflow.reconcile(batch[0])
+    assert updates == [[1, 2]]
+
+
 def test_audio_windows_cover_source_gaps_and_use_absolute_times():
     rows = [{"start_time": 100000, "end_time": 110000}, {"start_time": 150000, "end_time": 160000}]
     windows = recheck.audio_windows(rows, 162000)

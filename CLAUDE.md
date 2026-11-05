@@ -4,7 +4,7 @@
 
 生产统一入口是 `pipeline.workflow`：素材登记后按顺序完成转录、纠错、选题、标题、飞书推送、高光、人工等待、字幕终稿、标题排版、整批渲染、封面和结果回写。`manifest.json` 是机器状态唯一真源；飞书人工标题、字幕、账号和选题状态是内容唯一真源。
 
-开发模式：仅带 `isolatedTopics` v1 契约的新批次使用独立进程选题与逐条盲审，审核通过后才生成标题、推送飞书并自动冻结，直接等待真人字幕精修；主会话不得代填独立执行收据，也不得插入旧高光或老师选题闸门。默认关闭，配置和验证见 `docs/ISOLATED_TOPIC_PIPELINE.md`；未知契约禁止回退旧流程。
+开发模式：仅带 `isolatedTopics` v1 契约的新批次使用独立进程选题与逐条盲审。新登记的 `humanTopicReview=true` 批次中，AI通过项生成标题并以“待选”写入飞书，自动做字幕二次识别与纠错，再等待人工二审选题；人工“选题好了”后冻结选中集合并等待字幕终稿。主会话不得代填独立执行收据，也不运行推送后的旧高光任务。缺少新标记的历史独立批次保留原自动冻结方式。默认关闭，配置和验证见 `docs/ISOLATED_TOPIC_PIPELINE.md`；未知契约禁止回退旧流程。
 
 Hermes 流程在字幕精修后使用受 run-id 约束的直接整批渲染；手工调用旧 `pipeline.render` 仍保留样片验收闸门。`xingzuo-cover` contract v1 已启用，`AUTO_COVER_PIPELINE_ENABLED=true`；带有效 `coverPipeline` v1 契约的批次在视频渲染完成后继续进行封面方案、生成、质检和回写。既有 manifest 和已完成批次不改写。
 

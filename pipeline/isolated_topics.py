@@ -15,7 +15,7 @@ from .topic_agent import (DURATION_RANGE, SEMANTIC_COMPLETENESS_RULES,
 AUDIT_JSON = "topic-generation-audit.json"
 SOURCE_WINDOW_OVERLAP_S = 600
 POLICY = {"version": 1, "enabled": True, "backend": "fresh-hermes-no-tools-v1",
-          "storyFirst": True, "openingSearch": True, "binaryDecisions": True,
+          "storyFirst": True, "openingSearch": True, "binaryDecisions": True, "humanTopicReview": True,
           "sourceWindowBytes": 60000, "requestBytes": 76000}
 STORY_INSTRUCTIONS = """你先为直播原文识别完整故事或完整论述，不制作短切片、不写标题。
 找出背景或问题、展开、结果或结论所在的连续范围。超过6分钟的完整故事也记录其范围，供下一步识别可独立成立的分点。
@@ -43,8 +43,15 @@ def enabled(manifest: dict) -> bool:
     if policy.get("enabled") is True:
         if policy.get("version") != 1 or policy.get("backend", POLICY["backend"]) != POLICY["backend"]:
             raise IsolatedAgentError("不支持的独立选题契约，禁止回退旧会话执行")
+        if "humanTopicReview" in policy and type(policy["humanTopicReview"]) is not bool:
+            raise IsolatedAgentError("人工二审策略必须为布尔值")
         return True
     return False
+
+
+def human_review_required(manifest: dict) -> bool:
+    """Only explicitly registered batches wait for a human topic decision."""
+    return enabled(manifest) and manifest["isolatedTopics"].get("humanTopicReview") is True
 
 
 def source_rows(utterances: list, start: int, end: int) -> list:

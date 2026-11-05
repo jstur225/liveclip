@@ -549,9 +549,18 @@ def next_action(batch_id: str) -> dict:
             action = _command(batch_id, "rechecking_subtitles", "subtitle_recheck", argv,
                 f"批次 {batch_id} 正在对通过选题做音频二次识别，疑点写入选题表。")
             return _set_action(batch_id, orchestration, "rechecking_subtitles", action)
-        from .isolated_topics import enabled as isolated_enabled
+        from .isolated_topics import enabled as isolated_enabled, human_review_required
         if (stage == "awaiting_selection" and not active_retest
-                and isolated_enabled(manifest) and not orchestration.get("selectedIndexes")):
+                and human_review_required(manifest) and orchestration.get("pendingSelectionSignal")
+                and not orchestration.get("selectedIndexes")):
+            pending = orchestration["pendingSelectionSignal"]
+            action = _command(batch_id, "waiting_topic_review", "complete_human_selection", [
+                sys.executable, "-m", "pipeline.workflow", "signal", "--job", batch_id,
+                "--event", "selection_done", "--event-id", pending.get("eventId") or "human-selection-after-recheck"])
+            return _set_action(batch_id, orchestration, "waiting_topic_review", action)
+        if (stage == "awaiting_selection" and not active_retest
+                and isolated_enabled(manifest) and not human_review_required(manifest)
+                and not orchestration.get("selectedIndexes")):
             from .topic_review import require_plan_review
             require_plan_review(batch_id)
             action = _command(batch_id, "waiting_topic_review", "auto_selection", [
@@ -759,6 +768,9 @@ def _feishu_url(batch_id: str | None = None) -> str:
 def _local_freeze(batch_id: str) -> list[int]:
     path = job_dir(batch_id) / "feishu-rows.json"
     data = read_json(path)
+    if any(row.get("status") == "选中" and row.get("aiReviewVerdict") in {"淘汰", "需人工判断"}
+           for row in data.get("rows", [])):
+        raise WorkflowError("尚未通过AI审核的例外项不能自动纳入本轮制作")
     selected = sorted(int(row["index"]) for row in data.get("rows", [])
                       if row.get("status") == "选中")
     if not selected:
@@ -794,6 +806,8 @@ def signal(batch_id: str, event: str, event_id: str = "") -> dict:
                 f"批次 {batch_id} 已处理过这条群消息，未重复执行。",
                 duplicate=True, event=event)
         if event == "selection_done":
+            from .isolated_topics import human_review_required
+            human_review = human_review_required(manifest)
             if (event in orchestration["acceptedSignals"]
                     or orchestration.get("selectedIndexes")):
                 orchestration["acceptedSignals"].setdefault(event, {
@@ -806,7 +820,10 @@ def signal(batch_id: str, event: str, event_id: str = "") -> dict:
                     batch_id, orchestration, "duplicate_signal",
                     f"批次 {batch_id} 的老师选题早已冻结，本次重复信号未再次操作飞书。",
                     duplicate=True, semanticDuplicate=True, event=event)
-            if orchestration["state"] not in {"waiting_topic_review", "selecting_highlights"}:
+            allowed_states = {"waiting_topic_review", "selecting_highlights"}
+            if human_review:
+                allowed_states.add("rechecking_subtitles")
+            if orchestration["state"] not in allowed_states:
                 return _ignore_signal(
                     batch_id, orchestration, event, event_id,
                     "当前不在等待老师选题节点", state_before)
@@ -814,6 +831,12 @@ def signal(batch_id: str, event: str, event_id: str = "") -> dict:
                                           publication_is_current as recheck_published)
             if recheck_enabled(manifest) and (not recheck_current(batch_id)
                     or (feishu_configured() and not recheck_published(batch_id))):
+                if human_review:
+                    orchestration["pendingSelectionSignal"] = {"eventId": event_id or None, "at": _now()}
+                    _save(batch_id, orchestration)
+                    return _result("wait_human", batch_id, orchestration["state"], "selection_pending_recheck",
+                        "已记录人工选题完成；字幕二次识别完成后自动继续，无需再次提醒。",
+                        deferred=True, event=event, waitingFor="subtitle_recheck")
                 return _ignore_signal(batch_id, orchestration, event, event_id,
                     "字幕二次识别尚未完成，请先执行字幕二次识别", state_before)
             if feishu_configured():
@@ -822,6 +845,7 @@ def signal(batch_id: str, event: str, event_id: str = "") -> dict:
             else:
                 selected = _local_freeze(batch_id)
             orchestration["selectedIndexes"] = selected
+            orchestration.pop("pendingSelectionSignal", None)
             orchestration["state"] = "waiting_subtitle_edit"
             orchestration["acceptedSignals"][event] = {
                 "eventId": event_id or None, "at": _now(),
@@ -1566,6 +1590,13 @@ def reconcile(batch_id: str) -> dict:
     if progress:
         from .feishu_sync import update_production_progress
         indexes = orchestration.get("selectedIndexes") or None
+        from .isolated_topics import human_review_required
+        if human_review_required(manifest) and not indexes and orchestration["state"] == "waiting_topic_review":
+            from .topic_review import load_report
+            indexes = [item["topicIndex"] for item in load_report(batch_id)["items"] if item["decision"] == "pass"]
+            if not indexes:
+                progress = None
+    if progress:
         update_production_progress(_feishu_record_batch_id(batch_id, orchestration), progress,
                                    STATE_LABELS[orchestration["state"]], indexes)
     from .feishu_sync import cmd_mirror

@@ -84,9 +84,10 @@ def _source_signature(source: Path) -> list[dict]:
     return [file_signature(path) for path in files]
 
 
-def _selected_rows(rows: list[dict], report: dict) -> list[dict]:
+def _selected_rows(rows: list[dict], report: dict, *, include_pending: bool = False) -> list[dict]:
     indexes = {item["topicIndex"] for item in report["items"] if item["decision"] == "pass"}
-    selected = [row for row in rows if int(row["index"]) in indexes and row.get("status") == "选中"]
+    statuses = {"待选", "选中"} if include_pending else {"选中"}
+    selected = [row for row in rows if int(row["index"]) in indexes and row.get("status") in statuses]
     if len({int(row["index"]) for row in rows}) != len(rows):
         raise SubtitleRecheckError("字幕二次识别的选题序号重复")
     if not indexes <= {int(row["index"]) for row in rows}:
@@ -94,9 +95,14 @@ def _selected_rows(rows: list[dict], report: dict) -> list[dict]:
     return selected
 
 
-def _content_fingerprint(rows: list[dict], report: dict) -> str:
+def _content_fingerprint(rows: list[dict], report: dict, *, include_pending: bool = False) -> str:
     return fingerprint([{"index": int(row["index"]), "content": row.get("content"), "uRange": row.get("uRange")}
-                        for row in _selected_rows(rows, report)])
+                        for row in _selected_rows(rows, report, include_pending=include_pending)])
+
+
+def _row_fingerprints(rows: list[dict], indexes: set[int]) -> dict:
+    return {str(int(row["index"])): fingerprint({"content": row.get("content"), "uRange": row.get("uRange")})
+            for row in rows if int(row["index"]) in indexes}
 
 
 def _runtime_settings() -> dict:
@@ -180,11 +186,22 @@ def artifact_is_current(batch_id: str, rows: list[dict] | None = None, *, requir
         report = read_json(path)
         review = load_report(batch_id)
         rows = rows if rows is not None else read_json(directory / "feishu-rows.json")["rows"]
-        expected = {int(row["index"]) for row in _selected_rows(rows, review)}
+        from .isolated_topics import human_review_required
+        include_pending = human_review_required(manifest)
+        expected = {int(row["index"]) for row in _selected_rows(rows, review, include_pending=include_pending)}
+        covered = {item["index"] for item in report["items"]}
+        current_content = report.get("contentFingerprint") == _content_fingerprint(rows, review)
+        coverage_current = covered == expected
+        if include_pending:
+            current_content = all(report.get("rowFingerprints", {}).get(key) == value
+                                  for key, value in _row_fingerprints(rows, expected).items())
+            approved = {item["topicIndex"] for item in review["items"] if item["decision"] == "pass"}
+            coverage_current = expected <= covered <= approved
         from .subtitle_resolution import RULES_FP as resolution_fp
         return (report.get("version") == 1 and report.get("status") == "complete"
                 and report.get("policy") == manifest.get("subtitleRecheck") == POLICY
-                and report.get("contentFingerprint") == _content_fingerprint(rows, review)
+                and report.get("includePending", False) == include_pending
+                and current_content and coverage_current
                 and report.get("reviewFingerprint") == fingerprint(review)
                 and report.get("sourceSignature") == _source_signature(Path(manifest["sourcePath"]))
                 and report.get("semanticFingerprint") == source_fingerprint(
@@ -194,8 +211,7 @@ def artifact_is_current(batch_id: str, rows: list[dict] | None = None, *, requir
                 and (not require_resolution or report.get("resolutionRulesFingerprint") == resolution_fp)
                 and all(file_signature(Path(entry["path"])) == entry
                         for entry in report.get("recognizer", {}).get("files", []))
-                and {item["index"] for item in report["items"]} == expected
-                and len(report["items"]) == len(expected)
+                and len(report["items"]) == len(covered)
                 and all(item["status"] == "complete" for item in report["items"]))
     except (OSError, ValueError, KeyError, TypeError):
         return False
@@ -236,12 +252,16 @@ def _run(batch_id: str, *, rows, recognizer, execute, lexicon_client) -> dict:
     local_path = directory / "feishu-rows.json"
     local_before = local_path.read_bytes() if local_path.exists() else None
     review = load_report(batch_id)
-    selected = _selected_rows(rows, review)
+    from .isolated_topics import human_review_required
+    include_pending = human_review_required(manifest)
+    selected = _selected_rows(rows, review, include_pending=include_pending)
     utterances = read_json(directory / "semantic-source.json")["result"]["utterances"]
     source = Path(manifest["sourcePath"])
     candidates = {item["topicIndex"]: item["effectiveCandidate"] for item in review["items"]}
     report = {"version": 1, "batchId": batch_id, "policy": POLICY,
-              "contentFingerprint": _content_fingerprint(rows, review),
+              "contentFingerprint": _content_fingerprint(rows, review, include_pending=include_pending),
+              "includePending": include_pending,
+              "rowFingerprints": _row_fingerprints(selected, {int(row["index"]) for row in selected}),
               "reviewFingerprint": fingerprint(review), "semanticFingerprint": source_fingerprint(utterances),
               "sourceSignature": _source_signature(source), "items": [], "status": "running"}
     report.update(comparisonRulesFingerprint=fingerprint(INSTRUCTIONS), runtimeSettings=_runtime_settings())
@@ -261,6 +281,7 @@ def _run(batch_id: str, *, rows, recognizer, execute, lexicon_client) -> dict:
         report["sourceIdentity"] = source_id
         from .subtitle_resolution import RULES_FP as resolution_fp
         can_resume = (previous_report.get("status") == "failed"
+                      and previous_report.get("includePending", False) == include_pending
                       and previous_report.get("resolutionRulesFingerprint") == resolution_fp
                       and all(previous_report.get(key) == report.get(key) for key in (
                           "policy", "contentFingerprint", "reviewFingerprint", "semanticFingerprint",
@@ -381,7 +402,9 @@ def _run(batch_id: str, *, rows, recognizer, execute, lexicon_client) -> dict:
 def _save_result(batch_id, report, rows, local_before):
     directory = job_dir(batch_id)
     local_path = directory / "feishu-rows.json"
-    report["contentFingerprint"] = _content_fingerprint(rows, load_report(batch_id))
+    report["contentFingerprint"] = _content_fingerprint(rows, load_report(batch_id),
+                                                       include_pending=report.get("includePending", False))
+    report["rowFingerprints"] = _row_fingerprints(rows, {item["index"] for item in report["items"]})
     report["status"] = "complete" if all(item["status"] == "complete" for item in report["items"]) else "failed"
     report["completedAt"] = int(time.time())
     write_json(directory / REPORT_JSON, report)
@@ -456,6 +479,10 @@ def _publish(batch_id: str, before: list[dict]) -> None:
             continue
         previous, now = snapshots[index], by_index[index]
         for key in ("recordId", "content", "highlightContent", "uRange", "status", ROW_KEY):
+            if (key == "status" and report.get("includePending")
+                    and previous.get(key) in {"待选", "选中", "弃选"}
+                    and now.get(key) in {"待选", "选中", "弃选"}):
+                continue
             if previous.get(key) != now.get(key):
                 raise SubtitleRecheckError(f"D{index} 的{key}已被修改，请读取当前表格后重新比对")
         if previous.get(ROW_KEY) not in (None, "", PENDING_TEXT, row[ROW_KEY], last_values.get(str(index))):

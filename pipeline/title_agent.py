@@ -444,6 +444,7 @@ def apply_proposals(batch_id: str, proposals_path: str | None = None,
         plan, utterances, manifest.get("sourcePath", ""),
         material_type, default_accounts=profile["accounts"], source_manifest=manifest)
     if isolated_enabled(manifest):
+        from .isolated_topics import human_review_required
         from .topic_review import locked_highlight
         from .review_presentation import presentation, brief_acceptance_reason
         review_report = load_report(batch_id)
@@ -451,10 +452,11 @@ def apply_proposals(batch_id: str, proposals_path: str | None = None,
         plan_by_index = {item["index"]: item for item in plan}
         for row in rows:
             row.update(presentation(decisions[row["index"]], review_report, utterances))
-            row["status"] = "选中"
-            row["productionProgress"] = "待真人剪辑审字幕"
+            row["status"] = "待选" if human_review_required(manifest) else "选中"
+            row["productionProgress"] = "待老师选题" if human_review_required(manifest) else "待真人剪辑审字幕"
             row["progressNote"] = (
-                f"AI结论：要；原因：{brief_acceptance_reason(decisions[row['index']])}；等待真人精修字幕")
+                f"AI结论：要；原因：{brief_acceptance_reason(decisions[row['index']])}；"
+                + ("等待人工二审选题" if human_review_required(manifest) else "等待真人精修字幕"))
             row["highlightContent"] = locked_highlight(plan_by_index[row["index"]], utterances)
         from .subtitle_recheck import enabled as recheck_enabled, ROW_KEY, PENDING_TEXT
         if recheck_enabled(manifest):

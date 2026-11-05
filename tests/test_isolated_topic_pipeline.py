@@ -272,7 +272,7 @@ def test_derived_rerun_prepares_titles_before_blind_binary_review(batch, monkeyp
     calls = []
     rechecked = []
     def recheck(batch_id, *, rows, execute):
-        rechecked.append([row["index"] for row in rows if row["status"] == "选中"])
+        rechecked.append([row["index"] for row in rows if row["status"] == "待选"])
         assert rows[0][subtitle_recheck.ROW_KEY] == subtitle_recheck.PENDING_TEXT
         return {"status": "complete", "items": []}
     monkeypatch.setattr(subtitle_recheck, "run", recheck)
@@ -299,6 +299,7 @@ def test_derived_rerun_prepares_titles_before_blind_binary_review(batch, monkeyp
     assert rechecked == [[1]]
     assert result["subtitleRecheckStatus"] == "complete"
     rows = read_json(jobs.job_dir(derived) / "feishu-rows.json")["rows"]
+    assert rows[0]["status"] == "待选" and rows[0]["productionProgress"] == "待老师选题"
     assert rows[0]["progressNote"] == (
         "AI结论：要；原因：目标受众能独立理解且获得执行办法；本轮仅选题审核，未启动制作。")
     assert review.load_report(derived)["items"][0]["sessionIds"][0] == "derived-title-0001"
@@ -708,6 +709,62 @@ def test_legacy_job_is_not_opted_into_new_execution(batch):
     batch_id, _ = batch
     jobs.update_manifest(batch_id, isolated_topics=None)
     assert workflow.next_action(batch_id)["step"] == "topics"
+
+
+@pytest.mark.parametrize('early_confirmation', [False, True])
+def test_human_review_waits_after_automatic_pending_subtitle_check(batch, monkeypatch, early_confirmation):
+    from types import SimpleNamespace
+    from pipeline import subtitle_recheck as recheck
+    batch_id, directory = batch
+    policy = {**jobs.read_manifest(batch_id)['isolatedTopics'], 'humanTopicReview': True}
+    jobs.update_manifest(batch_id, isolated_topics=policy, subtitle_recheck=dict(recheck.POLICY))
+    generate(batch)
+    review.run(batch_id, execute=lambda _, task, prompt, material: receipt('new-' + task, judgment(material)))
+    lexicon = build_snapshot([], fetched_at='test')
+    monkeypatch.setattr(titles, 'load_publish_lexicon', lambda: lexicon)
+    monkeypatch.setattr(titles, 'record_job_policy_report', lambda *_, **__: {})
+    titles.prepare_task(batch_id)
+    payload = read_json(directory / titles.PROPOSALS_JSON)
+    payload['proposals'] = [{'topicIndex': 1, 'title': '团队分工的执行关键', 'shortTitle': '团队执行关键',
+        'formulaId': 7, 'evidence': '团队分工', 'reason': '正文指出团队分工落实到执行责任的关键'}]
+    write_json(directory / titles.PROPOSALS_JSON, payload)
+    titles.apply_proposals(batch_id)
+    review.require_plan_review(batch_id)
+    rows = read_json(directory / 'feishu-rows.json')['rows']
+    assert rows[0]['status'] == '待选'
+    assert rows[0]['productionProgress'] == '待老师选题'
+    jobs.update_manifest(batch_id, stage='awaiting_selection')
+    assert workflow.next_action(batch_id)['step'] == 'subtitle_recheck'
+    assert not jobs.read_manifest(batch_id)['orchestration'].get('selectedIndexes')
+    if early_confirmation:
+        rows[0]['status'] = '选中'
+        write_json(directory / 'feishu-rows.json', {'batchId': batch_id, 'rows': rows})
+        deferred = workflow.signal(batch_id, 'selection_done', 'human-done')
+        assert deferred['deferred']
+        assert not jobs.read_manifest(batch_id)['orchestration'].get('selectedIndexes')
+    class Recognizer:
+        configuration = {'backend': 'offline-independent-asr'}
+        def __call__(self, source, output, start, end):
+            return [{'startMs': start + 1, 'endMs': end - 1, 'text': '团队分工需要明确责任'}]
+    def compare(_, task, prompt, material):
+        return receipt('subtitle-' + task, {'reviewedIndexes': [part['index'] for part in material['original']], 'issues': []})
+    recheck.run(batch_id, recognizer=Recognizer(), execute=compare, lexicon_client=SimpleNamespace(fetch=lambda: lexicon))
+    action = workflow.next_action(batch_id)
+    if early_confirmation:
+        assert action['step'] == 'complete_human_selection'
+        assert 'human-done' in action['command']['argv']
+    else:
+        assert action['step'] == 'teacher_selection' and action['waitingFor'] == 'teacher'
+        rows = read_json(directory / 'feishu-rows.json')['rows']
+        assert rows[0]['status'] == '待选'
+        rows[0]['status'] = '选中'
+        write_json(directory / 'feishu-rows.json', {'batchId': batch_id, 'rows': rows})
+    workflow.signal(batch_id, 'selection_done', 'human-done')
+    manifest = jobs.read_manifest(batch_id)
+    assert manifest['orchestration']['selectedIndexes'] == [1]
+    assert not manifest['orchestration'].get('pendingSelectionSignal')
+    assert recheck.artifact_is_current(batch_id)
+    assert workflow.next_action(batch_id)['waitingFor'] == 'human_editor'
 
 
 def test_unsupported_isolated_policy_cannot_fall_back_to_self_review(batch):

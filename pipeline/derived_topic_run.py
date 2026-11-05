@@ -17,7 +17,7 @@ from . import config
 from .core.job import create_job, job_dir, read_manifest, update_manifest
 from .core.utils import ms_to_clock, read_json, write_json
 from .isolated_agent import IsolatedAgentError, fingerprint, run_task
-from .isolated_topics import POLICY, run as generate, source_rows
+from .isolated_topics import POLICY, run as generate, source_rows, human_review_required
 from .topic_review import load_report, locked_highlight, run as review
 from .review_presentation import presentation, brief_acceptance_reason, brief_rejection_reason
 from .title_agent import (FORMULA_LIBRARY, formula_library_fingerprint,
@@ -160,7 +160,8 @@ def execute_batch(batch_id: str, *, publish=False, execute=run_task) -> dict:
             "source": source_from_manifest(manifest, utterances[a]["start_time"], utterances[b]["end_time"]),
             "materialType": manifest.get("orchestration", {}).get("origin", {}).get("materialType", ""),
             "highlightContent": locked_highlight(candidate, utterances),
-            "status": "选中" if yes else "弃选", "productionProgress": "待真人剪辑审字幕" if yes else "未选中·不制作",
+            "status": ("待选" if human_review_required(manifest) else "选中") if yes else "弃选",
+            "productionProgress": ("待老师选题" if human_review_required(manifest) else "待真人剪辑审字幕") if yes else "未选中·不制作",
             "progressNote": (f"AI结论：{'要' if yes else '不要'}"
                 + f"；原因：{brief_acceptance_reason(item) if yes else brief_rejection_reason(item)}"
                 + "；本轮仅选题审核，未启动制作。"),
