@@ -1033,7 +1033,7 @@ def _approve_samples(batch_id: str, directory: Path, plan_fp: str,
     return 0
 
 
-def main() -> int:
+def _main() -> int:
     ensure_utf8_stdout()
     parser = argparse.ArgumentParser(description="录制环节（只消费布局批准计划）")
     parser.add_argument("--job", required=True, help="batch-id")
@@ -1050,6 +1050,9 @@ def main() -> int:
     args = parser.parse_args()
 
     manifest = read_manifest(args.job)
+    if manifest.get("singleRender") or manifest.get("renderTask"):
+        from .render_tasks import verify
+        verify(args.job)
     if manifest.get("stage") != "layout_ready":
         raise RenderGateError(
             f"批次 {args.job} 当前 stage={manifest.get('stage')}，正式录制必须是 layout_ready")
@@ -1252,34 +1255,66 @@ def main() -> int:
         print(f"❌ 缺少 {len(report['missing'])} 条成片：{report['missing']}")
         return 1
 
+    if args.workflow_full:
+        assert_current_run(args.job, args.run_id)
     if mode != "full" or args.out:
         print(f"[完成:{mode}] {len(plan)} 条 → {out_dir}；未发布、未推进 stage")
         return 0
 
-    # Date/batch-scoped publishing keeps the top-level output browsable while
-    # preventing stale files from another batch leaking into a retest.
-    retest = (manifest.get("orchestration") or {}).get("retest") or {}
-    active_retest_id = str(retest.get("id") or "") if retest.get("active") else ""
-    publish_dir = publish_directory(video, args.job, active_retest_id or None)
-    published = publish_rendered_files(
-        rendered, report["expectedIndexes"], publish_dir)
-    from .feishu_sync import write_rendered_paths
-    approved_by_index = {int(item["index"]): item for item in approved_plan}
-    remote_batch_id = str(retest.get("sourceBatchId") or args.job)
-    write_rendered_paths(remote_batch_id, [{
-        "index": index,
-        "recordId": approved_by_index[index].get("recordId"),
-        "path": absolute_output_path(path),
-    } for index, path in sorted(published.items())])
-    advance_stage(args.job, "rendered", artifacts={
-        "out": "out",
-        "publishOut": str(publish_dir),
-        "renderReport": "render-report.json",
-        "rendered": len(plan),
-        "sampleApproval": "sample-approval.json" if (directory / "sample-approval.json").exists() else None,
-    })
-    print(f"[完成] {len(plan)} 条成片（{report['durationSec']}s）→ {publish_dir}")
-    return 0
+    from .render_tasks import publication_lock
+    with publication_lock(args.job):
+        if args.workflow_full:
+            assert_current_run(args.job, args.run_id)
+        # Date/batch-scoped publishing keeps the top-level output browsable while
+        # preventing stale files from another batch leaking into a retest.
+        if manifest.get("singleRender") or manifest.get("renderTask"):
+            from .render_tasks import verify
+            verify(args.job)
+        retest = (manifest.get("orchestration") or {}).get("retest") or {}
+        active_retest_id = str(retest.get("id") or "") if retest.get("active") else ""
+        publish_dir = publish_directory(video, args.job, active_retest_id or None)
+        published = publish_rendered_files(
+            rendered, report["expectedIndexes"], publish_dir)
+        from .feishu_sync import write_rendered_paths
+        approved_by_index = {int(item["index"]): item for item in approved_plan}
+        remote_batch_id = str(retest.get("sourceBatchId") or args.job)
+        write_rendered_paths(remote_batch_id, [{
+            "index": index,
+            "recordId": approved_by_index[index].get("recordId"),
+            "path": absolute_output_path(path),
+        } for index, path in sorted(published.items())],
+            **({"record_key": manifest["renderTask"]["sourceRoundKey"],
+                "expected_fingerprint": manifest["renderTask"]["readbackFingerprint"]}
+               if manifest.get("renderTask") else {}))
+        advance_stage(args.job, "rendered", artifacts={
+            "out": "out",
+            "publishOut": str(publish_dir),
+            "renderReport": "render-report.json",
+            "rendered": len(plan),
+            "sampleApproval": "sample-approval.json" if (directory / "sample-approval.json").exists() else None,
+        })
+        print(f"[完成] {len(plan)} 条成片（{report['durationSec']}s）→ {publish_dir}")
+        return 0
+
+
+def assert_current_run(batch_id, run_id):
+    if not workflow_full_authorized(read_manifest(batch_id), run_id):
+        raise RenderGateError("制作任务已暂停、取消或运行编号变化；保留本地结果，禁止发布或回写")
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(add_help=False)
+    parser.add_argument("--job")
+    args, _ = parser.parse_known_args()
+    if not args.job:
+        return _main()
+    from .workflow import workflow_lock, WorkflowLocked
+    try:
+        # A separate execution lock spans encoding without blocking stop/cancel.
+        with workflow_lock(args.job, lock_name=".render.lock", recover_stale=False):
+            return _main()
+    except WorkflowLocked as error:
+        raise RenderGateError("同一任务已有渲染进程，不能重复启动") from error
 
 
 if __name__ == "__main__":

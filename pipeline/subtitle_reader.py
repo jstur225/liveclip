@@ -1030,14 +1030,25 @@ def compile_approved_plan(batch_id: str, rows: list[dict], base_plan: list[dict]
 
 
 def pin_retest_rows(rows: list[dict], manifest: dict) -> list[dict]:
-    """Restrict a video-only retest to its exact Feishu record identities."""
-    retest = (manifest.get("orchestration") or {}).get("retest") or {}
+    """Pin tasks and legacy frozen batches; later selections cannot leak in."""
+    orchestration = manifest.get("orchestration") or {}
+    retest = orchestration.get("retest") or {}
     pinned_record_ids = {
         str(value) for value in retest.get("recordIds") or []
         if str(value).strip()
-    } if retest.get("active") else set()
+    } if retest.get("active") else set(orchestration.get("selectedRecordIds") or [])
     if not pinned_record_ids:
-        return rows
+        # Old manifests may predate record-ID freezing. Keep their original
+        # index scope, rejecting ambiguity rather than admitting new selections.
+        indexes = set(orchestration.get("selectedIndexes") or [])
+        if not indexes:
+            return rows
+        filtered = [row for row in rows if int(row.get("index") or 0) in indexes]
+        if ({int(row["index"]) for row in filtered} != indexes
+                or len(filtered) != len(indexes)
+                or any(row.get("status") != "选中" for row in filtered)):
+            raise SubtitleReadbackError("冻结的制作记录缺失、重复或已取消选中，拒绝扩大生产集合")
+        return filtered
     filtered = [
         row for row in rows
         if str(row.get("recordId") or "") in pinned_record_ids
@@ -1046,6 +1057,8 @@ def pin_retest_rows(rows: list[dict], manifest: dict) -> list[dict]:
     if found != pinned_record_ids or len(filtered) != len(pinned_record_ids):
         raise SubtitleReadbackError(
             "单条重测的飞书 record-id 缺失或重复，拒绝扩大到其他记录")
+    if any(row.get("status") != "选中" for row in filtered):
+        raise SubtitleReadbackError("锁定的制作记录不再全部选中，不能缩减或扩大制作范围")
     return filtered
 
 
@@ -1061,6 +1074,9 @@ def main() -> int:
     args = parser.parse_args()
 
     manifest = read_manifest(args.job)
+    if manifest.get("singleRender") or manifest.get("renderTask"):
+        from .render_tasks import verify
+        verify(args.job)
     if manifest.get("stage") != "awaiting_selection":
         raise SubtitleReadbackError(
             f"批次 {args.job} 当前 stage={manifest.get('stage')}，必须是 awaiting_selection")
@@ -1082,7 +1098,10 @@ def main() -> int:
         from .feishu_sync import _pull_feishu, fetch_remote_rows
         retest = (manifest.get("orchestration") or {}).get("retest") or {}
         remote_batch = str(retest.get("sourceBatchId") or args.job)
-        if remote_batch == args.job:
+        if manifest.get("renderTask"):
+            from .render_tasks import fetch_rows
+            remote_rows = fetch_rows(manifest["renderTask"])
+        elif remote_batch == args.job:
             remote_rows = _pull_feishu(args.job)
         else:
             # A fresh-transcription retest reuses exactly one existing record;
@@ -1103,7 +1122,9 @@ def main() -> int:
 
     # 正式远程路径在落盘前再读一次，防止编译期间人工稿发生变化。
     if not args.local_snapshot:
-        if remote_batch == args.job:
+        if manifest.get("renderTask"):
+            remote_rows_after = fetch_rows(manifest["renderTask"])
+        elif remote_batch == args.job:
             remote_rows_after = _pull_feishu(args.job)
         else:
             remote_rows_after = fetch_remote_rows(remote_batch)
@@ -1111,6 +1132,9 @@ def main() -> int:
         after_fp = readback_fingerprint(rows_after)
         if after_fp != before_fp:
             raise SubtitleReadbackError("飞书人工稿在回读编译期间发生变化，请重新运行")
+    if manifest.get("singleRender") or manifest.get("renderTask"):
+        from .render_tasks import verify
+        verify(args.job)
 
     plan_fp = _fingerprint(approved)
     highlight_selection = {

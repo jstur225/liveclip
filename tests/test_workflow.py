@@ -282,7 +282,7 @@ def test_next_rejects_semantic_source_provenance_mismatch(isolated_jobs):
         workflow.next_action(batch_id)
 
 
-def test_selection_freeze_terminates_unselected_and_deduplicates_message(isolated_jobs,
+def test_selection_freeze_preserves_pending_and_deduplicates_message(isolated_jobs,
                                                                           monkeypatch):
     batch_id, directory = _job(isolated_jobs, "awaiting_selection", "waiting_topic_review")
     write_json(directory / "feishu-rows.json", {"batchId": batch_id, "rows": [
@@ -296,8 +296,8 @@ def test_selection_freeze_terminates_unselected_and_deduplicates_message(isolate
     assert job_state.read_manifest(batch_id)["orchestration"]["selectedIndexes"] == [1]
     rows = read_json(directory / "feishu-rows.json")["rows"]
     assert rows[0]["productionProgress"] == "待真人剪辑审字幕"
-    assert all(row["status"] == "弃选" for row in rows[1:])
-    assert all(row["productionProgress"] == "未选中·不制作" for row in rows[1:])
+    assert [row["status"] for row in rows[1:]] == ["待选", "弃选"]
+    assert all("productionProgress" not in row for row in rows[1:])
 
     duplicate = workflow.signal(batch_id, "selection_done", "om_selection")
     assert duplicate["duplicate"] is True
@@ -438,35 +438,23 @@ def test_legacy_placeholder_source_is_blocked_before_layout(isolated_jobs):
         workflow.next_action(batch_id)
 
 
-def test_prepare_record_retest_archives_outputs_and_pins_one_record(isolated_jobs):
+def test_retest_alias_requires_new_approved_request_without_archiving_parent(isolated_jobs, monkeypatch):
+    from pipeline import render_tasks
     batch_id, directory = _job(isolated_jobs, "completed", "completed")
-    write_json(directory / "feishu-rows.json", {"rows": [
-        {"index": 1, "recordId": "rec-one", "status": "选中"},
-        {"index": 2, "recordId": "rec-two", "status": "选中"},
-    ]})
-    write_json(directory / "subtitle-approved-plan.json", [{"index": 1}])
     (directory / "out").mkdir()
-    (directory / "out" / "01_old.mp4").write_bytes(b"old-video")
-
-    prepared = workflow.prepare_record_retest(batch_id, "rec-one")
-
-    manifest = job_state.read_manifest(batch_id)
-    retest = manifest["orchestration"]["retest"]
-    archive = directory / retest["archive"]
-    assert prepared["action"] == "command"
-    assert prepared["step"] == "retest_prepared"
-    assert manifest["stage"] == "awaiting_selection"
-    assert manifest["orchestration"]["state"] == "validating_subtitles"
-    assert manifest["orchestration"]["selectedIndexes"] == [1]
-    assert retest["recordIds"] == ["rec-one"]
-    assert retest["mode"] == "video_only"
-    assert (archive / "subtitle-approved-plan.json").exists()
-    assert (archive / "out" / "01_old.mp4").exists()
-    assert not (directory / "out").exists()
-    assert "尚未渲染" in prepared["replyText"]
-
-    next_step = workflow.next_action(batch_id)
-    assert next_step["step"] == "speech_activity"
+    old = directory / "out" / "old.mp4"
+    old.write_bytes(b"old-video")
+    before = (directory / "manifest.json").read_bytes()
+    calls = []
+    def prepare(batch, records, request, **kwargs):
+        calls.append((batch, records, request, kwargs))
+        return {"batchId": "isolated-child"}
+    monkeypatch.setattr(render_tasks, "prepare", prepare)
+    result = workflow.prepare_record_retest(batch_id, "rec-one", "request-two", subtitles_approved=True)
+    assert result["batchId"] == "isolated-child"
+    assert calls == [(batch_id, ["rec-one"], "request-two", {"subtitles_approved": True, "dry_run": False})]
+    assert old.read_bytes() == b"old-video"
+    assert (directory / "manifest.json").read_bytes() == before
 
 
 def test_prepare_fresh_retest_binds_one_old_record_after_timing_match(isolated_jobs):

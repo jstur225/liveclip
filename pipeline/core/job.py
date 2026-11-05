@@ -141,6 +141,14 @@ def read_manifest(batch_id: str) -> dict:
     return manifest
 
 
+def record_batch_key(batch_id: str) -> str:
+    """Use the stored Feishu row namespace when an existing job declares one."""
+    if not (job_dir(batch_id) / "manifest.json").exists():
+        return batch_id
+    round_info = read_manifest(batch_id)["orchestration"].get("topicRound") or {}
+    return str(round_info.get("key") or batch_id)
+
+
 def update_manifest(batch_id: str, *, stage=None, status=None, error=_UNSET,
                     artifacts=None, orchestration=None,
                     cover_pipeline=_UNSET) -> dict:

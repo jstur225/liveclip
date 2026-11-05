@@ -95,14 +95,14 @@ def test_progress_update_skips_legacy_row_without_index(monkeypatch):
     assert [item["record_id"] for item in captured] == ["r1"]
 
 
-def test_freeze_selection_marks_pending_as_rejected(monkeypatch):
+def test_freeze_selection_preserves_pending(monkeypatch):
     before = [
         {"index": 1, "recordId": "r1", "status": "选中"},
         {"index": 2, "recordId": "r2", "status": "待选"},
     ]
     after = [
         {**before[0], "productionProgress": "待真人剪辑审字幕"},
-        {**before[1], "status": "弃选", "productionProgress": "未选中·不制作"},
+        dict(before[1]),
     ]
     calls = {"count": 0}
     updates = []
@@ -114,8 +114,9 @@ def test_freeze_selection_marks_pending_as_rejected(monkeypatch):
     monkeypatch.setattr(feishu, "fetch_remote_rows", fetch)
     monkeypatch.setattr(feishu, "batch_update_record_fields", lambda value: updates.extend(value))
     assert feishu.freeze_selection("b1") == [1]
-    assert updates[1]["fields"]["状态"] == "弃选"
-    assert updates[1]["fields"]["制作进度"] == "未选中·不制作"
+    assert len(updates) == 1
+    assert updates[0]["record_id"] == "r1"
+    assert "状态" not in updates[0]["fields"]
 
 
 def test_data_not_ready_get_uses_bounded_backoff(monkeypatch):
