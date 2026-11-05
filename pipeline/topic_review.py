@@ -501,10 +501,10 @@ def run(batch_id: str, *, execute=run_task, prepare_candidate=None, binary=False
     def package_body(item):
         if item["decision"] != "pass":
             return item
-        from .title_agent import prepare_review_title
         candidate = item["effectiveCandidate"]
         takeaway = item["bodyReview"]["takeaway"]
-        effective, sessions = prepare_review_title(batch_id, candidate, utterances, takeaway, call)
+        effective, sessions = prepare_review_title(batch_id, candidate, utterances, takeaway, call,
+                                                   publish_lexicon=publish_lexicon)
         item["sessionIds"].extend(sessions)
         receipt, sessions = judge_opening(effective, task_id=f"open-{item['topicIndex']:04d}")
         item["sessionIds"].extend(sessions)
@@ -645,8 +645,13 @@ def run(batch_id: str, *, execute=run_task, prepare_candidate=None, binary=False
     decisions = evaluate_all(evaluate_body if body_first else evaluate, candidates)
     dedup_audit = finalize_overlaps(decisions, candidates, utterances, call, budget=budget)
     if body_first:
+        from . import config
+        from .title_agent import load_publish_lexicon, prepare_review_title
+        publish_lexicon = None
+        if (config.CORRECTION_LEXICON_BASE_TOKEN and config.CORRECTION_LEXICON_TABLE_ID
+                and any(item["decision"] == "pass" for item in decisions)):
+            publish_lexicon = load_publish_lexicon()
         decisions = evaluate_all(package_body, decisions)
-        from .title_agent import prepare_review_title
         used_titles = set()
         for item in decisions:
             if item["decision"] != "pass":
@@ -654,7 +659,8 @@ def run(batch_id: str, *, execute=run_task, prepare_candidate=None, binary=False
             candidate = item["effectiveCandidate"]
             if candidate["publishTitle"] in used_titles:
                 candidate, sessions = prepare_review_title(batch_id, candidate, utterances,
-                    item["bodyReview"]["takeaway"], call, reserved_titles=sorted(used_titles))
+                    item["bodyReview"]["takeaway"], call, reserved_titles=sorted(used_titles),
+                    publish_lexicon=publish_lexicon)
                 item["effectiveCandidate"] = candidate
                 item["sessionIds"].extend(sessions)
             used_titles.add(candidate["publishTitle"])

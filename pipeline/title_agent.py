@@ -206,7 +206,8 @@ def validate_title_payload(payload: dict, candidates: list, utterances: list, *,
     return sorted(results, key=lambda item: item["topicIndex"])
 
 
-def prepare_review_title(batch_id, candidate, utterances, takeaway, call, *, reserved_titles=()):
+def prepare_review_title(batch_id, candidate, utterances, takeaway, call, *,
+                         reserved_titles=(), publish_lexicon=None):
     """Prepare one grounded title without reopening a body decision."""
     from .isolated_topics import source_rows
     index = candidate["topicIndex"]
@@ -231,18 +232,24 @@ def prepare_review_title(batch_id, candidate, utterances, takeaway, call, *, res
         sessions.append(receipt["sessionId"])
         payload = {**receipt["result"], "batchId": batch_id, "sourceFingerprint": source_fp,
                    "formulaLibraryFingerprint": formula_fp}
+        if publish_lexicon is not None:
+            payload["publishLexiconFingerprint"] = publish_lexicon.fingerprint
         try:
             title, = validate_title_payload(payload, [candidate], utterances, batch_id=batch_id,
-                                            source_fp=source_fp, formula_fp=formula_fp)
+                                            source_fp=source_fp, formula_fp=formula_fp,
+                                            publish_lexicon=publish_lexicon)
             if title["title"] in reserved_titles:
                 raise TitleProposalError("主标题与本批已保留标题重复")
         except TitleProposalError as error:
             if suffix:
                 raise
             material = {**material, "validationError": str(error)}
+            prompt += "\n按校验反馈调整标题；发布词表可能使词变长，请缩短对应标题并保留原意。"
             continue
+        raw = payload["proposals"][0]
         return ({**candidate, "publishTitle": title["title"], "shortTitle": title["shortTitle"],
-                 "titleAudit": title, "titleSessionId": receipt["sessionId"]}, sessions)
+                 "titleAudit": title, "titleSessionId": receipt["sessionId"],
+                 "titleDraft": {key: raw[key] for key in ("title", "shortTitle")}}, sessions)
 
 
 def prepare_task(batch_id: str) -> dict:
@@ -451,7 +458,7 @@ def apply_proposals(batch_id: str, proposals_path: str | None = None,
             raise SystemExit("正文优先审核批次必须使用审核报告中的标题")
         payload = {"batchId": batch_id, "sourceFingerprint": source_fp, "formulaLibraryFingerprint": formula_fp,
                    "publishLexiconFingerprint": publish_lexicon.fingerprint,
-                   "proposals": [item["titleAudit"] for item in candidates]}
+                   "proposals": [{**item["titleAudit"], **item.get("titleDraft", {})} for item in candidates]}
     else:
         payload = read_json(proposals_path or str(directory / PROPOSALS_JSON))
     try:

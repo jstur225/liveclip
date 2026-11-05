@@ -317,7 +317,10 @@ def test_body_first_weak_opening_still_reaches_reviewed_title_and_pending_select
     batch_id, directory = batch
     generate(batch)
     jobs.update_manifest(batch_id, isolated_topics=dict(producer.POLICY))
-    monkeypatch.setattr(titles, "load_publish_lexicon", lambda: build_snapshot([]))
+    lexicon = build_snapshot([("lex-1", "她", "Ta")])
+    monkeypatch.setattr(titles, "load_publish_lexicon", lambda: lexicon)
+    monkeypatch.setattr(config, "CORRECTION_LEXICON_BASE_TOKEN", "base-offline")
+    monkeypatch.setattr(config, "CORRECTION_LEXICON_TABLE_ID", "table-offline")
     calls = []
 
     def execute(_, task, prompt, material):
@@ -327,7 +330,12 @@ def test_body_first_weak_opening_still_reaches_reviewed_title_and_pending_select
             result = {"complete": True, "faithful": True, "hasPayoff": True, "takeaway": "明确执行责任",
                       "reason": "正文讲清团队分工应明确执行责任", "evidence": [{"index": 0, "quote": "团队分工"}]}
         elif task.startswith("title-"):
-            result = {"proposals": [{"topicIndex": 1, "title": "团队分工先明确责任", "shortTitle": "明确分工",
+            first = "她认为团队分工需要明确每位成员的执行责任"
+            assert len(first) == 20
+            if task.endswith("schema2"):
+                assert "标题超过20字" in material["validationError"]
+            result = {"proposals": [{"topicIndex": 1,
+                "title": "团队分工先明确责任" if task.endswith("schema2") else first, "shortTitle": "明确分工",
                 "formulaId": 61, "evidence": "团队分工", "reason": "标题对应原文的执行责任"}]}
         elif task.startswith("pick-hooks-"):
             assert material["bodyTakeaway"] == "明确执行责任"
@@ -345,6 +353,7 @@ def test_body_first_weak_opening_still_reaches_reviewed_title_and_pending_select
     assert (item["effectiveCandidate"]["hook"] is not None) == (replacement_level == "medium")
     assert item["effectiveCandidate"]["startUtteranceIndex"] == 0
     assert item["effectiveCandidate"]["endUtteranceIndex"] == 3
+    assert "title-0001-schema2" in calls
     assert not any(task.startswith("repair-") for task in calls)
     assert review.load_report(batch_id)["counts"] == {"pass": 1, "reject": 0, "needs_human": 0}
     action = workflow.next_action(batch_id)
@@ -874,7 +883,7 @@ def test_nonproduction_reviews_are_visible_and_retry_preserves_human_text(batch,
 
     def api(method, path, body=None):
         if method == "GET" and "/fields" in path:
-            return {"items": REVIEW_FIELDS}
+            return {"items": [*REVIEW_FIELDS, {"field_name": "适用账号", "type": 3}]}
         if method == "GET" and "/records" in path:
             return {"items": [{"record_id": key, "fields": value} for key, value in remote.items()]}
         write_calls.append((method, path, body))
@@ -893,6 +902,8 @@ def test_nonproduction_reviews_are_visible_and_retry_preserves_human_text(batch,
     assert feishu.cmd_review_exceptions(batch[0]) == 0
     assert remote["rec1"]["AI审核结论"] == "需人工判断"
     assert remote["rec1"]["状态"] == "待选"
+    assert remote["rec1"]["适用账号"] == "商学院商业号"
+    assert feishu.fetch_remote_rows(batch[0])[0]["account"] == ["商学院商业号"]
     assert "前提" in remote["rec1"]["AI审核意见"]
     assert "关注动机" in remote["rec1"]["AI审核意见"]
     remote["rec1"]["标题"] = "老师修改的标题"

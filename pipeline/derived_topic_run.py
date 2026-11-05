@@ -213,7 +213,7 @@ def execute_batch(batch_id: str, *, publish=False, execute=run_task) -> dict:
 def publish_rows(batch_id: str, rows: list, report: dict):
     from . import feishu_sync as f
     base, table, _ = f._target(batch_id)
-    fields = f._api("GET", f"/bitable/v1/apps/{base}/tables/{table}/fields").get("items", [])
+    fields = list(f._selection_fields(base, table))
     by_name = {item["field_name"]: item for item in fields}
     from .subtitle_recheck import enabled as recheck_enabled
     if recheck_enabled(read_manifest(batch_id)):
@@ -227,7 +227,8 @@ def publish_rows(batch_id: str, rows: list, report: dict):
     existing = {int(row["index"]): row for row in before}
     if len(existing) != len(before):
         raise IsolatedAgentError("派生批次序号重复，拒绝追加")
-    expected_fields = {row["index"]: f._record_fields(row, batch_id) for row in rows}
+    account_type = f._account_field_type(fields)
+    expected_fields = {row["index"]: f._record_fields(row, batch_id, account_type=account_type) for row in rows}
     ai_updates = []
     for row in rows:
         previous = existing.get(row["index"])
