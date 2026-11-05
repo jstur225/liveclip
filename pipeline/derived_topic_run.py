@@ -137,7 +137,8 @@ def execute_batch(batch_id: str, *, publish=False, execute=run_task) -> dict:
     if manifest["stage"] in {"corrected", "sanitized"}:
         timed("generation", lambda: generate(batch_id, execute=call))
     if not (directory / "topic-review-report.json").exists():
-        timed("review", lambda: review(batch_id, execute=call, prepare_candidate=title, binary=True, workers=2))
+        prepare_title = None if manifest["isolatedTopics"].get("bodyFirstReview") is True else title
+        timed("review", lambda: review(batch_id, execute=call, prepare_candidate=prepare_title, binary=True, workers=2))
     report = load_report(batch_id)
     from .subtitle_recheck import enabled as recheck_enabled, PENDING_TEXT, ROW_KEY
     previous_path = directory / "feishu-rows.json"
@@ -150,10 +151,11 @@ def execute_batch(batch_id: str, *, publish=False, execute=run_task) -> dict:
         candidate = item["effectiveCandidate"]
         a, b = candidate["startUtteranceIndex"], candidate["endUtteranceIndex"]
         yes = item["decision"] == "pass"
+        display_title = candidate.get("publishTitle") or candidate["coreViewpoint"]
         rows.append({"batchId": batch_id, "index": item["topicIndex"],
-            "title": f"D{item['topicIndex']}｜{candidate['publishTitle']}",
-            "shortTitle": candidate["shortTitle"],
-            "videoDescription": candidate["publishTitle"] + "\n" + " ".join(build_publish_tags(candidate, manifest["ipProfile"])),
+            "title": f"D{item['topicIndex']}｜{display_title}",
+            "shortTitle": candidate.get("shortTitle", ""),
+            "videoDescription": display_title + "\n" + " ".join(build_publish_tags(candidate, manifest["ipProfile"])),
             "coreViewpoint": candidate["coreViewpoint"], "account": candidate["account"],
             "content": "\n".join(f"[{ms_to_clock(u['start_time'], with_ms=False)}] {u['text']}" for u in utterances[a:b+1]),
             "uRange": f"U{a:04d} - U{b:04d}",

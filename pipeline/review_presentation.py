@@ -45,6 +45,9 @@ def brief_rejection_reason(item: dict) -> str:
         value = item["deduplication"]
         reason = value["reason"]
         return f"与D{value['duplicateOf']}重复：" + (reason if len(reason) <= 48 else reason[:47] + "…")
+    if item.get("bodyReview"):
+        reason = item["bodyReview"]["reason"].strip()
+        return reason if len(reason) <= 80 else reason[:79] + "…"
     review = item["review"]
     structural = []
     if not review["complete"]:
@@ -78,6 +81,20 @@ def brief_rejection_reason(item: dict) -> str:
 
 
 def presentation(item: dict, report: dict, utterances: list) -> dict:
+    if item.get("bodyReview"):
+        body = item["bodyReview"]
+        reason = body["reason"] if item["decision"] == "pass" else brief_rejection_reason(item)
+        lines = ["原因：" + reason]
+        if body["hasPayoff"]:
+            lines.append("收获：" + body["takeaway"])
+        if item["decision"] == "pass":
+            lines.append("开头：" + item["openingAssessment"]["reason"])
+        evidence = body["evidence"][0]
+        stamp = ms_to_clock(utterances[evidence["index"]]["start_time"], with_ms=False)
+        lines.append(f"依据：[{stamp}] {evidence['quote']}")
+        if item.get("repairHistory"):
+            lines.append("高光：已换成片内原话，正文范围保持原样")
+        return {"aiReviewVerdict": verdict_label(item), "aiReviewOpinion": "\n".join(lines)}
     review = item["review"]
     blockers = []
     if item.get("deduplication"):

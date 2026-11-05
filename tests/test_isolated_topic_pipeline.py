@@ -149,7 +149,7 @@ def test_story_first_preserves_long_whole_and_distinct_independent_point(batch):
 def test_opening_search_finds_source_hook_without_shortening_complete_body(batch):
     batch_id, _ = batch
     generate(batch)
-    jobs.update_manifest(batch_id, isolated_topics={**producer.POLICY, "storyFirst": False})
+    jobs.update_manifest(batch_id, isolated_topics={**producer.POLICY, "storyFirst": False, "bodyFirstReview": False})
     calls = []
     def execute(_, task, prompt, material):
         calls.append(task)
@@ -179,7 +179,7 @@ def test_opening_search_finds_source_hook_without_shortening_complete_body(batch
 def test_all_opening_options_weak_rejects_without_changing_story_or_human_gate(batch):
     batch_id, _ = batch
     generate(batch)
-    jobs.update_manifest(batch_id, isolated_topics={**producer.POLICY, "storyFirst": False})
+    jobs.update_manifest(batch_id, isolated_topics={**producer.POLICY, "storyFirst": False, "bodyFirstReview": False})
     def execute(_, task, prompt, material):
         assert not task.startswith("repair-")
         if "hooks-" in task or "hookfinal-" in task:
@@ -256,7 +256,7 @@ def test_short_hook_includes_return_to_body_in_real_opening():
     assert "团队分工" in opening[1]["text"]
 
 
-def test_derived_rerun_prepares_titles_before_blind_binary_review(batch, monkeypatch):
+def test_derived_rerun_decides_from_body_before_titles_and_rechecks_pending_rows(batch, monkeypatch):
     from pipeline import derived_topic_run as rerun
     from pipeline import subtitle_recheck
     from pipeline.ip_profiles import build_profile_snapshot
@@ -285,16 +285,22 @@ def test_derived_rerun_prepares_titles_before_blind_binary_review(batch, monkeyp
                 "summary": "团队分工的完整论述", "complete": True, "reason": "对象、展开和收束齐备"}]}
         elif task.startswith("topics-"):
             result = {"proposals": [candidate()]}
+        elif task.startswith("body-"):
+            assert set(material) == {"body", "context"}
+            result = {"complete": True, "faithful": True, "hasPayoff": True,
+                      "takeaway": "目标受众能独立理解且获得执行办法",
+                      "reason": "目标受众能独立理解且获得执行办法",
+                      "evidence": [{"index": 0, "quote": "团队分工"}]}
         elif task.startswith("title-"):
             result = {"proposals": [{"topicIndex": 1, "title": "团队分工先明确责任", "shortTitle": "明确分工",
                 "formulaId": 61, "evidence": "团队分工", "reason": "标题呈现原文实际提供的办法"}]}
         else:
-            assert material["title"] == "团队分工先明确责任"
+            assert "title" not in material and "body" not in material
             result = judgment(material)
         return receipt("derived-" + task, result)
 
     result = rerun.execute_batch(derived, execute=execute)
-    assert calls == ["stories-0001", "topics-0001", "title-0001", "open-0001", "review-0001"]
+    assert calls == ["stories-0001", "topics-0001", "body-0001", "title-0001", "open-0001"]
     assert result["要"] == 1 and result["不要"] == 0
     assert rechecked == [[1]]
     assert result["subtitleRecheckStatus"] == "complete"
@@ -302,8 +308,52 @@ def test_derived_rerun_prepares_titles_before_blind_binary_review(batch, monkeyp
     assert rows[0]["status"] == "待选" and rows[0]["productionProgress"] == "待老师选题"
     assert rows[0]["progressNote"] == (
         "AI结论：要；原因：目标受众能独立理解且获得执行办法；本轮仅选题审核，未启动制作。")
-    assert review.load_report(derived)["items"][0]["sessionIds"][0] == "derived-title-0001"
+    assert review.load_report(derived)["items"][0]["sessionIds"][0] == "derived-body-0001"
     assert jobs.read_manifest(batch_id) == manifest
+
+
+@pytest.mark.parametrize("replacement_level", ["weak", "medium"])
+def test_body_first_weak_opening_still_reaches_reviewed_title_and_pending_selection(batch, monkeypatch, replacement_level):
+    batch_id, directory = batch
+    generate(batch)
+    jobs.update_manifest(batch_id, isolated_topics=dict(producer.POLICY))
+    monkeypatch.setattr(titles, "load_publish_lexicon", lambda: build_snapshot([]))
+    calls = []
+
+    def execute(_, task, prompt, material):
+        calls.append(task)
+        if task.startswith("body-"):
+            assert set(material) == {"body", "context"}
+            result = {"complete": True, "faithful": True, "hasPayoff": True, "takeaway": "明确执行责任",
+                      "reason": "正文讲清团队分工应明确执行责任", "evidence": [{"index": 0, "quote": "团队分工"}]}
+        elif task.startswith("title-"):
+            result = {"proposals": [{"topicIndex": 1, "title": "团队分工先明确责任", "shortTitle": "明确分工",
+                "formulaId": 61, "evidence": "团队分工", "reason": "标题对应原文的执行责任"}]}
+        elif task.startswith("pick-hooks-"):
+            assert material["bodyTakeaway"] == "明确执行责任"
+            result = {"choices": [material["options"][0]["id"]], "reason": "尝试能引出分工问题的原话"}
+        else:
+            assert "body" not in material and "title" not in material
+            result = judgment(material)
+            result["level"] = replacement_level if task.startswith("pick-option-") else "weak"
+        return receipt("body-first-" + task, result)
+
+    report = review.run(batch_id, execute=execute)
+    item, = report["items"]
+    assert item["decision"] == "pass"
+    assert item["openingAssessment"]["level"] == replacement_level
+    assert (item["effectiveCandidate"]["hook"] is not None) == (replacement_level == "medium")
+    assert item["effectiveCandidate"]["startUtteranceIndex"] == 0
+    assert item["effectiveCandidate"]["endUtteranceIndex"] == 3
+    assert not any(task.startswith("repair-") for task in calls)
+    assert review.load_report(batch_id)["counts"] == {"pass": 1, "reject": 0, "needs_human": 0}
+    action = workflow.next_action(batch_id)
+    assert action["action"] == "command" and action["step"] == "titles"
+    assert "apply" in action["command"]["argv"]
+    titles.apply_proposals(batch_id)
+    review.require_plan_review(batch_id)
+    row, = read_json(directory / "feishu-rows.json")["rows"]
+    assert row["status"] == "待选" and row["title"] == "D1｜团队分工先明确责任"
 
 
 def test_binary_review_rejects_uncertain_quality_without_human_handoff():

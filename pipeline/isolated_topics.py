@@ -16,7 +16,7 @@ AUDIT_JSON = "topic-generation-audit.json"
 SOURCE_WINDOW_OVERLAP_S = 600
 POLICY = {"version": 1, "enabled": True, "backend": "fresh-hermes-no-tools-v1",
           "storyFirst": True, "openingSearch": True, "binaryDecisions": True, "humanTopicReview": True,
-          "sourceWindowBytes": 60000, "requestBytes": 76000}
+          "bodyFirstReview": True, "sourceWindowBytes": 60000, "requestBytes": 76000}
 STORY_INSTRUCTIONS = """你先为直播原文识别完整故事或完整论述，不制作短切片、不写标题。
 找出背景或问题、展开、结果或结论所在的连续范围。超过6分钟的完整故事也记录其范围，供下一步识别可独立成立的分点。
 不要只寻找一句金句或一分钟知识点。窗口不含完整故事时明确标记缺口，

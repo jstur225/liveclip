@@ -131,7 +131,7 @@ writeback。没有有效封面契约或批次级 `enabled` 不为 `true` 的历�
 
 ### 独立选题开发模式
 
-manifest 带 `isolatedTopics={version:1,enabled:true}` 的批次使用 `pipeline.isolated_topics run` 和 `pipeline.topic_review run` 两个普通 `command` 动作。必须原样执行返回命令；命令内部创建独立无工具会话，不得由群主会话代填结果或自行编写审计收据。审核自动触发，一条一个会话，最多一次修复后新会话复审，不需要老师再发送“开始审核”。
+manifest 带 `isolatedTopics={version:1,enabled:true}` 的批次使用 `pipeline.isolated_topics run` 和 `pipeline.topic_review run` 两个普通 `command` 动作。必须原样执行返回命令；命令内部创建独立无工具会话，不得由群主会话代填结果或自行编写审计收据。审核自动触发。新登记且带 `bodyFirstReview=true` 的批次逐条独立审核正文。通过后检查标题和原话开头，随后用控制器返回的 `title_agent apply` 命令应用审核报告内的标题。
 
 新登记的 `humanTopicReview=true` 批次将AI通过项以“待选”推送，随后自动执行字幕二次识别和纠错，等待人工二审选题。人工在表格中改成“选中／弃选”，发送原有“选题好了”后才冻结制作集合，再进入真人字幕终稿节点；不得自动把AI通过项改为选中。识别尚未结束时收到的选题完成信号会保存，识别及回写完成后自动继续，无需重复提醒。不要运行会改变已审核开头的旧高光任务。没有通过项时停止并给出报告；缺少新标记的历史独立批次仍沿用原自动冻结方式。默认未启用，只有新登记且明确带契约的批次生效。配置、上下文预算和验证见 `docs/ISOLATED_TOPIC_PIPELINE.md`。
 

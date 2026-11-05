@@ -206,6 +206,45 @@ def validate_title_payload(payload: dict, candidates: list, utterances: list, *,
     return sorted(results, key=lambda item: item["topicIndex"])
 
 
+def prepare_review_title(batch_id, candidate, utterances, takeaway, call, *, reserved_titles=()):
+    """Prepare one grounded title without reopening a body decision."""
+    from .isolated_topics import source_rows
+    index = candidate["topicIndex"]
+    task = f"{'unique-' if reserved_titles else ''}title-{index:04d}"
+    formula_fp = formula_library_fingerprint()
+    source_fp = source_fingerprint(utterances)
+    prompt = (
+        "根据锁定的直播切片正文准备一个正式主标题（最多20字）和一个短标题（最多8字）。"
+        "标题要兑现正文已经讲出的具体收获。个人判断保留主语或适用条件，转述的说法不要包装成定律，"
+        "不许诺正文没有讲出的答案。已有标题贴合正文并符合规格时保留，否则根据正文重拟对应字段。"
+        "不得使用已占用标题。标题用简体中文，不带D编号或Emoji，不改正文。参考公式库，禁止为了公式夸大。"
+        '返回JSON {"proposals":[{"topicIndex":编号,"title":"标题","shortTitle":"短标题",'
+        '"formulaId":1到75,"evidence":"支持标题的连续正文原话","reason":"至少6字的具体理由"}]}。\n'
+        + FORMULA_LIBRARY.read_text(encoding="utf-8"))
+    material = {"topicIndex": index, "takeaway": takeaway,
+                "body": source_rows(utterances, candidate["startUtteranceIndex"], candidate["endUtteranceIndex"]),
+                "title": candidate.get("publishTitle"), "shortTitle": candidate.get("shortTitle"),
+                "reservedTitles": list(reserved_titles)}
+    sessions = []
+    for suffix in ("", "-schema2"):
+        receipt = call(task + suffix, prompt, material)
+        sessions.append(receipt["sessionId"])
+        payload = {**receipt["result"], "batchId": batch_id, "sourceFingerprint": source_fp,
+                   "formulaLibraryFingerprint": formula_fp}
+        try:
+            title, = validate_title_payload(payload, [candidate], utterances, batch_id=batch_id,
+                                            source_fp=source_fp, formula_fp=formula_fp)
+            if title["title"] in reserved_titles:
+                raise TitleProposalError("主标题与本批已保留标题重复")
+        except TitleProposalError as error:
+            if suffix:
+                raise
+            material = {**material, "validationError": str(error)}
+            continue
+        return ({**candidate, "publishTitle": title["title"], "shortTitle": title["shortTitle"],
+                 "titleAudit": title, "titleSessionId": receipt["sessionId"]}, sessions)
+
+
 def prepare_task(batch_id: str) -> dict:
     manifest = read_manifest(batch_id)
     profile = profile_from_manifest(manifest)
@@ -407,7 +446,14 @@ def apply_proposals(batch_id: str, proposals_path: str | None = None,
             raise SystemExit("没有独立审核通过的选题，不能应用标题")
     formula_fp = formula_library_fingerprint()
     publish_lexicon = load_publish_lexicon()
-    payload = read_json(proposals_path or str(directory / PROPOSALS_JSON))
+    if isolated_enabled(manifest) and manifest["isolatedTopics"].get("bodyFirstReview") is True:
+        if proposals_path:
+            raise SystemExit("正文优先审核批次必须使用审核报告中的标题")
+        payload = {"batchId": batch_id, "sourceFingerprint": source_fp, "formulaLibraryFingerprint": formula_fp,
+                   "publishLexiconFingerprint": publish_lexicon.fingerprint,
+                   "proposals": [item["titleAudit"] for item in candidates]}
+    else:
+        payload = read_json(proposals_path or str(directory / PROPOSALS_JSON))
     try:
         titles = validate_title_payload(
             payload, candidates, utterances, batch_id=batch_id,

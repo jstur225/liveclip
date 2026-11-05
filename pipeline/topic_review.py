@@ -65,6 +65,33 @@ openingAssessment 是另一个只看开头的会话已经作出的判断，必�
 不要修改、重写或补造原话。"""
 RULES_FP = fingerprint({"instructions": INSTRUCTIONS, "openingInstructions": OPENING_INSTRUCTIONS,
                         "openingSearch": SEARCH_INSTRUCTIONS, "gate": "source-only-story-first-v3"})
+BODY_PAYOFF_INSTRUCTIONS = """
+观看收获（payoff）单独根据当前正文判断。先在 reason 里用一句话写清观众实际能带走什么，
+再在 evidence 中引用使这句话成立的正文原话。核对细节是否直接支持该收获，不能用旁边的故事、标题或后续预告补足。
+具体观察、有辨识度且讲清的观点、故事、亲身经历、解释或办法均可成立。与观点有关的案例、实际行动、结果、
+对照、适用对象或理由都能支撑展开。只要一个较小观点已经讲清，就按这个观点评价，不强求教程或大结论。
+若主要内容只提出问题、预告后续、重复笼统断言，或具体细节和主张的关系没有讲清，指出缺了什么再判断收获等级。
+标题是否忠实另作判断，标题的问题不能当作正文收获不足的证据。仅因这项取证要求，不建议改写或重切正文。
+"""
+BODY_PAYOFF_RULES_FP = fingerprint({"baseRules": RULES_FP, "bodyPayoffInstructions": BODY_PAYOFF_INSTRUCTIONS})
+BODY_FIRST_INSTRUCTIONS = """你是直播切片的独立正文审核员，判断当前正文是否值得进入候选池。
+标题、高光、账号与选题者的评价不参与判断。只用正文判断收获；前后文只用于核对指代、条件和原意。
+正文能独立讲清一个意思且没有因截取改变原意，并有明确收获，就保留。具体观察、讲清的观点、故事、
+亲身经历、解释或办法都可以成立。案例、实际行动、结果、对照、适用对象或理由均可支撑收获。
+较小但已经讲清的观点也算，不强求教程或大结论。只有提问、预告、泛泛断言，或细节与观点没有可辨认的关联，
+且没有独立讲清的较小内容时，收获不足。节奏慢、口语重复、直播互动或入口弱，不能单独决定去留。
+只有断点、指代或跳转妨碍理解或改变原意，才判不完整或不忠实。不要核查事实、改稿、补录或重切正文。
+只输出JSON：{"complete":true或false,"faithful":true或false,"hasPayoff":true或false,
+"takeaway":"一句话说明观众能带走什么；若没有，写明实际说了什么",
+"reason":"说明判定依据或缺失的关键内容","evidence":[{"index":正文U编号,"quote":"正文连续原话"}]}。"""
+BODY_FIRST_RULES_FP = fingerprint({"baseRules": RULES_FP, "bodyFirstInstructions": BODY_FIRST_INSTRUCTIONS,
+                                    "packaging": "locked-body-v1"})
+
+
+def _rules_fingerprint(policy: dict) -> str:
+    if policy.get("bodyFirstReview") is True:
+        return BODY_FIRST_RULES_FP
+    return BODY_PAYOFF_RULES_FP if policy.get("bodyPayoffEvidence") is True else RULES_FP
 
 
 def _evidence(items, rows: dict, *, required=True):
@@ -77,6 +104,27 @@ def _evidence(items, rows: dict, *, required=True):
                 or not any(evidence["quote"] in text for text in
                            rows[evidence["index"]].get("texts", [rows[evidence["index"]].get("text", "")]))):
             raise IsolatedAgentError("审核证据不是提供的原文连续引语")
+
+
+def _body_verdict(result: dict, body: list) -> str:
+    fields = ("complete", "faithful", "hasPayoff")
+    if any(type(result.get(key)) is not bool for key in fields):
+        raise IsolatedAgentError("正文审核缺少完整、忠实或收获结论")
+    if any(not isinstance(result.get(key), str) or not result[key].strip() for key in ("takeaway", "reason")):
+        raise IsolatedAgentError("正文审核缺少收获或理由")
+    _evidence(result.get("evidence"), {row["index"]: row for row in body})
+    return "pass" if all(result[key] for key in fields) else "reject"
+
+
+def _body_presentation(result: dict, opening: dict) -> dict:
+    dimensions = {key: {"level": "unknown", "reason": "本轮仅审核正文是否可独立保留", "evidence": []}
+                  for key in DIMENSIONS}
+    dimensions["opening"] = opening
+    dimensions["payoff"] = {"level": "medium" if result["hasPayoff"] else "weak",
+                            "reason": result["takeaway"], "evidence": result["evidence"]}
+    return {"complete": result["complete"], "faithful": result["faithful"],
+            "needsHuman": False, "repairable": False, "summary": result["reason"],
+            "completenessReason": result["reason"], "evidence": result["evidence"], "dimensions": dimensions}
 
 
 def validate_result(result: dict, material: dict, *, binary=False) -> str:
@@ -193,12 +241,14 @@ def _inputs(batch_id: str):
 
 
 def load_report(batch_id: str) -> dict:
-    _, directory, rows, candidates, audit = _inputs(batch_id)
+    manifest, directory, rows, candidates, audit = _inputs(batch_id)
+    rules_fp = _rules_fingerprint(manifest["isolatedTopics"])
+    body_first = rules_fp == BODY_FIRST_RULES_FP
     report = read_json(directory / REPORT_JSON)
     if (report.get("sourceFingerprint") != source_fingerprint(rows)
             or report.get("candidatesFingerprint") != fingerprint(candidates)
             or report.get("generationAuditFingerprint") != fingerprint(audit)
-            or report.get("rulesFingerprint") != RULES_FP
+            or report.get("rulesFingerprint") != rules_fp
             or report.get("approvedFingerprint") != fingerprint(report.get("approvedCandidates"))
             or len(report.get("items") or []) != len(candidates)):
         raise IsolatedAgentError("审核报告过期或缺项，不能进入标题与生产")
@@ -237,7 +287,23 @@ def load_report(batch_id: str) -> dict:
         result = item.get("review") or {}
         if (result.get("dimensions") or {}).get("opening") != item["openingAssessment"]:
             raise IsolatedAgentError("全文审核改写了只看开头时的判断")
-        verdict = validate_result(result, material, binary=report.get("binaryDecisions", False))
+        if body_first:
+            original = by_index[item["topicIndex"]]
+            if any(effective.get(key) != original.get(key) for key in (
+                    "startUtteranceIndex", "endUtteranceIndex", "account")):
+                raise IsolatedAgentError("正文优先审核不得改变正文范围或账号")
+            body_review = item.get("bodyReview") or {}
+            verdict = _body_verdict(body_review, material["body"])
+            if result != _body_presentation(body_review, item["openingAssessment"]):
+                raise IsolatedAgentError("展示结论与正文审核不一致")
+            if verdict == "pass" and not item.get("deduplication"):
+                title = effective.get("titleAudit") or {}
+                if (not effective.get("publishTitle") or title.get("title") != effective["publishTitle"]
+                        or not effective.get("shortTitle") or title.get("shortTitle") != effective["shortTitle"]
+                        or effective.get("titleSessionId") not in ids):
+                    raise IsolatedAgentError("缺少已审核的标题或标题会话")
+        else:
+            verdict = validate_result(result, material, binary=report.get("binaryDecisions", False))
         expected = ("reject" if report.get("binaryDecisions") else "needs_human") if verdict == "repair" else verdict
         if item.get("deduplication"):
             if verdict != "pass":
@@ -298,12 +364,21 @@ def run(batch_id: str, *, execute=run_task, prepare_candidate=None, binary=False
         raise IsolatedAgentError("审核并发只允许1或2")
     manifest, directory, utterances, candidates, audit = _inputs(batch_id)
     policy = manifest.get("isolatedTopics") or {}
-    binary = binary or policy.get("binaryDecisions", False)
+    body_first = policy.get("bodyFirstReview") is True
+    binary = body_first or binary or policy.get("binaryDecisions", False)
+    body_payoff_evidence = policy.get("bodyPayoffEvidence") is True
+    full_instructions = INSTRUCTIONS + (BODY_PAYOFF_INSTRUCTIONS if body_payoff_evidence else "")
     search_enabled = policy.get("openingSearch", False)
     budget = int(policy.get("requestBytes", 24000))
     if execute is run_task:
-        execute = lambda folder, task_id, prompt, material: run_task(
-            folder, task_id, prompt, material, max_input_bytes=budget)
+        def execute(folder, task_id, prompt, material):
+            try:
+                return run_task(folder, task_id, prompt, material, max_input_bytes=budget)
+            except IsolatedAgentError as error:
+                if not body_first or "JSONDecodeError" not in str(error):
+                    raise
+                return run_task(folder, task_id + "-format2", prompt + "\n只返回一个有效的JSON对象。",
+                                material, max_input_bytes=budget)
     if manifest.get("stage") != "topic_candidates":
         raise IsolatedAgentError("独立审核要求 stage=topic_candidates")
     producer_sessions = set(audit["generationSessionIds"])
@@ -322,7 +397,10 @@ def run(batch_id: str, *, execute=run_task, prepare_candidate=None, binary=False
 
     def judge_opening(candidate, *, task_id):
         material = blind_material(candidate, utterances)
-        opening_input = {key: material[key] for key in ("topicIndex", "account", "opening", "openingObservation", "title", "shortTitle") if key in material}
+        fields = ("topicIndex", "account", "opening", "openingObservation")
+        if not body_first:
+            fields += ("title", "shortTitle")
+        opening_input = {key: material[key] for key in fields if key in material}
         opening = call(task_id, OPENING_INSTRUCTIONS, opening_input)
         sessions = [opening["sessionId"]]
         try:
@@ -344,7 +422,7 @@ def run(batch_id: str, *, execute=run_task, prepare_candidate=None, binary=False
         else:
             opening, sessions = frozen_opening, []
         material["openingAssessment"] = opening["result"]
-        prompt = INSTRUCTIONS + ("\n本轮最终只作要/不要。普通质量问题不要交给人工；无法证实独立完整或忠实即拒绝，能在现有原话修复则给一次具体修复动作。标题和短标题也是待审方案，必须忠实匹配实际正文，不得夸大或许诺正文未兑现的收获。" if binary else "")
+        prompt = full_instructions + ("\n本轮最终只作要/不要。普通质量问题不要交给人工；无法证实独立完整或忠实即拒绝，能在现有原话修复则给一次具体修复动作。标题和短标题也是待审方案，必须忠实匹配实际正文，不得夸大或许诺正文未兑现的收获。" if binary else "")
         full = call(f"{prefix}review-{candidate['topicIndex']:04d}", prompt, material)
         sessions.append(full["sessionId"])
         def normalize(receipt):
@@ -375,8 +453,9 @@ def run(batch_id: str, *, execute=run_task, prepare_candidate=None, binary=False
                 and all(result["dimensions"][key]["level"] in {"medium", "strong"}
                         for key in ("audience", "sustained", "payoff", "accountFit")))
 
-    def search_opening(candidate, result, opening, *, prefix):
-        hooks, search_audit, sessions = select_hooks(candidate, utterances, call, prefix=prefix, budget=budget)
+    def search_opening(candidate, result, opening, *, prefix, takeaway=None):
+        hooks, search_audit, sessions = select_hooks(candidate, utterances, call, prefix=prefix,
+                                                       budget=budget, takeaway=takeaway)
         variants = ([None] if candidate.get("hook") else []) + hooks
         best, best_opening, best_receipt = candidate, opening, None
         rank = {"unknown": 0, "weak": 1, "medium": 2, "strong": 3}
@@ -387,14 +466,62 @@ def run(batch_id: str, *, execute=run_task, prepare_candidate=None, binary=False
                 task_id=f"{prefix}option-{candidate['topicIndex']:04d}-{number:02d}")
             sessions += ids
             evaluations.append({"hook": hook, "assessment": receipt["result"], "sessionIds": ids})
-            if rank[receipt["result"]["level"]] > rank[best_opening["level"]]:
+            level = receipt["result"]["level"]
+            if rank[level] > rank[best_opening["level"]] and (not body_first or level in {"medium", "strong"}):
                 best, best_opening, best_receipt = variant, receipt["result"], receipt
         search_audit.update(originalHook=candidate.get("hook"), selectedHook=best.get("hook"),
                             evaluations=evaluations, bodyPreserved=True)
-        if best_receipt is not None:
+        if best_receipt is not None and not body_first:
             _, result, best_opening, ids = assess(best, prefix=prefix + "chosen-", frozen_opening=best_receipt)
             sessions += ids
         return best, result, best_opening, sessions, search_audit
+
+    def evaluate_body(candidate):
+        index = candidate["topicIndex"]
+        material = blind_material(candidate, utterances)
+        body_input = {key: material[key] for key in ("body", "context")}
+        task = f"body-{index:04d}"
+        receipt = call(task, BODY_FIRST_INSTRUCTIONS, body_input)
+        sessions = [receipt["sessionId"]]
+        try:
+            decision = _body_verdict(receipt["result"], body_input["body"])
+        except IsolatedAgentError as error:
+            receipt = call(task + "-schema2", BODY_FIRST_INSTRUCTIONS + "\n只纠正输出格式或引用错误。",
+                           {**body_input, "validationError": str(error)})
+            sessions.append(receipt["sessionId"])
+            decision = _body_verdict(receipt["result"], body_input["body"])
+        body_review = receipt["result"]
+        opening = {"level": "unknown", "reason": "正文未通过，未评估开头",
+                   "perceivedTopic": "未评估", "expectedValue": "未评估", "evidence": []}
+        return {"topicIndex": index, "decision": decision, "sessionIds": sessions,
+                "effectiveCandidate": copy.deepcopy(candidate), "bodyReview": body_review,
+                "review": _body_presentation(body_review, opening), "openingAssessment": opening,
+                "repairHistory": [], "openingSearches": []}
+
+    def package_body(item):
+        if item["decision"] != "pass":
+            return item
+        from .title_agent import prepare_review_title
+        candidate = item["effectiveCandidate"]
+        takeaway = item["bodyReview"]["takeaway"]
+        effective, sessions = prepare_review_title(batch_id, candidate, utterances, takeaway, call)
+        item["sessionIds"].extend(sessions)
+        receipt, sessions = judge_opening(effective, task_id=f"open-{item['topicIndex']:04d}")
+        item["sessionIds"].extend(sessions)
+        opening = receipt["result"]
+        item["initialReview"] = _body_presentation(item["bodyReview"], opening)
+        if search_enabled and opening["level"] in {"weak", "unknown"}:
+            current_hook = effective.get("hook")
+            effective, _, opening, sessions, search = search_opening(
+                effective, None, opening, prefix="pick-", takeaway=takeaway)
+            item["sessionIds"].extend(sessions)
+            item["openingSearches"].append(search)
+            if effective.get("hook") != current_hook:
+                item["repairHistory"].append({"kind": "opening_selection", "instruction": "改用片内原话开头",
+                                              "beforeRange": search["bodyRange"], "afterRange": search["bodyRange"]})
+        item.update(effectiveCandidate=effective, openingAssessment=opening,
+                    review=_body_presentation(item["bodyReview"], opening))
+        return item
 
     def evaluate(candidate):
         index = candidate["topicIndex"]
@@ -509,12 +636,28 @@ def run(batch_id: str, *, execute=run_task, prepare_candidate=None, binary=False
                           "effectiveCandidate": effective, "review": result,
                           "openingAssessment": opening, "initialReview": initial_review,
                           "repairHistory": repair_history, "openingSearches": opening_searches}
-    if workers == 1:
-        decisions = [evaluate(candidate) for candidate in candidates]
-    else:
+    def evaluate_all(action, items):
+        if workers == 1:
+            return list(map(action, items))
         with ThreadPoolExecutor(max_workers=workers, thread_name_prefix="topic-review") as pool:
-            decisions = list(pool.map(evaluate, candidates))
+            return list(pool.map(action, items))
+
+    decisions = evaluate_all(evaluate_body if body_first else evaluate, candidates)
     dedup_audit = finalize_overlaps(decisions, candidates, utterances, call, budget=budget)
+    if body_first:
+        decisions = evaluate_all(package_body, decisions)
+        from .title_agent import prepare_review_title
+        used_titles = set()
+        for item in decisions:
+            if item["decision"] != "pass":
+                continue
+            candidate = item["effectiveCandidate"]
+            if candidate["publishTitle"] in used_titles:
+                candidate, sessions = prepare_review_title(batch_id, candidate, utterances,
+                    item["bodyReview"]["takeaway"], call, reserved_titles=sorted(used_titles))
+                item["effectiveCandidate"] = candidate
+                item["sessionIds"].extend(sessions)
+            used_titles.add(candidate["publishTitle"])
     approved = [item["effectiveCandidate"] for item in decisions if item["decision"] == "pass"]
     # Keep original stable D indices while checking duplicate boundaries across the approved set.
     if approved:
@@ -526,7 +669,8 @@ def run(batch_id: str, *, execute=run_task, prepare_candidate=None, binary=False
     report = {"version": 2, "binaryDecisions": binary, "batchId": batch_id, "reviewedAt": int(time.time() * 1000),
         "sourceFingerprint": source_fingerprint(utterances),
         "candidatesFingerprint": fingerprint(candidates), "generationAuditFingerprint": fingerprint(audit),
-        "rulesFingerprint": RULES_FP, **dedup_audit, "approvedCandidates": approved,
+        "rulesFingerprint": _rules_fingerprint(policy),
+        **dedup_audit, "approvedCandidates": approved,
         "approvedFingerprint": fingerprint(approved), "items": decisions,
         "counts": {name: sum(item["decision"] == name for item in decisions)
                    for name in ("pass", "reject", "needs_human")}}

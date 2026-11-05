@@ -14,7 +14,8 @@ INSTRUCTIONS = """为已经拍完的直播切片寻找原话高光，不写稿�
 返回JSON：{"choices":["H编号"],"reason":"选择或无合格项的具体理由"}。不要返回新时间或新文案。"""
 
 
-def select_hooks(candidate: dict, utterances: list, call, *, prefix: str, budget: int) -> tuple[list, dict, list]:
+def select_hooks(candidate: dict, utterances: list, call, *, prefix: str, budget: int,
+                 takeaway: str | None = None) -> tuple[list, dict, list]:
     a, b = candidate["startUtteranceIndex"], candidate["endUtteranceIndex"]
     bank = eligible_hooks(a, b, utterances)
     current = candidate.get("hook")
@@ -26,11 +27,15 @@ def select_hooks(candidate: dict, utterances: list, call, *, prefix: str, budget
     base = {"account": candidate["account"], "title": candidate.get("publishTitle"),
             "bodyBeginning": [u["text"] for u in utterances[a:min(b+1, a+3)]],
             "bodyRange": [a, b]}
+    instructions = INSTRUCTIONS
+    if takeaway is not None:
+        base["bodyTakeaway"] = takeaway
+        instructions += "\n高光须引向正文已审出的收获，不能用无关的旁支话题制造悬念。"
     options = [{"id": item["id"], "durationMs": item["durationMs"],
                 "text": "".join(row["text"] for row in item["source"])} for item in bank]
     pages, page = [], []
     for option in options:
-        if input_bytes(INSTRUCTIONS, {**base, "options": [*page, option]}) > budget:
+        if input_bytes(instructions, {**base, "options": [*page, option]}) > budget:
             if not page:
                 raise IsolatedAgentError("单个高光选项超过输入预算，未截断")
             pages.append(page)
@@ -42,7 +47,7 @@ def select_hooks(candidate: dict, utterances: list, call, *, prefix: str, budget
 
     def choose(task, values):
         material = {**base, "options": values}
-        receipt = call(task, INSTRUCTIONS, material)
+        receipt = call(task, instructions, material)
         sessions.append(receipt["sessionId"])
         def validate(result):
             choices = result.get("choices")
@@ -58,9 +63,9 @@ def select_hooks(candidate: dict, utterances: list, call, *, prefix: str, budget
         except IsolatedAgentError as error:
             # IDs are tiny; keep the retry within exactly the same bounded page.
             retry_material = {**material, "validationError": str(error)}
-            if input_bytes(INSTRUCTIONS, retry_material) > budget:
+            if input_bytes(instructions, retry_material) > budget:
                 raise
-            receipt = call(task + "-schema2", INSTRUCTIONS, retry_material)
+            receipt = call(task + "-schema2", instructions, retry_material)
             sessions.append(receipt["sessionId"])
             choices = validate(receipt["result"])
         page_audits.append({"task": task, "sessionId": receipt["sessionId"], "choices": choices,
