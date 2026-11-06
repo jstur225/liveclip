@@ -8,6 +8,7 @@ import re
 from .core.utils import is_punct, read_json
 from .isolated_agent import fingerprint, run_task
 from .publish_text_policy import rewrite_generated_text
+from .ip_profiles import all_ip_names
 from .subtitle_reader import align_content, analyze_inline_edit, parse_approved_content
 from .topic_agent import source_fingerprint
 
@@ -16,8 +17,14 @@ current是当前字幕，issues是已发现的差异及独立音频转写证据�
 结合完整片段上下文和音频转写，明确的同音字、术语、固定搭配、语法字可直接修正，
 例如产品先→产品线、老带薪→老带新。不要仅因为两份ASR不同就留待人工。
 correctedDisplayTerms为已批准的展示词对，保留原稿中的批准写法，不把拼音、Ta等展示形式当错字。
+这份词表是用户已确认的规则，ji、gong、脉lun、占xing、xx等批准写法不需要再次获得音频字形证明。
+明确命中词对时按词表修正；不要以“拼音未批准”“无法确定同音字”为由再次转人工。
 不改变观点、数字、否定关系，不删除口吃或重复，不补回人工删除内容。
-姓名、含糊专名、数字语义或多种解释无法确认时才保留unresolved。
+学员、来访者、助教、评论区昵称等能确定为人物称呼的姓名统一写xx，不查姓名字形、不要求人工确认。
+只替换姓名本身，保留称谓和其余原话；固定老师/IP称呼仍按词表保留。
+姓名匿名提案使用evidenceType:"person_name"、after:"xx"，并给出current中的真实contextQuote。
+独立确认者只判断该片段是否确为姓名，不确认姓名用字；不能确认是姓名还是衔接词时仍留unresolved。
+含糊专名、数字语义或多种解释无法确认时保留unresolved。
 corrections只提交高置信度修正，每项before必须是current对应U句内唯一的连续原话，
 并与所引用issueIds的originalQuote相包含。优先只改有错字的最小词，保留其余口语和展示写法。
 例如“老带薪Ta的转化率”只改“老带薪”为“老带新”，不要因Ta或数字4与原音中的它、四格式不同而转人工。
@@ -25,12 +32,12 @@ after必须能见于所引用问题的audioEvidence.text，允许标点、空格
 若二次ASR仍写错字，但依据语法、固定搭配或上下文能唯一确定，可提交evidenceType:"context"，
 同时给出current中逐字存在的contextQuote和具体reason。程序会用另一个独立会话确认后才应用。
 不要仅因二次转写没出现正确字形，就把“热得要死”“办沙龙”“临时多出来”等明确词义交给人工。
-上下文明确指向标准术语或惯用品牌名时可确认其字形；姓名昵称、真实听不清或多义情形仍留unresolved。
+上下文明确指向标准术语或惯用品牌名时可确认其字形；真实听不清或多义情形仍留unresolved。
 程序会应用已批准的展示词对，原稿正确的数字和拼音形式应保持。
 同句重复或嵌套问题可合并一项修正并引用多个issueIds，修正范围之间不得重叠。
 before必要时多取上下文来唯一定位。保持时间标签和当前口语重复。
 原稿已经正确、第二次ASR误识、已被人工修好、重复问题已由另一修正覆盖或属于批准写法的差异放retained。
-数字原稿正确时保留其原有写法，只修正相关术语，不把7换成七或反过来规范化。
+没有词表规定时保留原数字写法；词表已明确规定的得8级→得八ji等必须遵循批准目标。
 所有issueId从0开始，每个恰好出现在corrections、retained、unresolved之一。
 只返回JSON：{"corrections":[{"issueIds":[编号],"utteranceIndex":U编号,
 "before":"唯一原话","after":"确定的正确写法","confidence":"high","reason":"确认依据"}],
@@ -42,7 +49,10 @@ ASR也会把同音字写错，不要求正确字形已经出现在二次转写�
 语法、固定搭配、明确的行业术语或唯一指向的惯用品牌名可据上下文确认。
 例如直播组织活动的“半沙龙”应写“办沙龙”，“热的要死”应写“热得要死”。
 不要更改原有观点、数字值、否定关系、口误事实、重复发声或批准展示写法。
-真实听不清、人名无可靠名单、多个意思均成立时不能自动修正，说明具体不确定之处。
+correctedDisplayTerms是用户已批准规则；其中拼音、xx及数字形式不能因音频写成汉字而被否决。
+evidenceType为person_name时，用户已决定人物称呼统一匿名xx：只核实before确为学员、来访者、助教或昵称。
+不需要知道姓名正确字形，不要求姓名名单。固定老师/IP称呼不能匿名；片段可能是衔接词时不批准。
+真实听不清、不能确定是人物称呼、多个意思均成立时不能自动修正，说明具体不确定之处。
 sourceIssueQuotes是原问题范围。最小词修正后，原问题剩余文字也必须已经明确正确；
 若仍有无法识别的残留，不要把整项问题当成已解决，留待核听。
 只返回JSON：{"approved":[可确认的correctionId],
@@ -53,7 +63,7 @@ SCHEMA_REPAIR = """修正具体结构错误，保持其他已确认项。
 程序会逐处替换并保留原有重复。否则扩取上下文唯一定位。
 同句嵌套、重复问题应合并issueIds；不要将相同问题重复分配。"""
 RULES_FP = fingerprint({"instructions": INSTRUCTIONS, "schemaRepair": SCHEMA_REPAIR,
-                        "contextVerification": CONTEXT_VERIFICATION, "validationVersion": 2})
+                        "contextVerification": CONTEXT_VERIFICATION, "validationVersion": 3})
 
 
 class ResolutionError(ValueError):
@@ -64,6 +74,34 @@ def _spoken_key(text):
     digits = str.maketrans({"零": "0", "〇": "0", "一": "1", "二": "2", "两": "2", "三": "3",
                            "四": "4", "五": "5", "六": "6", "七": "7", "八": "8", "九": "9"})
     return "".join(char for char in text if not is_punct(char)).casefold().translate(digits)
+
+
+def _approved_issue(issue_id, issue, lines, lexicon):
+    """Resolve only a whole approved word; a known substring cannot clear a sentence."""
+    index, before = issue["utteranceIndex"], issue["originalQuote"]
+    if index not in lines or lines[index]["approvedText"].count(before) != 1:
+        return None
+    targets = set(lexicon.known.values()) | {"xx"}
+    # A lexicon controls spelling, not the value of a number or the meaning.
+    # Require the quoted independent evidence to agree after the same policy.
+    expected = lexicon.known.get(before, before)
+    evidence = issue.get("secondaryQuote", issue.get("audioEvidence", {}).get("text", ""))
+    normalized_evidence = rewrite_generated_text(evidence, lexicon)[0]
+    if expected != "xx" and _spoken_key(expected) not in _spoken_key(normalized_evidence):
+        return None
+    if before in targets and before not in lexicon.known:
+        return {"retained": {"issueId": issue_id, "reason": "原词是已批准展示写法，无需再次核听字形"}}
+    after = lexicon.known.get(before)
+    if not after:
+        return None
+    if after == before:
+        return {"retained": {"issueId": issue_id, "reason": "原词是词表批准的保护词"}}
+    start = lines[index]["approvedText"].index(before)
+    return {"patch": {"issueIds": [issue_id], "utteranceIndex": index,
+                      "before": before, "after": after, "start": start, "end": start + len(before),
+                      "confidence": "high", "reason": "按用户已确认词表直接修正，不再核听同音字形",
+                      "evidenceType": "approved_lexicon", "lexiconFingerprint": lexicon.fingerprint,
+                      "requiresContextVerification": False}}
 
 
 def _validated(result, issues, lines, lexicon):
@@ -92,7 +130,13 @@ def _validated(result, issues, lines, lexicon):
             raise ResolutionError("原词必须唯一定位并覆盖引用的疑点；重复问题请合并并扩取上下文")
         evidence = [issues[i].get("audioEvidence", {}).get("text", "") for i in ids]
         context = group.get("contextQuote", "")
-        has_context = (group.get("evidenceType") == "context" and isinstance(context, str)
+        fixed_names = {name.removesuffix("老师") for name in all_ip_names()}
+        fixed_names.update(value.removesuffix("老师") for value in lexicon.known.values()
+                           if value.endswith("老师"))
+        if group.get("evidenceType") == "person_name" and (
+                raw_after != "xx" or any(name in before for name in fixed_names)):
+            raise ResolutionError("姓名匿名只能替换为xx，不能改动固定老师/IP称呼")
+        has_context = (group.get("evidenceType") in {"context", "person_name"} and isinstance(context, str)
                        and len(context.strip()) >= 4
                        and context in "\n".join(part["approvedText"] for part in lines.values()))
         # Compare both sides using the same approved display vocabulary. The
@@ -129,7 +173,13 @@ def _validated(result, issues, lines, lexicon):
                     issues[index]["originalQuote"] not in lines[issues[index]["utteranceIndex"]]["approvedText"]):
                 retained.append({"issueId": index, "reason": "原位置已被人工修改或删除，保留当前稿"})
             else:
-                target.append(decision)
+                approved = _approved_issue(index, issues[index], lines, lexicon)
+                if approved and "patch" in approved:
+                    patches.append(approved["patch"])
+                elif approved:
+                    retained.append(approved["retained"])
+                else:
+                    target.append(decision)
     if sorted(covered) != list(range(len(issues))):
         raise ResolutionError("每个疑点必须恰好分配一次，不能遗漏或重复")
     for index in lines:
@@ -141,7 +191,11 @@ def _validated(result, issues, lines, lexicon):
                 continue
             big = kept[-1]
             offset = small["start"] - big["start"]
-            if (offset >= 0 and big["end"] >= small["end"]
+            if (big["start"] == small["start"] and big["end"] == small["end"]
+                    and big["after"] == small["after"]):
+                big["issueIds"] = sorted(set(big["issueIds"]) | set(small["issueIds"]))
+                patches.remove(small)
+            elif (offset >= 0 and big["end"] >= small["end"]
                     and len(big["before"]) == len(big["after"])
                     and big["after"][offset:offset + len(small["before"])] == small["after"]):
                 big["issueIds"] = sorted(set(big["issueIds"]) | set(small["issueIds"]))
@@ -156,6 +210,7 @@ def _verify_context(directory, task, material, patches, execute, producer_sessio
     if not pending:
         return patches, []
     proposed = [{"correctionId": i, **{key: patch[key] for key in ("utteranceIndex", "before", "after", "start", "end")},
+                 "evidenceType": patch.get("evidenceType", "context"),
                  "sourceIssueQuotes": [material["issues"][number]["originalQuote"] for number in patch["issueIds"]]}
                 for i, patch in enumerate(pending)]
     evidence = {"current": material["current"], "proposedCorrections": proposed,

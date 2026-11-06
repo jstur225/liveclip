@@ -148,6 +148,8 @@ def run(batch_id: str, *, execute=run_task) -> dict:
     manifest = read_manifest(batch_id)
     if not enabled(manifest) or manifest.get("stage") not in {"corrected", "sanitized"}:
         raise IsolatedAgentError("独立选题要求已启用的新流程且处于 corrected/sanitized")
+    from .subtitle_adjudication import prepare_job
+    prepare_job(batch_id, execute=execute)
     task = prepare_task(batch_id)
     directory = job_dir(batch_id)
     utterances = read_json(directory / "semantic-source.json")["result"]["utterances"]

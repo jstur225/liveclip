@@ -357,7 +357,8 @@ def ingest(source: str, origin: str = "", ip_id: str = "") -> dict:
     _save(batch_id, orchestration, cover_pipeline=cover_policy)
     if os.environ.get("LIVECLIP_ISOLATED_TOPICS_ENABLED", "false").strip().lower() == "true":
         from .isolated_topics import POLICY as isolated_policy
-        update_manifest(batch_id, isolated_topics=dict(isolated_policy))
+        from .subtitle_adjudication import POLICY_KEY as adjudication_key
+        update_manifest(batch_id, isolated_topics={**isolated_policy, adjudication_key: True})
         from .subtitle_recheck import POLICY as subtitle_policy
         update_manifest(batch_id, subtitle_recheck=dict(subtitle_policy))
     return _result(
@@ -550,8 +551,10 @@ def next_action(batch_id: str) -> dict:
             argv = [sys.executable, "-m", "pipeline.subtitle_recheck", "--job", batch_id]
             if feishu_configured():
                 argv.append("--publish")
+            from .subtitle_adjudication import enabled as adjudication_enabled
+            activity = "字幕精查" if adjudication_enabled(manifest) else "音频二次识别"
             action = _command(batch_id, "rechecking_subtitles", "subtitle_recheck", argv,
-                f"批次 {batch_id} 正在对通过选题做音频二次识别，疑点写入选题表。")
+                f"批次 {batch_id} 正在对通过选题做{activity}，疑点写入选题表。")
             return _set_action(batch_id, orchestration, "rechecking_subtitles", action)
         from .isolated_topics import enabled as isolated_enabled, human_review_required
         if (stage == "awaiting_selection" and not active_retest

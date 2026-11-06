@@ -31,6 +31,10 @@ original是当前字幕，secondary是独立Paraformer音频识别，后者也�
 两份转写相同仍要检查不合理词义。纯标点或空格变化不列为疑点。
 不要把口吃、重复、口头禅或人工删除的句子当作错字补回。
 confirmedTerms仅为已确认词表，不得据此虚构未听到的内容。
+confirmedTerms的纠正词是用户批准的展示规范；得八ji、七脉lun、gong、Ta和xx等写法不能因拼音或数字形式报疑点。
+整项差异仅涉及已批准词对时交给程序按词表处理，不反复要求核听字形。
+能确定为学员、来访者、助教或评论区昵称的人物称呼统一匿名xx；只定位姓名，不猜正确用字。
+固定老师/IP称呼遵循词表；不能确认是姓名还是普通衔接词时保留疑点。
 audioWindow标明本次核听范围，original里的长句可能延续到窗口之外，不能把窗口外的内容当漏字。
 intentionalOmissions是人工已经删除的源字幕，不能建议补回这些内容。
 只为original列出的U编号返回疑点。originalQuote必须是该句连续原话，
@@ -57,8 +61,8 @@ def enabled(manifest: dict) -> bool:
 
 
 @contextmanager
-def _lock(directory: Path):
-    path = directory / ".subtitle-recheck.lock"
+def _lock(directory: Path, *, name=".subtitle-recheck.lock"):
+    path = directory / name
     token = uuid.uuid4().hex
     if path.exists() and time.time() - path.stat().st_mtime > 7200:
         path.unlink(missing_ok=True)
@@ -198,6 +202,14 @@ def artifact_is_current(batch_id: str, rows: list[dict] | None = None, *, requir
             approved = {item["topicIndex"] for item in review["items"] if item["decision"] == "pass"}
             coverage_current = expected <= covered <= approved
         from .subtitle_resolution import RULES_FP as resolution_fp
+        from .subtitle_adjudication import enabled as adjudication_enabled, refinement_fingerprint
+        if adjudication_enabled(manifest):
+            highlights = {int(row["index"]): row.get("highlightContent", "") for row in rows}
+            if (report.get("refinementFingerprint") != refinement_fingerprint(directory)
+                    or any(item.get("beforeHighlightContent") != highlights.get(item["index"])
+                           for item in report["items"] if item["index"] in expected)
+                    or report.get("resolutionRulesFingerprint") != resolution_fp):
+                return False
         return (report.get("version") == 1 and report.get("status") == "complete"
                 and report.get("policy") == manifest.get("subtitleRecheck") == POLICY
                 and report.get("includePending", False) == include_pending
@@ -266,6 +278,11 @@ def _run(batch_id: str, *, rows, recognizer, execute, lexicon_client) -> dict:
               "sourceSignature": _source_signature(source), "items": [], "status": "running"}
     report.update(comparisonRulesFingerprint=fingerprint(INSTRUCTIONS), runtimeSettings=_runtime_settings())
     previous_report = read_json(directory / REPORT_JSON) if (directory / REPORT_JSON).exists() else {}
+    from .subtitle_adjudication import enabled as adjudication_enabled
+    if adjudication_enabled(manifest):
+        _refine_adjudicated_topics(directory, manifest, candidates, selected, report, previous_report,
+                                  recognizer, execute)
+        return _save_result(batch_id, report, rows, local_before)
     if previous_report.get("semanticFingerprint") == report["semanticFingerprint"]:
         report["autoCorrectionHistory"] = previous_report.get("autoCorrectionHistory", [])
     folder = directory / "subtitle-recheck"
@@ -397,6 +414,42 @@ def _run(batch_id: str, *, rows, recognizer, execute, lexicon_client) -> dict:
     for item in report["items"]:
         next(row for row in rows if int(row["index"]) == item["index"])[ROW_KEY] = doubt_text(item)
     return _save_result(batch_id, report, rows, local_before)
+
+
+def _refine_adjudicated_topics(directory, manifest, candidates, selected, report, previous, recognizer, execute):
+    from .subtitle_adjudication import refine_topic, refinement_fingerprint
+    from .subtitle_resolution import RULES_FP
+
+    recognizer = recognizer or ParaformerRecognizer()
+    report.update(refinementFingerprint=refinement_fingerprint(directory), resolutionRulesFingerprint=RULES_FP,
+                  recognizer=recognizer.configuration)
+    saved = {}
+    if all(previous.get(key) == report[key] for key in (
+            "refinementFingerprint", "sourceSignature", "reviewFingerprint", "runtimeSettings", "recognizer")):
+        saved = {item["index"]: item for item in previous.get("items", []) if item["status"] == "complete"}
+    for row in selected:
+        index = int(row["index"])
+        old = saved.get(index, {})
+        if old.get("afterContent") == row["content"] and old.get("beforeHighlightContent") == row.get("highlightContent", ""):
+            item = old
+        else:
+            item = {"index": index, "beforeContent": row["content"],
+                    "beforeHighlightContent": row.get("highlightContent", ""), "issues": []}
+            try:
+                result = refine_topic(directory, manifest, candidates[index], row,
+                                      execute=execute, recognizer=recognizer)
+                item.update(status="complete", afterContent=result["afterContent"],
+                            automaticCorrections=result["corrections"], targeted=result["targeted"],
+                            lexiconConflicts=result.get("lexiconConflicts", []),
+                            issues=[{"startMs": issue["startMs"], "utteranceIndex": issue["u"],
+                                     "originalQuote": issue["before"], "secondaryQuote": issue["secondaryQuote"],
+                                     "suggestion": issue["suggestion"], "reason": issue["reason"]}
+                                    for issue in result["issues"]])
+                row["content"] = item["afterContent"]
+            except Exception as error:
+                item.update(_failure(error))
+        row[ROW_KEY] = doubt_text(item)
+        report["items"].append(item)
 
 
 def _save_result(batch_id, report, rows, local_before):

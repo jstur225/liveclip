@@ -2,6 +2,101 @@ import copy
 
 import pytest
 
+
+@pytest.mark.parametrize('before,after,audio,pairs', [
+    ('得8级', '得八ji', '得八级', [('a', '得8级', '得八ji'), ('b', '得八级', '得八ji')]),
+    ('七麦伦', '七脉lun', '七麦伦', [('a', '七麦伦', '七脉lun')]),
+    ('玉容', 'xx', '玉荣', [('a', '玉容', 'xx')]),
+])
+def test_approved_whole_term_does_not_return_to_human_review(before, after, audio, pairs):
+    from pipeline.subtitle_resolution import _validated
+    snapshot = build_snapshot(pairs)
+    issue = {'utteranceIndex': 0, 'originalQuote': before, 'suggestion': '',
+             'secondaryQuote': audio, 'audioEvidence': {'text': audio}}
+    result = {'corrections': [], 'retained': [],
+              'unresolved': [{'issueId': 0, 'reason': '无法确认拼音展示是否获批'}]}
+    patches, retained, unresolved = _validated(result, [issue], {0: {'approvedText': before}}, snapshot)
+    assert len(patches) == 1 and patches[0]['after'] == after
+    assert not retained and not unresolved
+    assert not patches[0]['requiresContextVerification']
+
+
+def test_approved_target_is_retained_but_numeric_conflict_and_partial_sentence_remain_pending():
+    from pipeline.subtitle_resolution import _validated
+    snapshot = build_snapshot([('a', '得8级', '得八ji'), ('b', '得八级', '得八ji')])
+    for original, audio, cleared in [('得八ji', '得八级', True),
+                                     ('得8级', '得9级', False),
+                                     ('得8级又把自己', '得八级又把自己', False)]:
+        issue = {'utteranceIndex': 0, 'originalQuote': original, 'suggestion': '',
+                 'secondaryQuote': audio, 'audioEvidence': {'text': audio}}
+        result = {'corrections': [], 'retained': [],
+                  'unresolved': [{'issueId': 0, 'reason': '仍有其他语义疑点'}]}
+        patches, retained, pending = _validated(result, [issue], {0: {'approvedText': original}}, snapshot)
+        assert not patches
+        assert bool(retained) is cleared and bool(pending) is not cleared
+
+
+def test_duplicate_approved_terms_merge_even_when_display_length_changes():
+    from pipeline.subtitle_resolution import _validated
+    issue = {'utteranceIndex': 0, 'originalQuote': '七麦伦', 'suggestion': '',
+             'secondaryQuote': '七麦伦', 'audioEvidence': {'text': '七麦伦'}}
+    result = {'corrections': [], 'retained': [], 'unresolved': [
+        {'issueId': 0, 'reason': '同音字未定'}, {'issueId': 1, 'reason': '重复同音字未定'}]}
+    patches, retained, pending = _validated(result, [issue, issue], {0: {'approvedText': '七麦伦'}},
+                                           build_snapshot([('a', '七麦伦', '七脉lun')]))
+    assert len(patches) == 1 and patches[0]['issueIds'] == [0, 1]
+    assert not retained and not pending
+
+
+@pytest.mark.parametrize('accepted', [True, False])
+def test_new_person_name_is_anonymized_only_after_independent_role_confirmation(tmp_path, accepted):
+    from pipeline.subtitle_resolution import resolve_report
+    text = '玉容去通知下一节课。'
+    source = {'text': text, 'start_time': 0, 'end_time': 5000,
+              'words': [{'text': char, 'start_time': i * 400, 'end_time': (i + 1) * 400}
+                        for i, char in enumerate(text.rstrip('。'))]}
+    issue = {'utteranceIndex': 0, 'startMs': 0, 'endMs': 5000, 'originalQuote': '玉容',
+             'secondaryQuote': '玉荣', 'suggestion': '',
+             'audioEvidence': {'text': '玉荣去通知下一节课'}}
+    report = {'batchId': 'b1', 'items': [{'index': 1, 'status': 'complete', 'issues': [issue]}]}
+    rows = [{'index': 1, 'content': '[00:00:00] ' + text}]
+    review = {'items': [{'topicIndex': 1, 'effectiveCandidate': {
+        'startUtteranceIndex': 0, 'endUtteranceIndex': 0}}]}
+    calls = []
+    def execute(directory, task, prompt, material):
+        calls.append(material)
+        if 'proposedCorrections' in material:
+            assert material['proposedCorrections'][0]['evidenceType'] == 'person_name'
+            return {'sessionId': 'independent-verifier', 'result': {
+                'approved': [0] if accepted else [],
+                'unresolved': [] if accepted else [{'correctionId': 0, 'reason': '也可能为普通衔接词'}]}}
+        return {'sessionId': 'proposer', 'result': {'retained': [], 'unresolved': [], 'corrections': [{
+            'issueIds': [0], 'utteranceIndex': 0, 'before': '玉容', 'after': 'xx',
+            'confidence': 'high', 'reason': '通知下一节课时点名助教',
+            'evidenceType': 'person_name', 'contextQuote': '玉容去通知下一节课'}]}}
+    resolve_report(tmp_path, report, rows, [source], review, build_snapshot([]), execute)
+    assert len(calls) == 2
+    if not accepted:
+        assert rows[0]['content'] == '[00:00:00] ' + text
+        assert report['items'][0]['issues'] and not report['items'][0]['automaticCorrections']
+        return
+    assert rows[0]['content'] == '[00:00:00] xx去通知下一节课。'
+    assert report['items'][0]['issues'] == []
+    assert report['items'][0]['automaticCorrections'][0]['verificationSessionId'] == 'independent-verifier'
+
+
+def test_person_name_policy_cannot_mask_the_fixed_ip_or_use_another_placeholder():
+    from pipeline.subtitle_resolution import _validated, ResolutionError
+    for before, after in [('陈安逸老师', 'xx'), ('陈安逸', 'xx'), ('玉容', '某人')]:
+        issue = {'utteranceIndex': 0, 'originalQuote': before, 'suggestion': '',
+                 'audioEvidence': {'text': before + '通知下一节课'}}
+        result = {'retained': [], 'unresolved': [], 'corrections': [{
+            'issueIds': [0], 'utteranceIndex': 0, 'before': before, 'after': after,
+            'confidence': 'high', 'reason': '人物称呼', 'evidenceType': 'person_name',
+            'contextQuote': before + '通知下一节课'}]}
+        with pytest.raises(ResolutionError, match='姓名匿名'):
+            _validated(result, [issue], {0: {'approvedText': before + '通知下一节课'}}, build_snapshot([]))
+
 from pipeline import config, feishu_sync as feishu, subtitle_recheck as recheck, workflow
 from pipeline.core import job
 from pipeline.core.utils import ms_to_clock, read_json, write_json

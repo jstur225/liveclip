@@ -41,6 +41,15 @@ def derive(parent_id: str) -> str:
     new["stage"] = "corrected"
     new["isolatedTopics"] = {**POLICY, "sourceWindowBytes": 60000,
                               "requestBytes": 76000, "binaryDecisions": True}
+    from .subtitle_adjudication import POLICY_KEY, SOURCE_BACKUP
+    parent_dir = source.parent
+    raw = parent_dir / SOURCE_BACKUP
+    if raw.exists():
+        new["isolatedTopics"][POLICY_KEY] = True
+        shutil.copyfile(raw, directory / SOURCE_BACKUP)
+        for name in ("correction-audit-lexicon.json", "correction-lexicon.json"):
+            if (parent_dir / name).exists():
+                shutil.copyfile(parent_dir / name, directory / name)
     from .subtitle_recheck import POLICY as subtitle_policy
     new["subtitleRecheck"] = dict(subtitle_policy)
     new["derivation"] = {"parentBatchId": parent_id, "purpose": "fresh-topics-and-blind-review",
@@ -64,7 +73,6 @@ def execute_batch(batch_id: str, *, publish=False, execute=run_task) -> dict:
     if not manifest.get("derivation", {}).get("productionDisabled"):
         raise IsolatedAgentError("只允许明确登记的派生选题批次")
     directory = job_dir(batch_id)
-    utterances = read_json(directory / "semantic-source.json")["result"]["utterances"]
     stats_path = directory / "execution-stats.json"
     stats = read_json(stats_path) if stats_path.exists() else {"tasks": {}, "stages": {}}
     stats_lock = threading.Lock()
@@ -136,6 +144,7 @@ def execute_batch(batch_id: str, *, publish=False, execute=run_task) -> dict:
 
     if manifest["stage"] in {"corrected", "sanitized"}:
         timed("generation", lambda: generate(batch_id, execute=call))
+    utterances = read_json(directory / "semantic-source.json")["result"]["utterances"]
     if not (directory / "topic-review-report.json").exists():
         prepare_title = None if manifest["isolatedTopics"].get("bodyFirstReview") is True else title
         timed("review", lambda: review(batch_id, execute=call, prepare_candidate=prepare_title, binary=True, workers=2))
