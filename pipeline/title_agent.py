@@ -207,6 +207,7 @@ def validate_title_payload(payload: dict, candidates: list, utterances: list, *,
 
 
 def prepare_task(batch_id: str) -> dict:
+    from .topic_rounds import current_round, require_current_round
     manifest = read_manifest(batch_id)
     profile = profile_from_manifest(manifest)
     if manifest.get("stage") != "topic_candidates":
@@ -217,6 +218,7 @@ def prepare_task(batch_id: str) -> dict:
     utterances = source["result"]["utterances"]
     source_fp = source_fingerprint(utterances)
     candidate_payload = read_json(directory / CANDIDATES_JSON)
+    require_current_round(manifest, candidate_payload)
     if candidate_payload.get("sourceFingerprint") != source_fp:
         raise SystemExit("选题候选与当前纠错字幕指纹不一致")
     candidates = candidate_payload.get("candidates") or []
@@ -238,6 +240,7 @@ def prepare_task(batch_id: str) -> dict:
     task = {
         "version": 1,
         "batchId": batch_id,
+        "topicRoundKey": current_round(manifest)["key"],
         "sourceFingerprint": source_fp,
         "formulaLibraryPath": str(FORMULA_LIBRARY.relative_to(ROOT)).replace("\\", "/"),
         "formulaLibraryFingerprint": formula_fp,
@@ -264,6 +267,7 @@ def prepare_task(batch_id: str) -> dict:
     write_json(directory / PROPOSALS_JSON, {
         "version": 1,
         "batchId": batch_id,
+        "topicRoundKey": current_round(manifest)["key"],
         "sourceFingerprint": source_fp,
         "formulaLibraryFingerprint": formula_fp,
         "publishLexiconFingerprint": publish_lexicon.fingerprint,
@@ -343,6 +347,7 @@ def _final_plan(candidates: list, titles: list,
                 "closingReason": candidate["closingReason"],
                 "completenessReason": candidate["completenessReason"],
                 "selectionReason": candidate["selectionReason"],
+                "overlapReason": candidate.get("overlapReason", ""),
             },
             "titleAudit": {
                 "formulaId": title["formulaId"],
@@ -380,6 +385,7 @@ def _write_final_review(batch_id: str, plan: list, utterances: list) -> None:
 
 def apply_proposals(batch_id: str, proposals_path: str | None = None,
                     dry_run: bool = False) -> dict:
+    from .topic_rounds import current_round, require_current_round
     manifest = read_manifest(batch_id)
     if manifest.get("stage") != "topic_candidates":
         raise SystemExit(
@@ -395,6 +401,7 @@ def apply_proposals(batch_id: str, proposals_path: str | None = None,
     formula_fp = formula_library_fingerprint()
     publish_lexicon = load_publish_lexicon()
     payload = read_json(proposals_path or str(directory / PROPOSALS_JSON))
+    require_current_round(manifest, candidate_payload, payload)
     try:
         titles = validate_title_payload(
             payload, candidates, utterances, batch_id=batch_id,
@@ -415,6 +422,7 @@ def apply_proposals(batch_id: str, proposals_path: str | None = None,
         raise SystemExit(f"标题发布文案校验失败，未写入任何结果：{ex}") from None
     report = {
         "batchId": batch_id,
+        "topicRoundKey": current_round(manifest)["key"],
         "sourceFingerprint": source_fp,
         "formulaLibraryFingerprint": formula_fp,
         "publishLexiconFingerprint": publish_lexicon.fingerprint,
@@ -430,8 +438,10 @@ def apply_proposals(batch_id: str, proposals_path: str | None = None,
     rows = build_feishu_rows(
         plan, utterances, manifest.get("sourcePath", ""),
         material_type, default_accounts=profile["accounts"])
+    for item in plan:
+        item["topicRoundKey"] = current_round(manifest)["key"]
     write_json(directory / PLAN_JSON, plan)
-    write_json(directory / FEISHU_ROWS_JSON, {"batchId": batch_id, "rows": rows})
+    write_json(directory / FEISHU_ROWS_JSON, {"batchId": batch_id, "topicRoundKey": current_round(manifest)["key"], "rows": rows})
     _write_final_review(batch_id, plan, utterances)
     record_job_policy_report(
         batch_id, publish_lexicon, stage="title_apply", changes=publish_changes)

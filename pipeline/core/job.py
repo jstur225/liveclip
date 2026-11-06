@@ -3,7 +3,8 @@
 
 每批素材一个 jobs/<batch-id>/ 目录，manifest.json 是唯一状态源：
   {batchId, sourcePath, stage, status, artifacts, error, createdAt}
-stage 只允许按序前进：
+单轮 stage 只允许按序前进；workflow reselect 正式切换选题轮次时，
+归档旧轮、轮换 run-id 并沿用两遍纠错，从 corrected 开始新轮：
   created → transcribed → corrected → topic_candidates → planned
   → awaiting_selection → selected（历史兼容）→ subtitle_approved
   → layout_ready → rendered → cover_generated → completed

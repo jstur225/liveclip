@@ -108,7 +108,7 @@ def prepare(batch_id, wanted, request_id, *, subtitles_approved=False, dry_run=F
     from .config import feishu_configured
     from .feishu_sync import fetch_remote_rows
     from .subtitle_reader import compile_approved_plan, readback_fingerprint, SubtitleReadbackError
-    from .core.job import record_batch_key
+    from .topic_rounds import current_round
     from .workflow import (_now, _orchestration, _require_real_source,
                            _source_fingerprint, _validate_transcription_duration, workflow_lock)
     wanted = [str(value).strip() for value in wanted]
@@ -150,7 +150,7 @@ def prepare(batch_id, wanted, request_id, *, subtitles_approved=False, dry_run=F
         plan_bytes = (directory / "semantic-plan.json").read_bytes()
         plan = json.loads(plan_bytes)
         utterances = json.loads(contents["semantic-source.json"])["result"]["utterances"]
-        round_key = record_batch_key(batch_id)
+        round_key = str(current_round(parent)["key"])
         rows = _targets(fetch_remote_rows(batch_id, record_key=round_key), wanted)
         indexes = [int(row["index"]) for row in rows]
         assert_available(batch_id, wanted, indexes)

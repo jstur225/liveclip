@@ -32,7 +32,7 @@ def test_account_maps_directly_to_the_approved_assets():
     assert astrology["assetId"] == "astrology"
     assert astrology["assetPath"] == "assets/teacher-stickers/astrology.png"
     assert astrology["nativeWidth"] == 430
-    assert astrology["nativeHeight"] == 292
+    assert astrology["nativeHeight"] == 380
     assert honglian["assetId"] == "honglian"
     assert honglian["assetPath"] == "assets/teacher-stickers/honglian.png"
     assert honglian["nativeWidth"] == 430
@@ -149,7 +149,7 @@ def test_portrait_placements_accept_either_side_independent_of_account():
     assert astrology == {
         "placementMode": "per-clip-static",
         "positionChanges": 0,
-        "x": 54, "y": 1000, "width": 390, "height": 265,
+        "x": 54, "y": 980, "width": 390, "height": 345,
         "anchor": "left-middle", "placementZone": "left-middle",
         "faceBand": "unknown", "verticalPlacement": "middle",
         "widthRatioOfShortEdge": 0.3611,

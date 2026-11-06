@@ -113,7 +113,7 @@ def test_apply_updates_only_highlight_and_verifies_readback(tmp_path, monkeypatc
     _write(tmp_path / agent.PROPOSALS_JSON, proposals)
     _write(tmp_path / "feishu-rows.json", {"batchId": "b1", "rows": rows})
     monkeypatch.setattr(agent, "job_dir", lambda _batch: tmp_path)
-    monkeypatch.setattr(agent, "read_manifest", lambda _batch: {"stage": "layout_ready"})
+    monkeypatch.setattr(agent, "read_manifest", lambda _batch: {"batchId": "b1", "stage": "layout_ready"})
     monkeypatch.setattr(agent, "_load_sources", lambda _batch: (plan, utterances))
     monkeypatch.setattr(agent, "_fetch_rows", lambda _batch: rows)
     monkeypatch.setattr(agent, "update_manifest", lambda *_args, **_kwargs: None)

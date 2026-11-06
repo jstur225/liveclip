@@ -34,7 +34,7 @@ python -m pipeline.highlight_agent apply --job <batch-id>
 - prepare/apply 都重新读取飞书；标题或内容在两步之间变化时，整批拒绝并重新 prepare。
 - 必须恰好覆盖该批次全部记录，按 `recordId` 写入。
 - 正式 apply 的字段增量只能包含 `高光片段`；不改标题、内容、状态、账号或 stage。
-- 写后必须再次读取飞书，30条逐条一致才算完成。
+- 写后必须再次读取飞书，本批实际选题逐条一致才算完成。
 - apply 生成 `highlight-selection-audit.json`，manifest 登记 `highlightSelectionAudit`。
 
 ## 后续人工权力

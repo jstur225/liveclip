@@ -19,7 +19,7 @@ Hermes 流程在字幕精修后使用受 run-id 约束的直接整批渲染；�
 |---|---|---|
 | transcriber | 可用 | 抽取音频并用 SenseVoice 转录，输出简体中文和时间轴 |
 | corrector | 可用 | 通读任务包并生成纠错提案；由 `correct_agent` 校验和应用 |
-| topic-finder | 可用 | 通读整场生成恰好30条40秒以上、语义完整的候选；可选正文第5秒后的1~3句且总长≤5秒的高光；禁止生成标题 |
+| topic-finder | 可用 | 按素材内容生成40秒以上、语义完整的候选，不设数量配额；支持整体、独立分点及相邻分点组合，合理重叠须说明差异；可选正文第5秒后的1~3句且总长≤5秒的高光；禁止生成标题 |
 | title-writer | 可用 | 读取候选和75公式，每条只生成一个正式标题；完成后组装完整飞书行 |
 | human-selector | 可用 | 推送完整行、等待人工修改、从飞书读回标题/字幕/状态/账号；不再直接生成旧 selected-plan |
 | subtitle-reader | 可用，西安已实跑 | 把飞书人工终稿编译成唯一录制计划；允许删句，严格校验时间轴，不做语义改写 |
@@ -53,7 +53,7 @@ Hermes 流程在字幕精修后使用受 run-id 约束的直接整批渲染；�
 ## 选题与标题契约
 
 ```powershell
-.\.venv-sensevoice\Scripts\python.exe -m pipeline.topic_agent prepare --job <batch-id> --target-count 30
+.\.venv-sensevoice\Scripts\python.exe -m pipeline.topic_agent prepare --job <batch-id>
 # Agent 填写 topic-proposals.json
 .\.venv-sensevoice\Scripts\python.exe -m pipeline.topic_agent apply --job <batch-id> --dry-run
 .\.venv-sensevoice\Scripts\python.exe -m pipeline.topic_agent apply --job <batch-id>
@@ -144,7 +144,7 @@ Hermes 流程在字幕精修后使用受 run-id 约束的直接整批渲染；�
 | `pipeline.transcribe` | SenseVoice 转录 | 可用 |
 | `pipeline.correct_agent` | 本地纠错 Agent 任务、校验、应用和审计 | 可用 |
 | `pipeline.correction_lexicon` | 飞书纠错词表三字段读取、带上下文补词和指纹校验 | 可用 |
-| `pipeline.topic_agent` | 语义选题任务、30条硬校验、候选审计 | 可用 |
+| `pipeline.topic_agent` | 按内容产出的语义选题任务、完整性与合理重叠规则、候选审计 | 可用 |
 | `pipeline.title_agent` | 75公式单标题任务、证据校验、完整飞书行组装 | 可用 |
 | `pipeline.topics_local` | 旧启发式兼容与通用飞书行函数 | 非默认入口 |
 | `pipeline.sanitize_local` | 词义替换原型 | 未纳入当前流程 |

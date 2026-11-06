@@ -50,7 +50,7 @@ PRODUCTION_COMPLETE_JSON = "cover-production-complete.json"
 
 LAYOUTS = [
     "大字压顶", "巨字拆分", "科普问答", "清单风", "测评榜单",
-    "种草推荐", "贴纸拼贴", "深底静谧", "田字压角", "镜像对字",
+    "种草推荐", "贴纸拼贴", "深底静谧", "田字压角", "镜像对字", "四角大字",
 ]
 MAX_ATTEMPTS = 3
 ROTATION_LOCK_STALE_SECONDS = 10 * 60

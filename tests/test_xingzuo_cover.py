@@ -115,6 +115,37 @@ def test_layout_rotation_is_cross_batch_idempotent_and_skips_monthly_split(
     assert len(ledger["reservations"]) == 1
 
 
+def test_layout_rotation_includes_four_corners_and_preserves_existing_reservations(
+        tmp_path, monkeypatch):
+    state_dir = tmp_path / "state"
+    state_dir.mkdir()
+    monkeypatch.setattr(config, "XINGZUO_COVER_STATE_DIR", state_dir)
+    boundary = cover.LAYOUTS.index("镜像对字") + 1
+    existing = {
+        "key": "batch-old:rec-old", "sequence": boundary - 1,
+        "layout": "镜像对字", "skipped": [], "reservedAt": "before-upgrade",
+    }
+    write_json(state_dir / "layout-rotation.json", {
+        "schemaVersion": 1, "nextSequence": boundary,
+        "reservations": {existing["key"]: existing},
+    })
+    old_items = [{"index": 1, "recordId": "rec-old", "title": "格局觉醒"}]
+    new_items = [{"index": 1, "recordId": "rec-new", "title": "格局觉醒"}]
+
+    assert cover.reserve_layouts("batch-old", old_items)[1] == existing
+    first = cover.reserve_layouts("batch-new", new_items)[1]
+    ledger = read_json(state_dir / "layout-rotation.json")
+    assert first["layout"] == "四角大字"
+    assert cover.reserve_layouts("batch-new", new_items)[1] == first
+    assert read_json(state_dir / "layout-rotation.json") == ledger
+    following = cover.reserve_layouts("batch-next", [{
+        "index": 1, "recordId": "rec-next", "title": "格局觉醒",
+    }])[1]
+    assert following["layout"] == "大字压顶"
+    assert following["sequence"] == first["sequence"] + 1
+    assert read_json(state_dir / "layout-rotation.json")["reservations"][existing["key"]] == existing
+
+
 def test_layout_rotation_refuses_a_live_concurrent_lock(tmp_path, monkeypatch):
     state_dir = tmp_path / "state"
     state_dir.mkdir()
@@ -131,7 +162,8 @@ def test_layout_rotation_refuses_a_live_concurrent_lock(tmp_path, monkeypatch):
         }])
 
 
-def test_planning_apply_and_technical_finalize_contract(tmp_path, monkeypatch):
+@pytest.mark.parametrize("layout", ["大字压顶", "四角大字"])
+def test_planning_apply_and_technical_finalize_contract(tmp_path, monkeypatch, layout):
     batch_id, directory = _rendered_job(tmp_path, monkeypatch)
     skill = _fake_skill(tmp_path)
     source_photo, source_hash = _fake_catalog(tmp_path / "project")
@@ -144,10 +176,18 @@ def test_planning_apply_and_technical_finalize_contract(tmp_path, monkeypatch):
     monkeypatch.setattr(cover, "record_job_policy_report",
                         lambda *_args, **_kwargs: {})
 
+    if layout == "四角大字":
+        state_dir = config.XINGZUO_COVER_STATE_DIR
+        state_dir.mkdir()
+        write_json(state_dir / "layout-rotation.json", {
+            "schemaVersion": 1,
+            "nextSequence": cover.LAYOUTS.index("镜像对字") + 1,
+            "reservations": {},
+        })
     task = cover.prepare_task(batch_id)
     assert task["provider"] == "xingzuo-cover"
     assert task["items"][0]["recordId"] == "rec-1"
-    assert task["items"][0]["layoutReservation"]["layout"] == "大字压顶"
+    assert task["items"][0]["layoutReservation"]["layout"] == layout
     assert task["catalog"]["assetIds"] == ["TEACHER-01"]
     assert task["catalog"]["assets"][0]["moods"] == ["通用"]
     assert task["catalog"]["assets"][0]["accountFit"] == ["研究院星座号", "商学院商业号"]
@@ -155,11 +195,11 @@ def test_planning_apply_and_technical_finalize_contract(tmp_path, monkeypatch):
     proposal_path = directory / cover.PLANNING_PROPOSALS_JSON
     proposals = read_json(proposal_path)
     proposals["items"][0].update({
-        "mainTitle": "水瓶座10月",
-        "mainTitleSourceQuote": "水瓶座10月",
+        "mainTitle": "格局觉醒" if layout == "四角大字" else "水瓶座10月",
+        "mainTitleSourceQuote": "格局觉醒" if layout == "四角大字" else "水瓶座10月",
         "subtitle": "格局觉醒",
         "subtitleSourceQuote": "格局觉醒",
-        "informationCards": [{
+        "informationCards": [] if layout == "四角大字" else [{
             "text": "认知破局", "sourceQuote": "认知破局",
         }],
         "scene": "亮紫疗愈星空",
@@ -187,6 +227,8 @@ def test_planning_apply_and_technical_finalize_contract(tmp_path, monkeypatch):
     assert reapplied["reused"] is True
     assert state["resumeSentinel"] == "must-survive-repeated-apply"
     item = production["items"][0]
+    assert item["layout"] == layout
+    assert item["informationCards"] == proposals["items"][0]["informationCards"]
     progress = state["items"][0]
     assert Path(item["sourcePhoto"]) == source_photo
     assert item["sourcePhotoSha256"] == source_hash

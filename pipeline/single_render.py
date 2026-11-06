@@ -34,11 +34,11 @@ def _legacy_verify(batch_id):
         raise ValueError("单条任务已暂停或异常，禁止继续制作或发布")
     from .feishu_sync import fetch_remote_rows
     from .subtitle_reader import readback_fingerprint
-    from .core.job import record_batch_key
+    from .topic_rounds import current_round
     parent = read_manifest(binding["sourceBatchId"])
     orch = parent.get("orchestration") or {}
     if (orch.get("runId") != binding["sourceRunId"]
-            or record_batch_key(parent["batchId"]) != binding["sourceRoundKey"]
+            or current_round(parent)["key"] != binding["sourceRoundKey"]
             or parent.get("stage") != "awaiting_selection"
             or orch.get("selectedIndexes")
             or (job_dir(binding["sourceBatchId"]) / ".reselect-pending.json").exists()):

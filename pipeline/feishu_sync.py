@@ -440,14 +440,35 @@ def cmd_init(base_token: str) -> int:
 # ---------------------------------------------------------------------------
 # push：写选题行
 # ---------------------------------------------------------------------------
-def _record_fields(row: dict, batch_id: str | None = None) -> dict:
+def _account_field_type(table_path: str) -> int:
+    path = f"{table_path}/fields?page_size=100"
+    while True:
+        page = _api("GET", path)
+        for field in page.get("items", []):
+            if field.get("field_name") == COL_ACCOUNT:
+                field_type = field.get("type")
+                if field_type in (3, 4):
+                    return field_type
+                raise FeishuError(f"飞书「{COL_ACCOUNT}」必须是单选或多选字段，实际类型：{field_type}")
+        if not page.get("has_more") or not page.get("page_token"):
+            raise FeishuError(f"飞书选题表缺少「{COL_ACCOUNT}」字段")
+        path = f"{table_path}/fields?page_size=100&page_token={page['page_token']}"
+
+
+def _record_fields(row: dict, batch_id: str | None = None, *, account_field_type: int = 4) -> dict:
+    from .topic_rounds import record_batch_key
     _, _, profile = _target(batch_id)
     allowed_accounts = tuple(profile.get("accounts") or ACCOUNTS)
     accounts = [a for a in (row.get("account") or []) if a in allowed_accounts]
     if profile.get("accountStrategy") == "fixed":
         accounts = [allowed_accounts[0]]
+    account_value = accounts
+    if account_field_type == 3:
+        if len(accounts) > 1:
+            raise FeishuError(f"D{row['index']} 的「{COL_ACCOUNT}」是单选，只能写入一个账号")
+        account_value = accounts[0] if accounts else None
     return {
-        COL_BATCH: row.get("batchId", ""),
+        COL_BATCH: record_batch_key(batch_id or row.get("batchId", "")),
         COL_IP: profile.get("name", "陈安逸老师"),
         COL_INDEX: int(row["index"]),
         COL_TITLE: row.get("title", ""),
@@ -460,7 +481,7 @@ def _record_fields(row: dict, batch_id: str | None = None) -> dict:
         COL_MATERIAL_TYPE: row.get("materialType", ""),
         COL_HIGHLIGHT: row.get("highlightContent") or HIGHLIGHT_PENDING_MARKER,
         COL_RENDERED_PATH: row.get("renderedPath", ""),
-        COL_ACCOUNT: accounts,
+        COL_ACCOUNT: account_value,
         COL_STATUS: row.get("status", "待选"),
         COL_PRODUCTION_PROGRESS: row.get("productionProgress", "待老师选题"),
         COL_PROGRESS_NOTE: row.get("progressNote", "选题已生成，等待高光审核和老师选题"),
@@ -470,6 +491,8 @@ def _record_fields(row: dict, batch_id: str | None = None) -> dict:
 def _delete_batch_records(batch_id: str) -> int:
     """删除表格里该批次的所有行（--replace 重推用）。"""
     base_token, table_id, _ = _target(batch_id)
+    from .topic_rounds import record_batch_key
+    key = record_batch_key(batch_id)
     page_token = ""
     ids = []
     while True:
@@ -478,7 +501,7 @@ def _delete_batch_records(batch_id: str) -> int:
             path += f"&page_token={page_token}"
         resp = _api("GET", path)
         for rec in resp.get("items", []):
-            if rec.get("fields", {}).get(COL_BATCH) == batch_id:
+            if _text_field(rec.get("fields", {}).get(COL_BATCH)) == key:
                 ids.append(rec["record_id"])
         page_token = resp.get("data", {}).get("page_token", "")
         if not page_token:
@@ -499,6 +522,8 @@ def cmd_push(batch_id: str, replace: bool = False) -> int:
         record_job_policy_report,
     )
     data = read_json(d / "feishu-rows.json")
+    from .topic_rounds import require_current_round
+    require_current_round(read_manifest(batch_id), data)
     rows = data["rows"]
     if not rows:
         raise SystemExit("feishu-rows.json 为空：请先运行 topics 环节。")
@@ -518,6 +543,7 @@ def cmd_push(batch_id: str, replace: bool = False) -> int:
 
     plan_path = d / "semantic-plan.json"
     plan = read_json(plan_path)
+    require_current_round(read_manifest(batch_id), *plan)
     publish_lexicon = load_publish_lexicon()
     try:
         plan, rows, publish_changes = normalize_generated_plan_rows(
@@ -525,25 +551,29 @@ def cmd_push(batch_id: str, replace: bool = False) -> int:
     except PublishTextPolicyError as error:
         raise SystemExit(f"发布文案校验失败，未写入飞书：{error}") from None
     write_json(plan_path, plan)
-    write_json(d / "feishu-rows.json", {"batchId": batch_id, "rows": rows})
+    write_json(d / "feishu-rows.json", {**data, "batchId": batch_id, "rows": rows})
     record_job_policy_report(
         batch_id, publish_lexicon, stage="before_feishu_push",
         changes=publish_changes)
+
+    base_token, table_id, profile = _target(batch_id)
+    table_path = f"/bitable/v1/apps/{base_token}/tables/{table_id}"
+    account_field_type = _account_field_type(table_path)
+    records = [{"fields": _record_fields({**r, "batchId": batch_id}, batch_id,
+                                        account_field_type=account_field_type)}
+               for r in rows]
 
     if replace:
         deleted = _delete_batch_records(batch_id)
         print(f"[push] --replace：删除旧行 {deleted} 条")
 
-    base_token, table_id, profile = _target(batch_id)
-    records = [{"fields": _record_fields({**r, "batchId": batch_id}, batch_id)}
-               for r in rows]
     resp = _api("POST",
-                f"/bitable/v1/apps/{base_token}/tables/{table_id}/records/batch_create",
+                f"{table_path}/records/batch_create",
                 {"records": records})
     created = resp.get("records", [])
     for row, rec in zip(rows, created):
         row["recordId"] = rec.get("record_id")
-    write_json(d / "feishu-rows.json", {"batchId": batch_id, "rows": rows})
+    write_json(d / "feishu-rows.json", {**data, "batchId": batch_id, "rows": rows})
     # 重跑容忍：rendered 等已过 awaiting_selection 的批次重推时 advance 会抛"不能回退"，
     # 改为直接置回（与 topics.py 重跑容忍同款），未过则正常 advance
     from .core.job import STAGES as _S
@@ -591,7 +621,7 @@ def _text_field(value) -> str:
 def fetch_remote_rows(batch_id: str | None = None, *, record_key: str | None = None) -> list[dict]:
     """读取飞书选题表记录；可按批次过滤，并归一化人工字段。"""
     base_token, table_id, profile = _target(batch_id)
-    from .core.job import record_batch_key
+    from .topic_rounds import record_batch_key
     key = record_key if record_key is not None else (record_batch_key(batch_id) if batch_id else None)
     if not base_token or not table_id:
         raise FeishuError("未配置 FEISHU_BASE_TOKEN/FEISHU_TABLE_ID")

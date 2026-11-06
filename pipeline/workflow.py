@@ -403,9 +403,27 @@ def _validate_transcription_duration(manifest: dict, directory: Path) -> None:
     provenance = result.get("sourceProvenance") or {}
     recorded_fingerprint = (
         (manifest.get("orchestration") or {}).get("sourceFingerprint") or {})
+    replacement = (manifest.get("orchestration") or {}).get("sourceReplacement")
+    replacement_duration = 0
     if provenance:
         expected_path = str(manifest.get("sourcePath") or "").strip()
         actual_path = str(provenance.get("path") or "").strip()
+        if replacement:
+            active = replacement["activeSource"]
+            source = _require_real_source(manifest)
+            stat = source.stat()
+            if (Path(active["path"]).resolve() != source
+                    or active["fingerprint"] != recorded_fingerprint
+                    or stat.st_size != recorded_fingerprint.get("sizeBytes")
+                    or stat.st_mtime_ns != active["mtimeNs"]):
+                raise WorkflowError("替换素材与已核验登记不一致，拒绝进入下游")
+            replacement_duration = active["mediaDurationMs"]
+            # Retain the actual ASR input even when an audited replacement
+            # supplies the same timeline for future cuts and rendering.
+            previous = replacement["transcriptionSource"]
+            if provenance == previous:
+                expected_path = previous["path"]
+                recorded_fingerprint = previous
         if expected_path and actual_path:
             expected_resolved = os.path.normcase(str(
                 Path(expected_path).expanduser().resolve()))
@@ -421,7 +439,8 @@ def _validate_transcription_duration(manifest: dict, directory: Path) -> None:
                 "语义源记录的实际输入 SHA256 与批次源指纹不一致，拒绝进入下游")
 
     media_duration_ms = int(
-        artifacts.get("mediaDurationMs")
+        replacement_duration
+        or artifacts.get("mediaDurationMs")
         or validation.get("mediaDurationMs")
         or ((result.get("sourceProvenance") or {}).get("mediaDurationMs") or 0)
         or (((manifest.get("orchestration") or {}).get("origin") or {})
@@ -460,6 +479,13 @@ def next_action(batch_id: str) -> dict:
         manifest = read_manifest(batch_id)
         orchestration = _orchestration(manifest)
         state = orchestration["state"]
+        pending_reselect = job_dir(batch_id) / ".reselect-pending.json"
+        if pending_reselect.exists():
+            pending = read_json(pending_reselect)
+            return _result(
+                "command", batch_id, state, "reselect_recovery", "先恢复中断的重选切换，再继续当前轮次。",
+                command={"argv": [sys.executable, "-m", "pipeline.workflow", "reselect", "--job", batch_id,
+                                  "--request-id", pending["requestId"], "--reason", pending["reason"], "--json"]})
         if state == "pending_review":
             return _result("wait_human", batch_id, state, "history_review",
                            orchestration.get("statusReview", {}).get("reason", "历史批次需确认是否继续制作"),
@@ -739,6 +765,10 @@ def signal(batch_id: str, event: str, event_id: str = "", *, record_ids=None, re
         manifest = read_manifest(batch_id)
         orchestration = _orchestration(manifest)
         state_before = orchestration["state"]
+        if (job_dir(batch_id) / ".reselect-pending.json").exists():
+            return _result("wait_human", batch_id, state_before, "reselect_pending",
+                           "重选切换尚待恢复，请先按 next 的恢复动作执行；本次信号未应用。",
+                           waitingFor="running_process", ignored=True)
         if state_before == "pending_review":
             return _result("wait_human", batch_id, state_before, "history_review",
                            "历史批次需先确认是否继续制作，未自动启动生产。",
@@ -845,6 +875,7 @@ def status(batch_id: str) -> dict:
     manifest = read_manifest(batch_id)
     from .ip_profiles import profile_from_manifest
     ip_profile = profile_from_manifest(manifest)
+    from .topic_rounds import current_round
     orchestration = _orchestration(manifest)
     rows_path = job_dir(batch_id) / "feishu-rows.json"
     rows = (read_json(rows_path).get("rows", []) if rows_path.exists() else [])
@@ -855,6 +886,8 @@ def status(batch_id: str) -> dict:
         "ipId": ip_profile["id"], "ipTeacher": ip_profile["name"],
         "state": orchestration["state"], "stateLabel": STATE_LABELS.get(orchestration["state"]),
         "stage": manifest.get("stage"), "status": manifest.get("status"),
+        "topicRound": current_round(manifest),
+        "reselectPending": (job_dir(batch_id) / ".reselect-pending.json").exists(),
         "closure": manifest.get("closure"),
         "statusReview": orchestration.get("statusReview"),
         "totalTopics": len(rows), "selected": len(selected),
@@ -978,6 +1011,39 @@ def retry(batch_id: str) -> dict:
         _save(batch_id, orchestration, status="ok", error=None)
         return _result("command", batch_id, orchestration["state"], "retry",
                        f"批次 {batch_id} 已恢复到安全断点，请继续调用 next。")
+
+
+def reselect(batch_id: str, request_id: str, reason: str, *, dry_run: bool = False) -> dict:
+    """Normal executor operation, not an incident or Codex-only override."""
+    from .topic_rounds import prepare_reselection
+    with workflow_lock(batch_id):
+        try:
+            report = prepare_reselection(batch_id, request_id, reason, dry_run=dry_run)
+        except Exception as error:
+            manifest = read_manifest(batch_id)
+            return _result("wait_human", batch_id, _orchestration(manifest)["state"],
+                           "reselect_conflict", str(error), ok=False, waitingFor="controller")
+        manifest = read_manifest(batch_id)
+        argv = [sys.executable, "-m", "pipeline.workflow"]
+        if dry_run:
+            argv += ["reselect", "--job", batch_id, "--request-id", request_id, "--reason", reason, "--json"]
+        else:
+            argv += ["next", "--job", batch_id, "--json"]
+        return _result(
+            "command", batch_id, _orchestration(manifest)["state"],
+            "reselect_preview" if dry_run else "reselect_prepared",
+            f"批次 {batch_id} 第{report['round']['number']}轮选题{'预览完成' if dry_run else '已准备'}；原轮次和人工记录保留，请重新完整审阅素材。",
+            **report, command={"argv": argv},
+            postSuccessCommand={"argv": [sys.executable, "-m", "pipeline.workflow", "reconcile", "--job", batch_id, "--json"]})
+
+
+def rounds(batch_id: str) -> dict:
+    from .topic_rounds import current_round
+    manifest = read_manifest(batch_id)
+    return _result("wait_human", batch_id, _orchestration(manifest)["state"], "rounds",
+                   "轮次及历史产物只读列表。", currentRound=current_round(manifest),
+                   history=(manifest.get("orchestration") or {}).get("topicRoundHistory") or [],
+                   jobDirectory=str(job_dir(batch_id)))
 
 
 def prepare_record_retest(batch_id: str, record_id: str, request_id: str = "", *,
@@ -1381,6 +1447,9 @@ def reconcile(batch_id: str) -> dict:
     """Push only machine-owned progress fields; never overwrite human content."""
     manifest = read_manifest(batch_id)
     orchestration = _orchestration(manifest)
+    if (job_dir(batch_id) / ".reselect-pending.json").exists():
+        return _result("wait_human", batch_id, orchestration["state"], "reselect_pending",
+                       "先按 next 恢复中断的重选切换；未同步旧轮进度。", waitingFor="running_process")
     status_only = orchestration["state"] in {"archived", "pending_review"} or (
         orchestration["state"] == "completed" and manifest.get("closure"))
     if not status_only and manifest.get("stage", "created") != "created":
@@ -1588,12 +1657,18 @@ def main() -> int:
     p.add_argument("--origin", default="")
     p.add_argument("--ip", default="", help="IP ID 或老师名称；默认陈安逸老师")
     p.add_argument("--json", action="store_true")
-    for name in ("next", "status", "retry", "reconcile", "writeback"):
+    for name in ("next", "status", "retry", "reconcile", "writeback", "rounds"):
         item = sub.add_parser(name)
         item.add_argument("--job", required=True)
         item.add_argument("--json", action="store_true")
     pf = sub.add_parser("preflight")
     pf.add_argument("--json", action="store_true")
+    rs = sub.add_parser("reselect", help="正常开启同素材的新一轮选题，保留旧轮及人工记录")
+    rs.add_argument("--job", required=True)
+    rs.add_argument("--request-id", required=True)
+    rs.add_argument("--reason", required=True)
+    rs.add_argument("--dry-run", action="store_true")
+    rs.add_argument("--json", action="store_true")
     s = sub.add_parser("signal")
     s.add_argument("--job", required=True)
     s.add_argument("--event", required=True,
@@ -1663,6 +1738,10 @@ def main() -> int:
             result = next_action(args.job)
         elif args.command == "status":
             result = status(args.job)
+        elif args.command == "rounds":
+            result = rounds(args.job)
+        elif args.command == "reselect":
+            result = reselect(args.job, args.request_id, args.reason, dry_run=args.dry_run)
         elif args.command == "signal":
             result = signal(args.job, args.event, args.event_id,
                             record_ids=args.record_id, request_id=args.request_id)

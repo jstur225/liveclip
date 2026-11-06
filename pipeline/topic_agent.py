@@ -18,6 +18,8 @@ import hashlib
 import json
 import sys
 import time
+import uuid
+from pathlib import Path
 
 from .config import ensure_utf8_stdout
 from .core.asr_surface import (
@@ -28,6 +30,7 @@ from .core.chinese import contains_emoji, is_simplified_or_protected
 from .core.job import advance_stage, job_dir, read_manifest, update_manifest
 from .core.utils import is_punct, ms_to_clock, read_json, write_json
 from .ip_profiles import profile_from_manifest
+from .topic_rounds import current_round, require_current_round
 
 
 TASK_JSON = "topic-task.json"
@@ -37,7 +40,24 @@ CANDIDATES_JSON = "topic-candidates.json"
 REVIEW_MD = "选题候选审阅稿.md"
 MIN_DURATION_S = 40.0
 MAX_DURATION_S = 600.0
-DEFAULT_TARGET_COUNT = 30
+COUNT_POLICY = "按素材实际内容产出，不设固定条数、最低配额或按时长折算的配额；不得凑数"
+SEMANTIC_COMPLETENESS_RULES = [
+    "开头脱离前文也能理解，不从悬空指代或半句话开始",
+    "开头不得是口头重启或前一句的重复复述；发现相邻复述必须人工判断边界",
+    "中间包含观点展开、论据、方法或故事进展，结尾完成当前片段承诺的表达",
+    "完整性以当前片段的意思为单位，不要求收齐原论述的全部分点或整个故事",
+    "完整故事、独立分点、相邻分点组合都可成为候选，但必须分别说明对象、核心意思和收束",
+    "单点或组合若依赖被省略的案例、定义、前提或指代，必须补入连续上下文，否则不选",
+    "开头承诺三个原因而只保留一个不算完整；应在原话允许时调整边界，不能改写口播补救",
+    "不得因省略关键条件、否定、转折或限定范围而改变老师原意；结尾不带下一话题的无效尾巴",
+    "不机械枚举所有分点组合；只保留能独立成立且有不同观看价值的版本",
+    "completenessReason 必须说明本条属于整体、独立分点还是相邻分点组合，以及省略内容为何不影响理解",
+    "不足40秒不得机械拼接无关句子",
+]
+OVERLAP_POLICY = (
+    "完全相同的范围禁止重复；覆盖较短片段达到60%仅触发差异说明，不能单凭重叠淘汰。"
+    "整体与分点、不同相邻分点组合可以共存；后提交的重叠候选必须填写 overlapReason，"
+    "说明与哪些候选在核心意思、覆盖范围和观看价值上不同；仅换措辞或加减尾句不算新选题")
 MIN_HOOK_BODY_OFFSET_MS = 5000
 MAX_HOOK_DURATION_MS = 5000
 ACCOUNTS = ("研究院星座号", "商学院商业号")
@@ -233,20 +253,21 @@ def _validate_opening_quality(topic_index: int, start: int, end: int,
 
 
 def validate_topic_payload(payload: dict, utterances: list, *, batch_id: str,
-                           fingerprint: str, target_count: int,
+                           fingerprint: str, target_count: int | None = None,
                            profile: dict | None = None) -> list[dict]:
+    # target_count / payload.targetCount 仅兼容旧调用和任务，不再约束产出数量。
     if payload.get("batchId") != batch_id:
         raise TopicProposalError("batchId 不匹配")
     if payload.get("sourceFingerprint") != fingerprint:
         raise TopicProposalError("转录指纹不匹配，请重新 prepare")
-    if int(payload.get("targetCount", -1)) != target_count:
-        raise TopicProposalError("targetCount 与任务不匹配")
     raw = payload.get("proposals")
     if not isinstance(raw, list):
         raise TopicProposalError("proposals 必须是数组")
-    if len(raw) != target_count:
+    if not raw:
+        reason = str(payload.get("noCandidatesReason") or "").strip()
         raise TopicProposalError(
-            f"本轮要求恰好 {target_count} 条候选，当前为 {len(raw)} 条")
+            "未发现合格选题，停止并报告素材不足，不得凑数"
+            + (f"：{reason}" if reason else "；请填写 noCandidatesReason"))
 
     validated = []
     seen_ranges = set()
@@ -301,27 +322,34 @@ def validate_topic_payload(payload: dict, utterances: list, *, batch_id: str,
                 item.get("completenessReason"), "completenessReason", 8),
             "selectionReason": _normalize_text(
                 item.get("selectionReason"), "selectionReason", 6),
+            "overlapReason": (
+                _normalize_text(item["overlapReason"], "overlapReason", 8)
+                if item.get("overlapReason") else ""),
             "hook": _normalize_hook(item.get("hook"), start, end, utterances),
         }
         for previous in validated:
             ratio = _overlap_ratio(previous, result, utterances)
             if ratio >= 0.60:
-                raise TopicProposalError(
-                    f"D{topic_index} 与 D{previous['topicIndex']} 重叠 {ratio:.0%}，"
-                    "达到重复候选阈值")
+                if _spoken_key(previous["coreViewpoint"]) == _spoken_key(result["coreViewpoint"]):
+                    raise TopicProposalError(
+                        f"D{topic_index} 与 D{previous['topicIndex']} 高度重叠且核心观点相同，"
+                        "请选择更完整或更紧凑的一个版本")
+                if not result["overlapReason"]:
+                    raise TopicProposalError(
+                        f"D{topic_index} 与 D{previous['topicIndex']} 重叠 {ratio:.0%}，"
+                        "请填写 overlapReason 说明独立内容和观看价值，不能仅换措辞")
         validated.append(result)
     return validated
 
 
-def prepare_task(batch_id: str, *, target_count: int = DEFAULT_TARGET_COUNT,
+def prepare_task(batch_id: str, *, target_count: int | None = None,
                  window_size: int = 80) -> dict:
+    # 兼容旧命令的 target_count，但不再生成或执行数量配额。
     manifest = read_manifest(batch_id)
     profile = profile_from_manifest(manifest)
     if manifest.get("stage") not in ("corrected", "sanitized"):
         raise SystemExit(
             f"选题 prepare 要求 stage=corrected/sanitized，当前为 {manifest.get('stage')}")
-    if target_count < 1:
-        raise SystemExit("target-count 必须大于 0")
     directory = job_dir(batch_id)
     source = read_json(directory / "semantic-source.json")
     utterances = source["result"]["utterances"]
@@ -344,31 +372,25 @@ def prepare_task(batch_id: str, *, target_count: int = DEFAULT_TARGET_COUNT,
             } for index in range(start, end)],
         })
     task = {
-        "version": 1,
+        "version": 2,
         "batchId": batch_id,
+        "topicRoundKey": current_round(manifest)["key"],
         "sourceFingerprint": fingerprint,
-        "targetCount": target_count,
         "utteranceCount": len(utterances),
         "generatedAt": time.strftime("%Y-%m-%d %H:%M:%S"),
         "policy": {
             "ip": {"id": profile["id"], "name": profile["name"]},
             "agentScope": "只判断内容价值和语义边界，不生成标题",
             "duration": {"minSeconds": 40, "maxSeconds": 600, "preferredSeconds": [60, 120]},
-            "semanticCompleteness": [
-                "开头脱离前文也能理解，不从悬空指代或半句话开始",
-                "开头不得是口头重启或前一句的重复复述；发现相邻复述必须人工判断边界",
-                "中间包含观点展开、论据、方法或故事进展",
-                "结尾完成结论，不包含下一话题的无效尾巴",
-                "不足40秒不得机械拼接无关句子",
-            ],
+            "semanticCompleteness": SEMANTIC_COMPLETENESS_RULES,
             "hook": [
                 "可选；只在中后段确有强句时选择连续1~3句",
                 "实际时长不得超过5秒；句子虽少但超过5秒也不合格",
                 "候选起点不得位于正文前5秒；没有合适高光就填 null",
                 "必须逐字来自正文，不得改写或拼接非连续句",
             ],
-            "targetCount": target_count,
-            "overlapLimit": "任意两条对较短片段的覆盖率必须小于60%",
+            "candidateCount": COUNT_POLICY,
+            "overlapPolicy": OVERLAP_POLICY,
             "subtitleSurfaceGate": "行首标点、连续异常标点、纯标点句段任一存在即禁止选题",
             "spokenRepeatReview": "真实口语复述只报告并人工判断，不得自动删字或伪造时间轴",
             "publishingCopy": {
@@ -385,18 +407,23 @@ def prepare_task(batch_id: str, *, target_count: int = DEFAULT_TARGET_COUNT,
     }
     write_json(directory / TASK_JSON, task)
     write_json(directory / PROPOSALS_JSON, {
-        "version": 1,
+        "version": 2,
         "batchId": batch_id,
+        "topicRoundKey": current_round(manifest)["key"],
         "sourceFingerprint": fingerprint,
-        "targetCount": target_count,
+        "noCandidatesReason": "",
         "proposals": [],
     })
     lines = [
         f"# 本地语义选题任务：{batch_id}", "",
+        f"- 当前选题轮次：{current_round(manifest)['number']}；topicRoundKey={current_round(manifest)['key']}，必须完整重审素材，不复用旧轮提案。",
         f"- IP：{profile['name']}",
-        f"- 目标：恰好 {target_count} 条", "- 硬门槛：40~600 秒；优先 60~120 秒",
+        f"- 数量：{COUNT_POLICY}", "- 硬门槛：40~600 秒；优先 60~120 秒",
         "- 只定内容和边界；禁止生成标题，标题由下一阶段 Agent 完成。",
         "- 每条必须说明开头、结尾、语义完整性和入选理由。",
+        *(f"- {rule}" for rule in SEMANTIC_COMPLETENESS_RULES),
+        f"- 重叠：{OVERLAP_POLICY}",
+        "- 没有合格候选时填写 noCandidatesReason 并停止；不得为了让流程继续而凑数。",
         ((f"- 发布账号固定为“{profile['accounts'][0]}”，禁止填写其他账号；"
           if profile.get("accountStrategy") == "fixed" else
           "- 每条只能从这些发布账号中选择一个：“" +
@@ -420,7 +447,7 @@ def prepare_task(batch_id: str, *, target_count: int = DEFAULT_TARGET_COUNT,
         "topicTask": TASK_JSON,
         "topicTaskReview": TASK_MD,
         "topicProposals": PROPOSALS_JSON,
-        "topicTargetCount": target_count,
+        "topicCountPolicy": "semantic_completeness",
     })
     return task
 
@@ -441,9 +468,54 @@ def _write_candidate_review(batch_id: str, candidates: list, utterances: list) -
             f"- 结尾：{item['closingReason']}",
             f"- 完整性：{item['completenessReason']}",
             f"- 入选：{item['selectionReason']}", "",
+            f"- 重叠差异：{item.get('overlapReason') or '无高重叠差异说明'}", "",
             *_content_lines(utterances, start, end),
         ]
     (job_dir(batch_id) / REVIEW_MD).write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+
+def _validated_candidate_report(batch_id: str, manifest: dict,
+                                proposals_path: str | None) -> tuple:
+    directory = job_dir(batch_id)
+    source = read_json(directory / "semantic-source.json")
+    utterances = source["result"]["utterances"]
+    _surface_quality_or_exit(utterances)
+    fingerprint = source_fingerprint(utterances)
+    task = read_json(directory / TASK_JSON)
+    if task.get("batchId") != batch_id or task.get("sourceFingerprint") != fingerprint:
+        raise SystemExit("选题任务的批次或转录指纹不匹配，请重新 prepare")
+    proposal_file = proposals_path or str(directory / PROPOSALS_JSON)
+    payload = read_json(proposal_file)
+    require_current_round(manifest, task, payload)
+    profile = profile_from_manifest(manifest)
+    try:
+        candidates = validate_topic_payload(
+            payload, utterances, batch_id=batch_id,
+            fingerprint=fingerprint,
+            profile=profile)
+    except TopicProposalError as ex:
+        raise SystemExit(f"选题提案校验失败，未写入任何结果：{ex}") from None
+    report = {
+        "batchId": batch_id,
+        "topicRoundKey": current_round(manifest)["key"],
+        "sourceFingerprint": fingerprint,
+        "candidateCount": len(candidates),
+        "candidates": candidates,
+    }
+    return report, utterances, payload
+
+
+def _write_candidate_outputs(batch_id: str, report: dict, utterances: list) -> None:
+    directory = job_dir(batch_id)
+    write_json(directory / CANDIDATES_JSON, {
+        "version": 2,
+        "batchId": batch_id,
+        "sourceFingerprint": report["sourceFingerprint"],
+        "topicRoundKey": report["topicRoundKey"],
+        "generatedAt": time.strftime("%Y-%m-%d %H:%M:%S"),
+        "candidates": report["candidates"],
+    })
+    _write_candidate_review(batch_id, report["candidates"], utterances)
 
 
 def apply_proposals(batch_id: str, proposals_path: str | None = None,
@@ -452,48 +524,125 @@ def apply_proposals(batch_id: str, proposals_path: str | None = None,
     if manifest.get("stage") not in ("corrected", "sanitized"):
         raise SystemExit(
             f"选题 apply 要求 stage=corrected/sanitized，当前为 {manifest.get('stage')}")
-    directory = job_dir(batch_id)
-    source = read_json(directory / "semantic-source.json")
-    utterances = source["result"]["utterances"]
-    _surface_quality_or_exit(utterances)
-    fingerprint = source_fingerprint(utterances)
-    task = read_json(directory / TASK_JSON)
-    proposal_file = proposals_path or str(directory / PROPOSALS_JSON)
-    payload = read_json(proposal_file)
-    target_count = int(task["targetCount"])
-    profile = profile_from_manifest(manifest)
-    try:
-        candidates = validate_topic_payload(
-            payload, utterances, batch_id=batch_id,
-            fingerprint=fingerprint, target_count=target_count,
-            profile=profile)
-    except TopicProposalError as ex:
-        raise SystemExit(f"选题提案校验失败，未写入任何结果：{ex}") from None
-    report = {
-        "batchId": batch_id,
-        "sourceFingerprint": fingerprint,
-        "targetCount": target_count,
-        "candidateCount": len(candidates),
-        "candidates": candidates,
-    }
+    report, utterances, _ = _validated_candidate_report(batch_id, manifest, proposals_path)
     if dry_run:
         return report
-    write_json(directory / CANDIDATES_JSON, {
-        "version": 1,
-        "batchId": batch_id,
-        "sourceFingerprint": fingerprint,
-        "targetCount": target_count,
-        "generatedAt": time.strftime("%Y-%m-%d %H:%M:%S"),
-        "candidates": candidates,
-    })
-    _write_candidate_review(batch_id, candidates, utterances)
+    _write_candidate_outputs(batch_id, report, utterances)
     advance_stage(batch_id, "topic_candidates", artifacts={
         "topicCandidates": CANDIDATES_JSON,
         "topicCandidateReview": REVIEW_MD,
-        "topics": len(candidates),
+        "topics": report["candidateCount"],
         "topicMethod": "local_semantic_agent",
     })
     return report
+
+
+def revise_proposals(batch_id: str, proposals_path: str, *, incident_id: str,
+                     expected_candidates_sha256: str, reason: str,
+                     dry_run: bool = False) -> dict:
+    """Codex-only repair of an applied, unpublished candidate incident.
+
+    Uses exactly the normal validator and output writer. Never rolls stage back
+    or resolves the incident. Old candidate/title files and manifest are archived;
+    any write failure restores that set while retaining the failed revision audit.
+    """
+    from .workflow import workflow_lock
+
+    with workflow_lock(batch_id):
+        directory = job_dir(batch_id)
+        manifest = read_manifest(batch_id)
+        orchestration = manifest.get("orchestration") or {}
+        if (manifest.get("stage") != "topic_candidates"
+                or orchestration.get("state") != "needs_codex"
+                or orchestration.get("incidentId") != incident_id):
+            raise SystemExit("候选修订仅接受 topic_candidates 的当前 needs_codex 事故")
+        if Path(incident_id).name != incident_id or not incident_id.startswith("inc-"):
+            raise SystemExit("候选修订诊断编号无效")
+        incident = read_json(directory / "incidents" / incident_id / "incident.json")
+        if (incident.get("batchId") != batch_id or incident.get("incidentId") != incident_id
+                or incident.get("runId") != orchestration.get("runId")
+                or incident.get("failedStep") != "topics"):
+            raise SystemExit("候选修订需要匹配当前批次、run-id 的选题事故")
+        reason = _normalize_text(reason, "revision.reason", 8)
+        if Path(proposals_path).resolve() == (directory / PROPOSALS_JSON).resolve():
+            raise SystemExit("修订提案须使用独立文件，保留当前已应用提案供审计")
+        forbidden = ["semantic-plan.json", "feishu-rows.json", "highlight-selection.json",
+                     "highlight-selection-audit.json"]
+        if (any((directory / name).exists() for name in forbidden)
+                or orchestration.get("selectedIndexes")
+                or (manifest.get("artifacts") or {}).get("titles")
+                or (manifest.get("artifacts") or {}).get("feishuRows")):
+            raise SystemExit("已有标题完成、发布行或下游产物，拒绝候选修订")
+        title_proposals = directory / "title-proposals.json"
+        if title_proposals.exists() and read_json(title_proposals).get("proposals"):
+            raise SystemExit("标题提案已填写，拒绝覆盖；须另行处理已有标题工作")
+        current_path = directory / CANDIDATES_JSON
+        current_bytes = current_path.read_bytes()
+        current_hash = hashlib.sha256(current_bytes).hexdigest()
+        if current_hash != expected_candidates_sha256:
+            raise SystemExit("候选原版本 SHA256 不匹配，拒绝陈旧修订")
+        current = json.loads(current_bytes)
+        report, utterances, payload = _validated_candidate_report(batch_id, manifest, proposals_path)
+        if (current.get("batchId") != batch_id
+                or current.get("sourceFingerprint") != report["sourceFingerprint"]):
+            raise SystemExit("已应用候选与当前批次或转录指纹不一致，拒绝修订")
+        previous_candidates = validate_topic_payload(
+            read_json(directory / PROPOSALS_JSON), utterances, batch_id=batch_id,
+            fingerprint=report["sourceFingerprint"], profile=profile_from_manifest(manifest))
+        if previous_candidates != current.get("candidates"):
+            raise SystemExit("原提案与已应用候选不一致，拒绝覆盖审计基线")
+        report.update({"mode": "incident_revision", "incidentId": incident_id,
+                       "previousCandidatesSha256": current_hash, "reason": reason,
+                       "dryRun": dry_run})
+        if dry_run:
+            return report
+
+        revision_id = f"rev-{time.strftime('%Y%m%d-%H%M%S')}-{uuid.uuid4().hex[:8]}"
+        archive = directory / "topic-revisions" / revision_id
+        archive.mkdir(parents=True, exist_ok=False)
+        names = ["manifest.json", TASK_JSON, TASK_MD, PROPOSALS_JSON,
+                 CANDIDATES_JSON, REVIEW_MD, "title-task.json", "title-task.md",
+                 "title-proposals.json"]
+        originals = {name: (directory / name).read_bytes()
+                     if (directory / name).exists() else None for name in names}
+        for name, content in originals.items():
+            if content is not None:
+                (archive / name).write_bytes(content)
+        audit = {**report, "revisionId": revision_id, "applied": False,
+                 "archive": str(archive.relative_to(directory)),
+                 "originalFiles": {name: hashlib.sha256(content).hexdigest()
+                                   for name, content in originals.items() if content is not None},
+                 "invalidatedTitleFiles": [name for name in names
+                                           if name.startswith("title-") and originals[name] is not None]}
+        write_json(archive / "revision-report.json", audit)
+        write_json(archive / "revision-proposals.json", payload)
+        try:
+            write_json(directory / PROPOSALS_JSON, payload)
+            _write_candidate_outputs(batch_id, report, utterances)
+            for name in audit["invalidatedTitleFiles"]:
+                (directory / name).unlink()
+            update_manifest(batch_id, artifacts={
+                "topicCandidates": CANDIDATES_JSON, "topicCandidateReview": REVIEW_MD,
+                "topicProposals": PROPOSALS_JSON, "topics": report["candidateCount"],
+                "topicRevisionReport": str((archive / "revision-report.json").relative_to(directory)),
+                "titleTask": None, "titleTaskReview": None, "titleProposals": None,
+                "titleFormulaLibraryFingerprint": None,
+            })
+            audit["applied"] = True
+            audit["candidatesSha256After"] = hashlib.sha256(current_path.read_bytes()).hexdigest()
+            write_json(archive / "revision-report.json", audit)
+        except BaseException:
+            for name, content in originals.items():
+                path = directory / name
+                if content is None:
+                    path.unlink(missing_ok=True)
+                else:
+                    path.write_bytes(content)
+            audit["applied"] = False
+            audit["rolledBack"] = True
+            write_json(archive / "revision-report.json", audit)
+            raise
+        return audit
 
 
 def main() -> int:
@@ -502,23 +651,42 @@ def main() -> int:
     sub = parser.add_subparsers(dest="command", required=True)
     prepare = sub.add_parser("prepare")
     prepare.add_argument("--job", required=True)
-    prepare.add_argument("--target-count", type=int, default=DEFAULT_TARGET_COUNT)
+    prepare.add_argument("--target-count", type=int, default=None,
+                         help="兼容旧命令；已废弃并忽略，不再限制选题数量")
     prepare.add_argument("--window-size", type=int, default=80)
     apply_cmd = sub.add_parser("apply")
     apply_cmd.add_argument("--job", required=True)
     apply_cmd.add_argument("--proposals", default=None)
     apply_cmd.add_argument("--dry-run", action="store_true")
+    revise_cmd = sub.add_parser("revise", help="Codex专用：修订当前选题事故，保留阶段和事故闸门")
+    revise_cmd.add_argument("--job", required=True)
+    revise_cmd.add_argument("--proposals", required=True)
+    revise_cmd.add_argument("--incident-id", required=True)
+    revise_cmd.add_argument("--expected-candidates-sha256", required=True)
+    revise_cmd.add_argument("--reason", required=True)
+    revise_cmd.add_argument("--dry-run", action="store_true")
     args = parser.parse_args()
     if args.command == "prepare":
         task = prepare_task(
             args.job, target_count=args.target_count, window_size=args.window_size)
-        print(f"[选题准备完成] {task['utteranceCount']} 句，目标 {task['targetCount']} 条")
+        print(f"[选题准备完成] {task['utteranceCount']} 句，按语义完整性产出，不限条数")
+        if args.target_count is not None:
+            print("[兼容提示] --target-count 已废弃并忽略，不得按旧数量凑选题")
         print(f"                 任务 → {job_dir(args.job) / TASK_MD}")
         print(f"                 提案 → {job_dir(args.job) / PROPOSALS_JSON}")
         return 0
-    report = apply_proposals(args.job, args.proposals, args.dry_run)
+    if args.command == "revise":
+        report = revise_proposals(
+            args.job, args.proposals, incident_id=args.incident_id,
+            expected_candidates_sha256=args.expected_candidates_sha256,
+            reason=args.reason, dry_run=args.dry_run)
+    else:
+        report = apply_proposals(args.job, args.proposals, args.dry_run)
     label = "校验通过" if args.dry_run else "候选完成"
-    print(f"[{label}] {report['candidateCount']} 条语义完整候选")
+    print(f"[{label}] {report['candidateCount']} 条候选；程序仅校验结构、边界与指纹，语义以审阅为准")
+    if args.command == "revise":
+        print("           选题事故闸门保持；修订核验后由Codex正式 resolve-incident")
+        return 0
     if not args.dry_run:
         print(f"           下一步 → python -m pipeline.title_agent prepare --job {args.job}")
     return 0

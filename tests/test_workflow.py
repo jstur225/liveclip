@@ -2,6 +2,7 @@ import hashlib
 import json
 import os
 import re
+import sys
 import time
 from concurrent.futures import ThreadPoolExecutor
 
@@ -33,6 +34,34 @@ def _job(isolated_jobs, stage="created", state="ingested"):
     orchestration["state"] = state
     job_state.update_manifest(batch_id, stage=stage, orchestration=orchestration)
     return batch_id, job_state.job_dir(batch_id)
+
+
+@pytest.mark.parametrize("failed_command", [None, "python -m pipeline.correct_agent apply --dry-run"])
+def test_incident_cli_preserves_original_failure(
+        isolated_jobs, monkeypatch, capsys, failed_command):
+    batch_id, directory = _job(isolated_jobs, "transcribed", "correcting")
+
+    def forbidden(*args, **kwargs):
+        pytest.fail("incident registration must not invoke cover writeback")
+
+    monkeypatch.setattr(workflow, "writeback", forbidden)
+    argv = ["workflow", "incident", "--job", batch_id, "--step", "correct",
+            "--message", "U0029 similarity 0.50", "--exit-code", "1", "--json"]
+    if failed_command is not None:
+        argv.extend(["--command", failed_command])
+    monkeypatch.setattr(sys, "argv", argv)
+    workflow.main()
+    result = json.loads(capsys.readouterr().out)
+    incident = read_json(directory / "incidents" / result["incidentId"] / "incident.json")
+    assert incident["failedStep"] == "correct"
+    assert incident["message"] == "U0029 similarity 0.50"
+    assert incident["command"] == (failed_command or "")
+    assert incident["exitCode"] == 1
+    assert incident["resumeState"] == "correcting"
+    manifest = job_state.read_manifest(batch_id)
+    assert manifest["orchestration"]["state"] == "needs_codex"
+    assert manifest["stage"] == "transcribed"
+    assert manifest["error"] == incident["message"]
 
 
 def test_batch_ids_keep_date_prefix_and_use_random_entropy():
@@ -280,6 +309,42 @@ def test_next_rejects_semantic_source_provenance_mismatch(isolated_jobs):
 
     with pytest.raises(workflow.WorkflowError, match="实际输入 SHA256"):
         workflow.next_action(batch_id)
+
+
+def test_verified_source_replacement_preserves_asr_provenance(tmp_path):
+    original = tmp_path / "original.mov"
+    active = tmp_path / "replacement.mp4"
+    active.write_bytes(b"replacement")
+    fingerprint = workflow._source_fingerprint(active)
+    provenance = {"path": str(original), "sha256": "original-sha",
+                  "mediaDurationMs": 100_000}
+    write_json(tmp_path / "semantic-source.json", {"result": {
+        "sourceProvenance": provenance,
+        "utterances": [{"start_time": 0, "end_time": 99_000}],
+    }})
+    manifest = {
+        "sourcePath": str(active),
+        "orchestration": {
+            "sourceFingerprint": fingerprint,
+            "sourceReplacement": {
+                "transcriptionSource": provenance,
+                "activeSource": {"path": str(active), "fingerprint": fingerprint,
+                                 "mtimeNs": active.stat().st_mtime_ns,
+                                 "mediaDurationMs": 100_012},
+            },
+        },
+    }
+    workflow._validate_transcription_duration(manifest, tmp_path)
+
+    write_json(tmp_path / "semantic-source.json", {"result": {
+        "sourceProvenance": {**provenance, "sha256": "unexpected-sha"},
+    }})
+    with pytest.raises(workflow.WorkflowError, match="实际输入路径"):
+        workflow._validate_transcription_duration(manifest, tmp_path)
+
+    active.write_bytes(b"changed")
+    with pytest.raises(workflow.WorkflowError, match="替换素材与已核验登记不一致"):
+        workflow._validate_transcription_duration(manifest, tmp_path)
 
 
 def test_selection_freeze_preserves_pending_and_deduplicates_message(isolated_jobs,
