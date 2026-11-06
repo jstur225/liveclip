@@ -17,7 +17,7 @@ from pipeline.correction_lexicon import build_snapshot
 from pipeline.core.utils import read_json, write_json
 
 
-def source(count=8, step=15000):
+def source(count=8, step=19000):
     rows = []
     for i in range(count):
         text = f"团队分工与成交方法第{i + 1}步需要明确执行责任。"
@@ -118,7 +118,7 @@ def test_budget_cannot_silently_cut_whole_story():
 def test_story_first_preserves_long_whole_and_distinct_independent_point(batch):
     batch_id, directory = batch
     jobs.update_manifest(batch_id, isolated_topics=dict(producer.POLICY))
-    write_json(directory / "semantic-source.json", {"result": {"utterances": source(40)}})
+    write_json(directory / "semantic-source.json", {"result": {"utterances": source(40, step=15000)}})
     whole = candidate(end=23)
     point = {**candidate(index=2, start=4, end=8), "coreViewpoint": "团队分工的独立成交方法",
              "overlapReason": "前条为完整故事，本条单独说明成交方法的执行分工"}
@@ -131,7 +131,7 @@ def test_story_first_preserves_long_whole_and_distinct_independent_point(batch):
                 "reason": "开头提出问题，中段展开案例，末尾给出执行结论"}]}
         elif task.startswith("topics-"):
             assert material["storyMap"][0]["endUtteranceIndex"] == 23
-            assert "40秒是下限而非目标" in prompt
+            assert "60秒是下限而非目标" in prompt
             result = {"proposals": [whole, point]}
         else:
             result = {"keepNew": True, "overlapReason": point["overlapReason"]}
@@ -142,6 +142,7 @@ def test_story_first_preserves_long_whole_and_distinct_independent_point(batch):
     assert calls[0] == "stories-0001" and calls[1] == "topics-0001"
     assert read_json(directory / "story-map.json")["windows"][0]["stories"][0]["complete"]
     task = read_json(directory / topics.TASK_JSON)
+    assert task["policy"]["duration"]["minSeconds"] == 60
     assert task["policy"]["duration"]["maxSeconds"] == 360
     assert "preferredSeconds" not in task["policy"]["duration"]
 
@@ -416,7 +417,7 @@ def test_unrepairable_short_generation_is_audited_without_losing_valid_candidate
     valid = candidate()
     invalid = candidate(index=2, start=4, end=6)
     def execute(_, task, instructions, material):
-        result = ({"proposals": [], "noCandidatesReason": "不能为凑40秒加入无关内容"}
+        result = ({"proposals": [], "noCandidatesReason": "不能为凑60秒加入无关内容"}
                   if "-point-" in task else {"proposals": [valid, invalid]})
         return receipt("short-" + task, result)
     result = producer.run(batch_id, execute=execute)
@@ -450,7 +451,7 @@ def test_binary_business_repair_can_explicitly_fail_without_technical_error(batc
     generate(batch)
     def execute(_, task, instructions, material):
         if task.startswith("repair-"):
-            return receipt("no-fix-" + task, {"proposals": [], "noCandidatesReason": "必要范围不足40秒，不能拼入无关句"})
+            return receipt("no-fix-" + task, {"proposals": [], "noCandidatesReason": "必要范围不足60秒，不能拼入无关句"})
         result = judgment(material)
         if "body" not in material:
             result["level"] = "weak"

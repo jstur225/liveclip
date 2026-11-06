@@ -9,7 +9,7 @@ from .core.job import job_dir, read_manifest
 from .core.utils import read_json, write_json
 from .ip_profiles import profile_from_manifest
 from .isolated_agent import IsolatedAgentError, fingerprint, run_task
-from .topic_agent import (DURATION_RANGE, SEMANTIC_COMPLETENESS_RULES,
+from .topic_agent import (DURATION_RANGE, MIN_DURATION_S, SEMANTIC_COMPLETENESS_RULES,
                           TopicProposalError, apply_proposals, prepare_task, source_fingerprint, validate_topic_payload)
 
 AUDIT_JSON = "topic-generation-audit.json"
@@ -223,7 +223,7 @@ def run(batch_id: str, *, execute=run_task) -> dict:
                 except TopicProposalError as remaining_error:
                     final_fix = execute(directory, f"topics-{number:04d}-point-{position:04d}", INSTRUCTIONS +
                         "\n这是指定候选最后一次结构纠错，只返回这一条候选的proposals数组。"
-                        f"按毫秒时间戳计算{DURATION_RANGE}。不足40秒时只能补当前意思的必要连续上下文，不能凑入无关句。",
+                        f"按毫秒时间戳计算{DURATION_RANGE}。不足{MIN_DURATION_S:g}秒时只能补当前意思的必要连续上下文，不能凑入无关句。",
                         {"batchId": batch_id, "accounts": profile["accounts"],
                          "source": source_rows(utterances, start, end), "targetPosition": position,
                          "previousCandidate": item, "validationError": str(remaining_error)})
@@ -255,7 +255,8 @@ def run(batch_id: str, *, execute=run_task) -> dict:
         fingerprint=source_fingerprint(utterances), profile=profile)
     audit = {"version": 1, "batchId": batch_id, "sourceFingerprint": task["sourceFingerprint"],
              "candidatesFingerprint": fingerprint(checked), "generationSessionIds": sessions,
-             "coverage": coverage, "generationRejectionCount": len(generation_rejections)}
+             "coverage": coverage, "generationRejectionCount": len(generation_rejections),
+             "minDurationSeconds": task["policy"]["duration"]["minSeconds"]}
     write_json(directory / "generation-rejections.json", {"batchId": batch_id,
         "items": generation_rejections})
     write_json(directory / "topic-proposals.json", payload)

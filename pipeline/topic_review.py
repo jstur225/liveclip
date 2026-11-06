@@ -13,7 +13,7 @@ from .core.utils import is_punct, ms_to_clock, read_json, write_json
 from .ip_profiles import profile_from_manifest
 from .isolated_agent import IsolatedAgentError, fingerprint, input_bytes, run_task
 from .isolated_topics import AUDIT_JSON, INSTRUCTIONS as PRODUCER_INSTRUCTIONS, enabled, source_rows
-from .topic_agent import (CANDIDATES_JSON, TopicProposalError, source_fingerprint,
+from .topic_agent import (CANDIDATES_JSON, LEGACY_MIN_DURATION_S, MIN_DURATION_S, TopicProposalError, source_fingerprint,
                           validate_topic_payload, _normalize_overlap_reason)
 from .clip_hooks import HookError, highlight_text, hook_rows, normalize_hook
 from .opening_search import INSTRUCTIONS as SEARCH_INSTRUCTIONS, select_hooks
@@ -367,7 +367,10 @@ def run(batch_id: str, *, execute=run_task, prepare_candidate=None, binary=False
     body_first = policy.get("bodyFirstReview") is True
     binary = body_first or binary or policy.get("binaryDecisions", False)
     body_payoff_evidence = policy.get("bodyPayoffEvidence") is True
-    full_instructions = INSTRUCTIONS + (BODY_PAYOFF_INSTRUCTIONS if body_payoff_evidence else "")
+    # Older generation audits predate the duration snapshot and used 40 seconds.
+    min_duration_s = audit.get("minDurationSeconds", LEGACY_MIN_DURATION_S)
+    full_instructions = INSTRUCTIONS.replace(f"{LEGACY_MIN_DURATION_S:g}秒", f"{min_duration_s:g}秒")
+    full_instructions += BODY_PAYOFF_INSTRUCTIONS if body_payoff_evidence else ""
     search_enabled = policy.get("openingSearch", False)
     budget = int(policy.get("requestBytes", 24000))
     if execute is run_task:
@@ -555,6 +558,8 @@ def run(batch_id: str, *, execute=run_task, prepare_candidate=None, binary=False
                 "previousRange": [candidate["startUtteranceIndex"], candidate["endUtteranceIndex"]],
                 "source": source_rows(utterances, start, end)}
             repair_prompt = PRODUCER_INSTRUCTIONS + "\n本轮只修复正文的独立完整性、忠实性或跑题问题，保留完整故事所需展开；不能仅为开头吸引力缩短正文。只返回一个候选，不能换成无关选题。开头高光允许片内前置再接连续正文。"
+            repair_prompt = repair_prompt.replace(f"{MIN_DURATION_S:g}~", f"{min_duration_s:g}~", 1)
+            repair_prompt = repair_prompt.replace(f"{MIN_DURATION_S:g}秒", f"{min_duration_s:g}秒")
             # An oversized repair becomes an exception, never a silently truncated task.
             if input_bytes(repair_prompt, repair_material) <= int(
                     (manifest.get("isolatedTopics") or {}).get("requestBytes", 24000)):
@@ -594,7 +599,8 @@ def run(batch_id: str, *, execute=run_task, prepare_candidate=None, binary=False
                         item = {**item, "overlapReason": candidate["overlapReason"]}
                     return validate_topic_payload({"batchId": batch_id,
                         "sourceFingerprint": source_fingerprint(utterances), "proposals": [{**item, "topicIndex": 1}]},
-                        utterances, batch_id=batch_id, fingerprint=source_fingerprint(utterances), profile=profile)[0]
+                        utterances, batch_id=batch_id, fingerprint=source_fingerprint(utterances),
+                        profile=profile, min_duration_s=min_duration_s)[0]
                 try:
                     checked = validate_repair(proposed)
                 except TopicProposalError as error:
@@ -670,7 +676,8 @@ def run(batch_id: str, *, execute=run_task, prepare_candidate=None, binary=False
         validated = validate_topic_payload({"batchId": batch_id,
             "sourceFingerprint": source_fingerprint(utterances),
             "proposals": [{**c, "topicIndex": i} for i, c in enumerate(approved, 1)]},
-            utterances, batch_id=batch_id, fingerprint=source_fingerprint(utterances), profile=profile)
+            utterances, batch_id=batch_id, fingerprint=source_fingerprint(utterances),
+            profile=profile, min_duration_s=min_duration_s)
         approved = [{**original, **c, "topicIndex": original["topicIndex"]} for c, original in zip(validated, approved)]
     report = {"version": 2, "binaryDecisions": binary, "batchId": batch_id, "reviewedAt": int(time.time() * 1000),
         "sourceFingerprint": source_fingerprint(utterances),

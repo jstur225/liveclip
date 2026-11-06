@@ -35,10 +35,11 @@ TASK_MD = "topic-task.md"
 PROPOSALS_JSON = "topic-proposals.json"
 CANDIDATES_JSON = "topic-candidates.json"
 REVIEW_MD = "选题候选审阅稿.md"
-MIN_DURATION_S = 40.0
+LEGACY_MIN_DURATION_S = 40.0
+MIN_DURATION_S = 60.0
 MAX_DURATION_S = 360.0
 DURATION_RANGE = f"{MIN_DURATION_S:g}~{MAX_DURATION_S:g} 秒"
-DURATION_POLICY = "40秒是下限而非目标。6分钟是上限；整体超时，只选能独立成立的分点或相邻分点组合。区间内按表达所需定边界。"
+DURATION_POLICY = f"{MIN_DURATION_S:g}秒是下限而非目标。6分钟是上限；整体超时，只选能独立成立的分点或相邻分点组合。区间内按表达所需定边界。"
 COUNT_POLICY = "按素材实际内容产出，不设固定条数、最低配额或按时长折算的配额；不得凑数"
 SEMANTIC_COMPLETENESS_RULES = [
     "开头脱离前文也能理解，不从悬空指代或半句话开始",
@@ -53,7 +54,7 @@ SEMANTIC_COMPLETENESS_RULES = [
     "不机械枚举所有分点组合；只保留能独立成立且有不同观看价值的版本",
     "completenessReason 必须说明本条属于整体、独立分点还是相邻分点组合，以及省略内容为何不影响理解",
     DURATION_POLICY,
-    "不得为了凑40秒拼接无关句子，也不得为了卡6分钟截断关键背景、转折或结论",
+    f"不得为了凑{MIN_DURATION_S:g}秒拼接无关句子，也不得为了卡6分钟截断关键背景、转折或结论",
 ]
 OVERLAP_POLICY = (
     "完全相同的范围禁止重复；覆盖较短片段达到60%仅触发差异说明，不能单凭重叠淘汰。"
@@ -246,7 +247,8 @@ def _validate_opening_quality(topic_index: int, start: int, end: int,
 
 def validate_topic_payload(payload: dict, utterances: list, *, batch_id: str,
                            fingerprint: str, target_count: int | None = None,
-                           profile: dict | None = None) -> list[dict]:
+                           profile: dict | None = None,
+                           min_duration_s: float = MIN_DURATION_S) -> list[dict]:
     # target_count / payload.targetCount 仅兼容旧调用和任务，不再约束产出数量。
     if payload.get("batchId") != batch_id:
         raise TopicProposalError("batchId 不匹配")
@@ -282,9 +284,9 @@ def validate_topic_payload(payload: dict, utterances: list, *, batch_id: str,
             raise TopicProposalError(f"D{topic_index} 的 U 编号越界或倒置")
         _validate_opening_quality(topic_index, start, end, utterances)
         duration = _duration_s(utterances, start, end)
-        if duration < MIN_DURATION_S or duration > MAX_DURATION_S:
+        if duration < min_duration_s or duration > MAX_DURATION_S:
             raise TopicProposalError(
-                f"D{topic_index} 时长 {duration:.3f}s，不在 {DURATION_RANGE}范围内")
+                f"D{topic_index} 时长 {duration:.3f}s，不在 {min_duration_s:g}~{MAX_DURATION_S:g} 秒范围内")
         pair = (start, end)
         if pair in seen_ranges:
             raise TopicProposalError(f"D{topic_index} 与其他候选范围完全重复")
@@ -483,7 +485,8 @@ def apply_proposals(batch_id: str, proposals_path: str | None = None,
         candidates = validate_topic_payload(
             payload, utterances, batch_id=batch_id,
             fingerprint=fingerprint,
-            profile=profile)
+            profile=profile,
+            min_duration_s=task.get("policy", {}).get("duration", {}).get("minSeconds", LEGACY_MIN_DURATION_S))
     except TopicProposalError as ex:
         raise SystemExit(f"选题提案校验失败，未写入任何结果：{ex}") from None
     report = {
