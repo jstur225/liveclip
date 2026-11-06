@@ -214,7 +214,7 @@ def test_record_round_keys_isolate_new_rows_and_preserve_previous_edits(reselect
     assert result["ok"]
     topics.prepare_task(batch)
     p=read_json(directory/topics.PROPOSALS_JSON)
-    p["proposals"]=[{"topicIndex":1,"startUtteranceIndex":0,"endUtteranceIndex":3,
+    p["proposals"]=[{"topicIndex":1,"startUtteranceIndex":0,"endUtteranceIndex":4,
         "coreViewpoint":"积累客户案例有助于提高专业能力","account":["商学院商业号"],"aiTags":["客户","案例"],
         "keywords":["客户","案例"],"openingReason":"从客户案例直接切入专业积累",
         "closingReason":"用专业能力提升作出明确收束","completenessReason":"完整论点包含专业对象、客户案例和经验积累结论",
@@ -236,3 +236,23 @@ def test_record_round_keys_isolate_new_rows_and_preserve_previous_edits(reselect
     assert records[1]["fields"]["适用账号"] == "商学院商业号"
     assert current[0]["account"] == ["商学院商业号"]
     assert read_json(directory/"feishu-rows.json")["topicRoundKey"]==batch+"__r0002"
+
+
+def test_reselect_uses_the_corrected_baseline_for_mother_subtitle_audit(reselection_job):
+    from pipeline.subtitle_adjudication import BASELINE, MOTHER_SOURCE, POLICY_KEY
+
+    batch, directory, _, _ = reselection_job
+    jobs.update_manifest(batch, isolated_topics={POLICY_KEY: True})
+    source = directory / "semantic-source.json"
+    baseline = read_json(source)
+    write_json(directory / BASELINE, baseline)
+    decided = copy.deepcopy(baseline)
+    decided["result"]["utterances"][0]["text"] += "。"
+    write_json(directory / MOTHER_SOURCE, decided)
+    write_json(source, decided)
+
+    result = workflow.reselect(batch, "mother-2", "从母片裁决稿重选")
+    assert result["ok"] and result["round"]["number"] == 2
+    assert read_json(source) == decided
+    assert read_json(directory / BASELINE) == baseline
+    assert read_json(directory / MOTHER_SOURCE) == decided

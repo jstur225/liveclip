@@ -23,13 +23,14 @@ from pathlib import Path
 from .config import ensure_utf8_stdout
 from .core.job import job_dir, require_stage, advance_stage, read_manifest
 from .core.utils import is_punct, ms_to_clock, read_json, write_json
+from .topic_agent import MAX_DURATION_S, MIN_DURATION_S
 
 # 适用账号
 ACCOUNTS = ["研究院星座号", "商学院商业号"]
 HIGHLIGHT_PENDING_MARKER = "待高光Agent审核"
 NO_HIGHLIGHT_MARKER = "运用视频本身前5秒"
-MIN_CLIP_S = 40.0
-MAX_CLIP_S = 600.0
+MIN_CLIP_S = MIN_DURATION_S
+MAX_CLIP_S = MAX_DURATION_S
 MAX_EXTEND_S = 20.0
 
 
@@ -372,6 +373,7 @@ def preflight_plan(plan: list, utterances_len: int, utterances: list = None,
                     "endUtteranceIndex": int(hook["endUtteranceIndex"]),
                     "appeal": hook.get("appeal") or [],
                     "reason": str(hook.get("reason", "")).strip(),
+                    **{key: hook[key] for key in ("quote", "sourceStartMs", "sourceEndMs") if key in hook},
                 }),
             })
         except (KeyError, ValueError, AssertionError, TypeError) as ex:
@@ -413,21 +415,22 @@ def material_type_from_manifest(manifest: dict) -> str:
 
 def build_feishu_rows(plan: list, utterances: list, source_path: str,
                        material_type: str = "",
-                       default_accounts: list[str] | tuple[str, ...] | None = None) -> list:
+                       default_accounts: list[str] | tuple[str, ...] | None = None,
+                       source_manifest: dict | None = None) -> list:
     """plan → 飞书表格行数据。"""
-    episode = _episode_tag(source_path)
+    from .source_display import source_from_manifest
+    source_manifest = source_manifest or {"sourcePath": source_path}
     rows = []
     for item in plan:
         s, e = item["startUtteranceIndex"], item["endUtteranceIndex"]
         u0, u1 = utterances[s], utterances[e]
-        text = "".join(u["text"] for u in utterances[s:e + 1])
         rows.append({
             "index": item["index"],
             "title": f"D{item['index']}｜{_composed_title(item)}",
             "shortTitle": item.get("shortTitle", ""),
             "videoDescription": item.get("videoDescription", ""),
             "publishTags": item.get("publishTags") or [],
-            "source": _source_line(episode, u0, u1, text).removeprefix("来源："),
+            "source": source_from_manifest(source_manifest, u0["start_time"], u1["end_time"]),
             "coreViewpoint": item.get("coreViewpoint", ""),
             "content": "\n".join(_content_lines(utterances, s, e)),
             "uRange": f"U{str(s).zfill(4)} - U{str(e).zfill(4)}",
@@ -542,7 +545,7 @@ def main() -> int:
     manifest = read_json(d / "manifest.json")
     source_path = manifest.get("sourcePath", manifest.get("video", ""))
     material_type = material_type_from_manifest(manifest)
-    rows = build_feishu_rows(plan, utterances, source_path, material_type)
+    rows = build_feishu_rows(plan, utterances, source_path, material_type, source_manifest=manifest)
     write_json(d / "feishu-rows.json", {"batchId": args.job, "rows": rows})
     write_review_doc(plan, utterances, args.job)
 

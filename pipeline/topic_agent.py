@@ -38,21 +38,26 @@ TASK_MD = "topic-task.md"
 PROPOSALS_JSON = "topic-proposals.json"
 CANDIDATES_JSON = "topic-candidates.json"
 REVIEW_MD = "选题候选审阅稿.md"
-MIN_DURATION_S = 40.0
-MAX_DURATION_S = 600.0
+LEGACY_MIN_DURATION_S = 40.0
+MIN_DURATION_S = 60.0
+MAX_DURATION_S = 360.0
+DURATION_RANGE = f"{MIN_DURATION_S:g}~{MAX_DURATION_S:g} 秒"
+DURATION_POLICY = f"{MIN_DURATION_S:g}秒是下限而非目标。6分钟是上限；整体超时，只选能独立成立的分点或相邻分点组合。区间内按表达所需定边界。"
 COUNT_POLICY = "按素材实际内容产出，不设固定条数、最低配额或按时长折算的配额；不得凑数"
 SEMANTIC_COMPLETENESS_RULES = [
     "开头脱离前文也能理解，不从悬空指代或半句话开始",
     "开头不得是口头重启或前一句的重复复述；发现相邻复述必须人工判断边界",
     "中间包含观点展开、论据、方法或故事进展，结尾完成当前片段承诺的表达",
-    "完整性以当前片段的意思为单位，不要求收齐原论述的全部分点或整个故事",
+    "先识别完整故事或完整论述的范围，保留理解所需的背景、展开、结果和收束；符合时长范围的完整故事应按实际需要保留",
+    "完整性以当前片段的意思为单位；先保留符合时长且有价值的整体，再判断其中的分点能否独立成立",
     "完整故事、独立分点、相邻分点组合都可成为候选，但必须分别说明对象、核心意思和收束",
     "单点或组合若依赖被省略的案例、定义、前提或指代，必须补入连续上下文，否则不选",
     "开头承诺三个原因而只保留一个不算完整；应在原话允许时调整边界，不能改写口播补救",
     "不得因省略关键条件、否定、转折或限定范围而改变老师原意；结尾不带下一话题的无效尾巴",
     "不机械枚举所有分点组合；只保留能独立成立且有不同观看价值的版本",
     "completenessReason 必须说明本条属于整体、独立分点还是相邻分点组合，以及省略内容为何不影响理解",
-    "不足40秒不得机械拼接无关句子",
+    DURATION_POLICY,
+    f"不得为了凑{MIN_DURATION_S:g}秒拼接无关句子，也不得为了卡6分钟截断关键背景、转折或结论",
 ]
 OVERLAP_POLICY = (
     "完全相同的范围禁止重复；覆盖较短片段达到60%仅触发差异说明，不能单凭重叠淘汰。"
@@ -198,32 +203,23 @@ def _normalize_keywords(value, clip_text: str) -> list[str]:
 
 
 def _normalize_hook(value, start: int, end: int, utterances: list) -> dict | None:
+    from .clip_hooks import HookError, normalize_hook
     if value in (None, {}):
         return None
     if not isinstance(value, dict):
         raise TopicProposalError("hook 必须是对象或 null")
     try:
-        hook_start = int(value["startUtteranceIndex"])
-        hook_end = int(value["endUtteranceIndex"])
-    except (KeyError, TypeError, ValueError):
-        raise TopicProposalError("hook 起止 U 编号无效") from None
-    if not start <= hook_start <= hook_end <= end:
-        raise TopicProposalError("hook 必须位于候选片段范围内")
-    if hook_end - hook_start + 1 > 3:
-        raise TopicProposalError("hook 只能选择连续 1~3 句")
-    hook_duration_ms = (int(utterances[hook_end]["end_time"])
-                        - int(utterances[hook_start]["start_time"]))
-    if hook_duration_ms > MAX_HOOK_DURATION_MS:
-        raise TopicProposalError("hook 实际时长不能超过5秒")
-    body_offset_ms = (int(utterances[hook_start]["start_time"])
-                      - int(utterances[start]["start_time"]))
-    if body_offset_ms < MIN_HOOK_BODY_OFFSET_MS:
-        raise TopicProposalError("hook 不能来自正文前5秒，避免片头内容重复")
-    return {
-        "startUtteranceIndex": hook_start,
-        "endUtteranceIndex": hook_end,
-        "reason": _normalize_text(value.get("reason"), "hook.reason", 4),
-    }
+        return normalize_hook({**value, "reason": _normalize_text(value.get("reason"), "hook.reason", 4)},
+                              start, end, utterances)
+    except HookError as error:
+        raise TopicProposalError(str(error)) from None
+
+
+def _normalize_overlap_reason(value) -> str:
+    text = str(value or "").strip()
+    if text.rstrip("。.") in {"无", "暂无", "无重叠", "无前序候选", "不适用"}:
+        return ""
+    return _normalize_text(text, "overlapReason", 8) if text else ""
 
 
 def _overlap_ratio(a: dict, b: dict, utterances: list) -> float:
@@ -254,7 +250,8 @@ def _validate_opening_quality(topic_index: int, start: int, end: int,
 
 def validate_topic_payload(payload: dict, utterances: list, *, batch_id: str,
                            fingerprint: str, target_count: int | None = None,
-                           profile: dict | None = None) -> list[dict]:
+                           profile: dict | None = None,
+                           min_duration_s: float = MIN_DURATION_S) -> list[dict]:
     # target_count / payload.targetCount 仅兼容旧调用和任务，不再约束产出数量。
     if payload.get("batchId") != batch_id:
         raise TopicProposalError("batchId 不匹配")
@@ -290,9 +287,9 @@ def validate_topic_payload(payload: dict, utterances: list, *, batch_id: str,
             raise TopicProposalError(f"D{topic_index} 的 U 编号越界或倒置")
         _validate_opening_quality(topic_index, start, end, utterances)
         duration = _duration_s(utterances, start, end)
-        if duration < MIN_DURATION_S or duration > MAX_DURATION_S:
+        if duration < min_duration_s or duration > MAX_DURATION_S:
             raise TopicProposalError(
-                f"D{topic_index} 时长 {duration:.1f}s，不在 40~600 秒范围内")
+                f"D{topic_index} 时长 {duration:.3f}s，不在 {min_duration_s:g}~{MAX_DURATION_S:g} 秒范围内")
         pair = (start, end)
         if pair in seen_ranges:
             raise TopicProposalError(f"D{topic_index} 与其他候选范围完全重复")
@@ -322,9 +319,7 @@ def validate_topic_payload(payload: dict, utterances: list, *, batch_id: str,
                 item.get("completenessReason"), "completenessReason", 8),
             "selectionReason": _normalize_text(
                 item.get("selectionReason"), "selectionReason", 6),
-            "overlapReason": (
-                _normalize_text(item["overlapReason"], "overlapReason", 8)
-                if item.get("overlapReason") else ""),
+            "overlapReason": _normalize_overlap_reason(item.get("overlapReason")),
             "hook": _normalize_hook(item.get("hook"), start, end, utterances),
         }
         for previous in validated:
@@ -381,7 +376,8 @@ def prepare_task(batch_id: str, *, target_count: int | None = None,
         "policy": {
             "ip": {"id": profile["id"], "name": profile["name"]},
             "agentScope": "只判断内容价值和语义边界，不生成标题",
-            "duration": {"minSeconds": 40, "maxSeconds": 600, "preferredSeconds": [60, 120]},
+            "duration": {"minSeconds": int(MIN_DURATION_S), "maxSeconds": int(MAX_DURATION_S),
+                         "policy": DURATION_POLICY},
             "semanticCompleteness": SEMANTIC_COMPLETENESS_RULES,
             "hook": [
                 "可选；只在中后段确有强句时选择连续1~3句",
@@ -418,7 +414,7 @@ def prepare_task(batch_id: str, *, target_count: int | None = None,
         f"# 本地语义选题任务：{batch_id}", "",
         f"- 当前选题轮次：{current_round(manifest)['number']}；topicRoundKey={current_round(manifest)['key']}，必须完整重审素材，不复用旧轮提案。",
         f"- IP：{profile['name']}",
-        f"- 数量：{COUNT_POLICY}", "- 硬门槛：40~600 秒；优先 60~120 秒",
+        f"- 数量：{COUNT_POLICY}", f"- 正文时长硬门槛：{DURATION_RANGE}",
         "- 只定内容和边界；禁止生成标题，标题由下一阶段 Agent 完成。",
         "- 每条必须说明开头、结尾、语义完整性和入选理由。",
         *(f"- {rule}" for rule in SEMANTIC_COMPLETENESS_RULES),
@@ -492,7 +488,8 @@ def _validated_candidate_report(batch_id: str, manifest: dict,
         candidates = validate_topic_payload(
             payload, utterances, batch_id=batch_id,
             fingerprint=fingerprint,
-            profile=profile)
+            profile=profile,
+            min_duration_s=task.get("policy", {}).get("duration", {}).get("minSeconds", LEGACY_MIN_DURATION_S))
     except TopicProposalError as ex:
         raise SystemExit(f"选题提案校验失败，未写入任何结果：{ex}") from None
     report = {
@@ -586,10 +583,8 @@ def revise_proposals(batch_id: str, proposals_path: str, *, incident_id: str,
         if (current.get("batchId") != batch_id
                 or current.get("sourceFingerprint") != report["sourceFingerprint"]):
             raise SystemExit("已应用候选与当前批次或转录指纹不一致，拒绝修订")
-        previous_candidates = validate_topic_payload(
-            read_json(directory / PROPOSALS_JSON), utterances, batch_id=batch_id,
-            fingerprint=report["sourceFingerprint"], profile=profile_from_manifest(manifest))
-        if previous_candidates != current.get("candidates"):
+        previous, _, _ = _validated_candidate_report(batch_id, manifest, None)
+        if previous["candidates"] != current.get("candidates"):
             raise SystemExit("原提案与已应用候选不一致，拒绝覆盖审计基线")
         report.update({"mode": "incident_revision", "incidentId": incident_id,
                        "previousCandidatesSha256": current_hash, "reason": reason,

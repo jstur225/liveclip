@@ -15,6 +15,21 @@ metadata:
 
 Drive the `pipeline.workflow` state machine to turn a long video into reviewed, rendered short clips.
 
+## Current production topic and subtitle workflow (2026-11-06)
+
+Read the LiveClip repository's HERMES.md and use its PowerShell entry for each
+new instruction. Drive the returned actions in order. For a newly registered
+batch, the workflow completes full-source SenseVoice and local Paraformer
+transcription and adjudicates the mother transcript before independent topic
+selection. The production controller runs isolated topic and review commands
+itself; follow their returned argv and continue with next.
+
+AI-approved topics enter Feishu as pending, with confirmed subtitle repairs
+and unresolved listening items filled by the automatic subtitle check. The
+teacher selects or rejects topics before the existing selection_done signal.
+After the human subtitle decision, use the approved record-group production
+entry below. Existing batches keep the workflow contract in their manifest.
+
 ## Current record-group production contract (2026-11-05)
 
 For partial production, the next group, or rerendering previously completed records,

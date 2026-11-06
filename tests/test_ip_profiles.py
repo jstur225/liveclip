@@ -188,8 +188,8 @@ def test_old_chen_catalog_snapshot_routes_to_unified_directory(routed_jobs):
 
 def _utterances():
     return [{
-        "start_time": index * 15000,
-        "end_time": index * 15000 + 4000,
+        "start_time": index * 19000,
+        "end_time": index * 19000 + 4000,
         "text": f"第{index + 1}句讲解塔罗卡牌与关系选择",
     } for index in range(4)]
 

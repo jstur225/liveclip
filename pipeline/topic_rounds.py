@@ -19,6 +19,11 @@ ROUND_FILES = (
     "semantic-plan.json", "feishu-rows.json", "选题审阅稿.md", "publish-text-report.json",
     "highlight-task.json", "highlight-task.md", "highlight-proposals.json",
     "highlight-selection.json", "highlight-selection-audit.json",
+    "topic-generation-audit.json", "story-map.json", "generation-rejections.json",
+    "topic-review-report.json", "topic-review-feishu-audit.json", "topic-review-display-rows.json",
+    "subtitle-recheck-report.json", "subtitle-recheck-publish-audit.json",
+    "subtitle-recheck-remote-before.json", "subtitle-recheck-before-auto-correction.json",
+    "subtitle-recheck-write-request.json",
 )
 
 
@@ -128,11 +133,17 @@ def prepare_reselection(batch_id: str, request_id: str, reason: str,
         raise ReselectionConflict("本批存在字幕批准或制作产物，须先处理与已有生产的具体冲突")
     source = read_json(directory / "semantic-source.json")["result"]["utterances"]
     fp = source_fingerprint(source)
+    from .subtitle_adjudication import BASELINE, MOTHER_SOURCE, enabled as mother_enabled
+    baseline, decided = directory / BASELINE, directory / MOTHER_SOURCE
+    audit_fp = fp
+    if mother_enabled(manifest) and baseline.is_file() and decided.is_file():
+        if source == read_json(decided)["result"]["utterances"]:
+            audit_fp = source_fingerprint(read_json(baseline)["result"]["utterances"])
     correction = read_json(directory / "correction-report.json")
     audit = read_json(directory / "correction-audit-report.json")
     audit_task = read_json(directory / "correction-audit-task.json")
     if (correction.get("batchId") != batch_id or audit.get("batchId") != batch_id
-            or audit.get("dryRun") is not False or audit.get("sourceFingerprintAfter") != fp):
+            or audit.get("dryRun") is not False or audit.get("sourceFingerprintAfter") != audit_fp):
         raise ReselectionConflict("缺少与当前语义源一致的两遍正式纠错审计，未启动重选")
     validate_reviewed_windows(audit.get("reviewedWindows"), audit_task.get("windows") or [])
     if not feishu_configured():
@@ -175,7 +186,7 @@ def prepare_reselection(batch_id: str, request_id: str, reason: str,
     after = copy.deepcopy(manifest)
     after["stage"], after["status"], after["error"] = "corrected", "ok", None
     after["artifacts"] = {name:value for name,value in after.get("artifacts", {}).items()
-                          if not name.startswith(("topic", "title", "highlight", "publish"))
+                          if not name.startswith(("topic", "title", "highlight", "publish", "subtitleRecheck"))
                           and name not in {"plan", "feishuRows", "reviewDoc"}}
     orch = after.setdefault("orchestration", {})
     orch.update({"state": "selecting_topics", "runId": uuid.uuid4().hex,

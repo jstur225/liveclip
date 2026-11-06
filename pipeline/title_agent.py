@@ -206,6 +206,52 @@ def validate_title_payload(payload: dict, candidates: list, utterances: list, *,
     return sorted(results, key=lambda item: item["topicIndex"])
 
 
+def prepare_review_title(batch_id, candidate, utterances, takeaway, call, *,
+                         reserved_titles=(), publish_lexicon=None):
+    """Prepare one grounded title without reopening a body decision."""
+    from .isolated_topics import source_rows
+    index = candidate["topicIndex"]
+    task = f"{'unique-' if reserved_titles else ''}title-{index:04d}"
+    formula_fp = formula_library_fingerprint()
+    source_fp = source_fingerprint(utterances)
+    prompt = (
+        "根据锁定的直播切片正文准备一个正式主标题（最多20字）和一个短标题（最多8字）。"
+        "标题要兑现正文已经讲出的具体收获。个人判断保留主语或适用条件，转述的说法不要包装成定律，"
+        "不许诺正文没有讲出的答案。已有标题贴合正文并符合规格时保留，否则根据正文重拟对应字段。"
+        "不得使用已占用标题。标题用简体中文，不带D编号或Emoji，不改正文。参考公式库，禁止为了公式夸大。"
+        '返回JSON {"proposals":[{"topicIndex":编号,"title":"标题","shortTitle":"短标题",'
+        '"formulaId":1到75,"evidence":"支持标题的连续正文原话","reason":"至少6字的具体理由"}]}。\n'
+        + FORMULA_LIBRARY.read_text(encoding="utf-8"))
+    material = {"topicIndex": index, "takeaway": takeaway,
+                "body": source_rows(utterances, candidate["startUtteranceIndex"], candidate["endUtteranceIndex"]),
+                "title": candidate.get("publishTitle"), "shortTitle": candidate.get("shortTitle"),
+                "reservedTitles": list(reserved_titles)}
+    sessions = []
+    for suffix in ("", "-schema2"):
+        receipt = call(task + suffix, prompt, material)
+        sessions.append(receipt["sessionId"])
+        payload = {**receipt["result"], "batchId": batch_id, "sourceFingerprint": source_fp,
+                   "formulaLibraryFingerprint": formula_fp}
+        if publish_lexicon is not None:
+            payload["publishLexiconFingerprint"] = publish_lexicon.fingerprint
+        try:
+            title, = validate_title_payload(payload, [candidate], utterances, batch_id=batch_id,
+                                            source_fp=source_fp, formula_fp=formula_fp,
+                                            publish_lexicon=publish_lexicon)
+            if title["title"] in reserved_titles:
+                raise TitleProposalError("主标题与本批已保留标题重复")
+        except TitleProposalError as error:
+            if suffix:
+                raise
+            material = {**material, "validationError": str(error)}
+            prompt += "\n按校验反馈调整标题；发布词表可能使词变长，请缩短对应标题并保留原意。"
+            continue
+        raw = payload["proposals"][0]
+        return ({**candidate, "publishTitle": title["title"], "shortTitle": title["shortTitle"],
+                 "titleAudit": title, "titleSessionId": receipt["sessionId"],
+                 "titleDraft": {key: raw[key] for key in ("title", "shortTitle")}}, sessions)
+
+
 def prepare_task(batch_id: str) -> dict:
     from .topic_rounds import current_round, require_current_round
     manifest = read_manifest(batch_id)
@@ -222,6 +268,12 @@ def prepare_task(batch_id: str) -> dict:
     if candidate_payload.get("sourceFingerprint") != source_fp:
         raise SystemExit("选题候选与当前纠错字幕指纹不一致")
     candidates = candidate_payload.get("candidates") or []
+    from .isolated_topics import enabled as isolated_enabled
+    if isolated_enabled(manifest):
+        from .topic_review import load_report
+        candidates = load_report(batch_id)["approvedCandidates"]
+        if not candidates:
+            raise SystemExit("没有独立审核通过的选题，不能生成标题")
     if not candidates:
         raise SystemExit("topic-candidates.json 没有候选")
     formula_fp = formula_library_fingerprint()
@@ -398,9 +450,23 @@ def apply_proposals(batch_id: str, proposals_path: str | None = None,
     if candidate_payload.get("sourceFingerprint") != source_fp:
         raise SystemExit("选题候选对应的字幕版本已变化，请重新执行 topic_agent prepare/apply")
     candidates = candidate_payload.get("candidates") or []
+    from .isolated_topics import enabled as isolated_enabled
+    if isolated_enabled(manifest):
+        from .topic_review import load_report
+        candidates = load_report(batch_id)["approvedCandidates"]
+        if not candidates:
+            raise SystemExit("没有独立审核通过的选题，不能应用标题")
     formula_fp = formula_library_fingerprint()
     publish_lexicon = load_publish_lexicon()
-    payload = read_json(proposals_path or str(directory / PROPOSALS_JSON))
+    if isolated_enabled(manifest) and manifest["isolatedTopics"].get("bodyFirstReview") is True:
+        if proposals_path:
+            raise SystemExit("正文优先审核批次必须使用审核报告中的标题")
+        payload = {"batchId": batch_id, "sourceFingerprint": source_fp, "formulaLibraryFingerprint": formula_fp,
+                   "publishLexiconFingerprint": publish_lexicon.fingerprint,
+                   "topicRoundKey": current_round(manifest)["key"],
+                   "proposals": [{**item["titleAudit"], **item.get("titleDraft", {})} for item in candidates]}
+    else:
+        payload = read_json(proposals_path or str(directory / PROPOSALS_JSON))
     require_current_round(manifest, candidate_payload, payload)
     try:
         titles = validate_title_payload(
@@ -437,9 +503,28 @@ def apply_proposals(batch_id: str, proposals_path: str | None = None,
     material_type = material_type_from_manifest(manifest)
     rows = build_feishu_rows(
         plan, utterances, manifest.get("sourcePath", ""),
-        material_type, default_accounts=profile["accounts"])
+        material_type, default_accounts=profile["accounts"], source_manifest=manifest)
     for item in plan:
         item["topicRoundKey"] = current_round(manifest)["key"]
+    if isolated_enabled(manifest):
+        from .isolated_topics import human_review_required
+        from .topic_review import locked_highlight
+        from .review_presentation import presentation, brief_acceptance_reason
+        review_report = load_report(batch_id)
+        decisions = {item["topicIndex"]: item for item in review_report["items"]}
+        plan_by_index = {item["index"]: item for item in plan}
+        for row in rows:
+            row.update(presentation(decisions[row["index"]], review_report, utterances))
+            row["status"] = "待选" if human_review_required(manifest) else "选中"
+            row["productionProgress"] = "待老师选题" if human_review_required(manifest) else "待真人剪辑审字幕"
+            row["progressNote"] = (
+                f"AI结论：要；原因：{brief_acceptance_reason(decisions[row['index']])}；"
+                + ("等待人工二审选题" if human_review_required(manifest) else "等待真人精修字幕"))
+            row["highlightContent"] = locked_highlight(plan_by_index[row["index"]], utterances)
+        from .subtitle_recheck import enabled as recheck_enabled, ROW_KEY, PENDING_TEXT
+        if recheck_enabled(manifest):
+            for row in rows:
+                row[ROW_KEY] = PENDING_TEXT
     write_json(directory / PLAN_JSON, plan)
     write_json(directory / FEISHU_ROWS_JSON, {"batchId": batch_id, "topicRoundKey": current_round(manifest)["key"], "rows": rows})
     _write_final_review(batch_id, plan, utterances)

@@ -5,7 +5,7 @@
 表格结构（全局一张「选题表」，多批次共用，按「批次」列过滤）：
   批次(Text) / 序号(Number) / 标题(Text) / 视频号短标题(Text) / 视频号视频描述(Text) /
   核心观点(Text) / 时间轴(Text) /
-  U编号区间(Text) / 素材类型(Text) / 适用账号(MultiSelect) /
+  U编号区间(Text) / 素材类型(Text) / 适用账号(SingleSelect/MultiSelect) /
   状态(SingleSelect: 待选|选中|弃选)
   （重点词字段 2026-08-17 用户删除；keywords 仅用于字幕/阅读台高亮，不进表格）
 
@@ -38,6 +38,7 @@ from .ip_profiles import (all_ip_names, accounts_for_manifest,
                           selection_table_id_for_manifest)
 from .topics_local import (ACCOUNTS, HIGHLIGHT_PENDING_MARKER,
                            NO_HIGHLIGHT_MARKER)
+from .review_presentation import REVIEW_FIELDS, ROW_FIELDS
 
 API_ROOT = "https://open.feishu.cn/open-apis"
 TABLE_NAME = "选题表｜陈安逸老师"
@@ -89,6 +90,8 @@ FIELDS = [
          "视频渲染中", "视频已完成·封面暂停", "封面生成中", "结果回写中", "已完成",
          "未选中·不制作", "需人工处理")]}},
     {"field_name": "进度说明", "type": 1},
+    *REVIEW_FIELDS,
+    {"field_name": "ai字幕疑点", "type": 1},
 ]
 COL_INDEX = "序号"
 COL_BATCH = "批次"
@@ -440,34 +443,14 @@ def cmd_init(base_token: str) -> int:
 # ---------------------------------------------------------------------------
 # push：写选题行
 # ---------------------------------------------------------------------------
-def _account_field_type(table_path: str) -> int:
-    path = f"{table_path}/fields?page_size=100"
-    while True:
-        page = _api("GET", path)
-        for field in page.get("items", []):
-            if field.get("field_name") == COL_ACCOUNT:
-                field_type = field.get("type")
-                if field_type in (3, 4):
-                    return field_type
-                raise FeishuError(f"飞书「{COL_ACCOUNT}」必须是单选或多选字段，实际类型：{field_type}")
-        if not page.get("has_more") or not page.get("page_token"):
-            raise FeishuError(f"飞书选题表缺少「{COL_ACCOUNT}」字段")
-        path = f"{table_path}/fields?page_size=100&page_token={page['page_token']}"
-
-
-def _record_fields(row: dict, batch_id: str | None = None, *, account_field_type: int = 4) -> dict:
+def _record_fields(row: dict, batch_id: str | None = None, *, account_type: int = 4) -> dict:
     from .topic_rounds import record_batch_key
     _, _, profile = _target(batch_id)
     allowed_accounts = tuple(profile.get("accounts") or ACCOUNTS)
     accounts = [a for a in (row.get("account") or []) if a in allowed_accounts]
     if profile.get("accountStrategy") == "fixed":
         accounts = [allowed_accounts[0]]
-    account_value = accounts
-    if account_field_type == 3:
-        if len(accounts) > 1:
-            raise FeishuError(f"D{row['index']} 的「{COL_ACCOUNT}」是单选，只能写入一个账号")
-        account_value = accounts[0] if accounts else None
-    return {
+    fields = {
         COL_BATCH: record_batch_key(batch_id or row.get("batchId", "")),
         COL_IP: profile.get("name", "陈安逸老师"),
         COL_INDEX: int(row["index"]),
@@ -481,11 +464,158 @@ def _record_fields(row: dict, batch_id: str | None = None, *, account_field_type
         COL_MATERIAL_TYPE: row.get("materialType", ""),
         COL_HIGHLIGHT: row.get("highlightContent") or HIGHLIGHT_PENDING_MARKER,
         COL_RENDERED_PATH: row.get("renderedPath", ""),
-        COL_ACCOUNT: account_value,
         COL_STATUS: row.get("status", "待选"),
         COL_PRODUCTION_PROGRESS: row.get("productionProgress", "待老师选题"),
         COL_PROGRESS_NOTE: row.get("progressNote", "选题已生成，等待高光审核和老师选题"),
     }
+    if account_type == 3:
+        if len(accounts) > 1:
+            raise FeishuError(f"D{row['index']} 的适用账号有多个值，目标表为单选")
+        if accounts:
+            fields[COL_ACCOUNT] = accounts[0]
+    else:
+        fields[COL_ACCOUNT] = accounts
+    # Legacy rows must not clear AI columns or require a schema migration.
+    if row.get("aiReviewVerdict"):
+        fields.update({label: row[key] for key, label in ROW_FIELDS.items() if key in row})
+    from .subtitle_recheck import COL_DOUBTS, ROW_KEY
+    if ROW_KEY in row:
+        fields[COL_DOUBTS] = row[ROW_KEY]
+    return fields
+
+
+def _selection_fields(base_token: str, table_id: str):
+    page = ""
+    while True:
+        path = f"/bitable/v1/apps/{base_token}/tables/{table_id}/fields?page_size=100"
+        if page:
+            from urllib.parse import quote
+            path += "&page_token=" + quote(page, safe="")
+        response = _api("GET", path)
+        yield from response.get("items", [])
+        page = response.get("page_token", "")
+        if not response.get("has_more") or not page:
+            return
+
+
+def _account_field_type(fields) -> int:
+    field_type = next((field.get("type") for field in fields if field["field_name"] == COL_ACCOUNT), None)
+    if field_type not in (3, 4):
+        raise FeishuError(f"{COL_ACCOUNT}必须是单选或多选字段")
+    return field_type
+
+
+def require_subtitle_doubt_field(base_token: str, table_id: str) -> None:
+    """Use the existing text field without changing any table schema."""
+    from .subtitle_recheck import COL_DOUBTS
+    for field in _selection_fields(base_token, table_id):
+        if field["field_name"] == COL_DOUBTS:
+            if field.get("type") != 1:
+                raise FeishuError(f"{COL_DOUBTS}必须是文本字段")
+            return
+    raise FeishuError(f"选题表缺少已有的{COL_DOUBTS}文本字段")
+
+
+def ensure_ai_review_fields(base_token: str, table_id: str, *, apply: bool = True) -> list[str]:
+    """Add only missing review columns; refuse to alter existing field types/options."""
+    fields = {field["field_name"]: field for field in _selection_fields(base_token, table_id)}
+    missing = []
+    for wanted in REVIEW_FIELDS:
+        existing = fields.get(wanted["field_name"])
+        if existing is None:
+            missing.append(wanted["field_name"])
+            continue
+        if existing.get("type") != wanted["type"]:
+            raise FeishuError(f"{wanted['field_name']} 已存在但字段类型不符；未更改任何已有类型")
+        wanted_options = {item["name"] for item in wanted.get("property", {}).get("options", [])}
+        actual_options = {item["name"] for item in (existing.get("property") or {}).get("options", [])}
+        if not wanted_options <= actual_options:
+            raise FeishuError(f"{wanted['field_name']} 已有选项不完整，请补齐后重试；未覆盖已有选项")
+    if apply:
+        for wanted in REVIEW_FIELDS:
+            if wanted["field_name"] in missing:
+                _api("POST", f"/bitable/v1/apps/{base_token}/tables/{table_id}/fields", wanted)
+    return missing
+
+
+def cmd_ai_review_schema(apply: bool = False) -> int:
+    from .ip_profiles import build_profile_snapshot
+    results = []
+    for ip in ("chen-anyi", "honglian", "feiyi"):
+        profile = build_profile_snapshot(ip)
+        target = profile["feishuTarget"]
+        added = ensure_ai_review_fields(target["baseToken"], target["selectionTableId"], apply=apply)
+        results.append({"ip": profile["name"], "applied": apply, "missingOrCreated": added})
+    print(json.dumps(results, ensure_ascii=False))
+    return 0
+
+
+REVIEW_EXCEPTION_AUDIT = "topic-review-feishu-audit.json"
+
+
+def review_exceptions_presented(batch_id: str, report: dict) -> bool:
+    if not any(item["decision"] != "pass" for item in report["items"]):
+        return True
+    path = job_dir(batch_id) / REVIEW_EXCEPTION_AUDIT
+    if not path.exists():
+        return False
+    from .config import feishu_configured
+    from .isolated_agent import fingerprint
+    audit = read_json(path)
+    return (audit.get("reportFingerprint") == fingerprint(report)
+            and audit.get("remote") is feishu_configured())
+
+
+def cmd_review_exceptions(batch_id: str) -> int:
+    """Publish non-production candidates, including an all-rejected batch, idempotently."""
+    from .config import feishu_configured
+    from .isolated_agent import fingerprint
+    from .review_presentation import exception_rows
+    from .topic_review import load_report
+    manifest = read_manifest(batch_id)
+    if manifest.get("stage") != "topic_candidates":
+        raise FeishuError("审核异常展示只能在标题与生产之前执行")
+    report = load_report(batch_id)
+    source = read_json(job_dir(batch_id) / "semantic-source.json")["result"]["utterances"]
+    rows = exception_rows(manifest, report, source)
+    write_json(job_dir(batch_id) / "topic-review-display-rows.json", {"batchId": batch_id, "rows": rows})
+    records = {}
+    if feishu_configured() and rows:
+        base_token, table_id, _ = _target(batch_id)
+        ensure_ai_review_fields(base_token, table_id)
+        existing = {}
+        for row in fetch_remote_rows(batch_id):
+            index = int(row["index"])
+            if index in existing:
+                raise FeishuError(f"D{index} 存在重复飞书记录，停止自动写入")
+            existing[index] = row
+        creates, updates = [], []
+        missing = [row for row in rows if row["index"] not in existing]
+        if missing:
+            account_type = _account_field_type(_selection_fields(base_token, table_id))
+            creates = [{"fields": _record_fields(row, batch_id, account_type=account_type)} for row in missing]
+        for row in rows:
+            previous = existing.get(row["index"])
+            if previous:
+                # Never replace an existing human title, body, status or account.
+                updates.append({"record_id": previous["recordId"],
+                    "fields": {label: row[key] for key, label in ROW_FIELDS.items()}})
+        for start in range(0, len(creates), 200):
+            _api("POST", f"/bitable/v1/apps/{base_token}/tables/{table_id}/records/batch_create",
+                 {"records": creates[start:start + 200]})
+        if updates:
+            _batch_update_for_job(updates, batch_id)
+        after = {int(row["index"]): row for row in fetch_remote_rows(batch_id)}
+        for row in rows:
+            found = after.get(row["index"])
+            if not found or any(found.get(key) != row[key] for key in ROW_FIELDS):
+                raise FeishuError(f"D{row['index']} AI审核字段写后回读不一致")
+            records[str(row["index"])] = found["recordId"]
+    write_json(job_dir(batch_id) / REVIEW_EXCEPTION_AUDIT, {
+        "batchId": batch_id, "remote": feishu_configured(), "reportFingerprint": fingerprint(report),
+        "count": len(rows), "records": records})
+    print(f"[AI审核展示] 已保存 {len(rows)} 条非制作候选的结论与原因")
+    return 0
 
 
 def _delete_batch_records(batch_id: str) -> int:
@@ -513,7 +643,18 @@ def _delete_batch_records(batch_id: str) -> int:
 
 
 def cmd_push(batch_id: str, replace: bool = False) -> int:
-    require_stage(batch_id, "planned")
+    manifest = require_stage(batch_id, "planned")
+    from .isolated_topics import enabled as isolated_enabled
+    if isolated_enabled(manifest or {}):
+        from .topic_review import require_plan_review
+        require_plan_review(batch_id)
+        from .config import feishu_configured
+        if feishu_configured():
+            base_token, table_id, _ = _target(batch_id)
+            ensure_ai_review_fields(base_token, table_id)
+            from .subtitle_recheck import enabled as recheck_enabled
+            if recheck_enabled(manifest):
+                require_subtitle_doubt_field(base_token, table_id)
     d = job_dir(batch_id)
     from .publish_text_policy import (
         PublishTextPolicyError,
@@ -558,11 +699,9 @@ def cmd_push(batch_id: str, replace: bool = False) -> int:
 
     base_token, table_id, profile = _target(batch_id)
     table_path = f"/bitable/v1/apps/{base_token}/tables/{table_id}"
-    account_field_type = _account_field_type(table_path)
-    records = [{"fields": _record_fields({**r, "batchId": batch_id}, batch_id,
-                                        account_field_type=account_field_type)}
+    account_type = _account_field_type(_selection_fields(base_token, table_id))
+    records = [{"fields": _record_fields({**r, "batchId": batch_id}, batch_id, account_type=account_type)}
                for r in rows]
-
     if replace:
         deleted = _delete_batch_records(batch_id)
         print(f"[push] --replace：删除旧行 {deleted} 条")
@@ -645,6 +784,9 @@ def fetch_remote_rows(batch_id: str | None = None, *, record_key: str | None = N
                 raise FeishuError(
                     f"批次 {batch_id} 的 IP老师应为“{expected_ip}”，"
                     f"飞书记录实际为“{remote_ip or '空'}”，拒绝跨 IP 读取")
+            accounts = fields.get(COL_ACCOUNT) or []
+            if isinstance(accounts, str):
+                accounts = [accounts]
             rows.append({
                 "index": fields.get(COL_INDEX),
                 "batchId": batch_id or _text_field(fields.get(COL_BATCH)),
@@ -652,10 +794,7 @@ def fetch_remote_rows(batch_id: str | None = None, *, record_key: str | None = N
                 "status": fields.get(COL_STATUS, "待选"),
                 "recordId": rec.get("record_id"),
                 "ipTeacher": remote_ip or expected_ip,
-                "account": [a for a in ([fields[COL_ACCOUNT]]
-                                       if isinstance(fields.get(COL_ACCOUNT), str)
-                                       else (fields.get(COL_ACCOUNT) or []))
-                            if a in allowed_accounts],
+                "account": [a for a in accounts if a in allowed_accounts],
                 "title": _text_field(fields.get(COL_TITLE)),
                 "shortTitle": _text_field(fields.get(COL_SHORT_TITLE)),
                 "videoDescription": _text_field(fields.get(COL_VIDEO_DESCRIPTION)),
@@ -669,6 +808,10 @@ def fetch_remote_rows(batch_id: str | None = None, *, record_key: str | None = N
                 "cover": fields.get("封面") or [],
                 "productionProgress": fields.get(COL_PRODUCTION_PROGRESS, ""),
                 "progressNote": _text_field(fields.get(COL_PROGRESS_NOTE)),
+                **({"aiSubtitleDoubts": _text_field(fields["ai字幕疑点"])}
+                   if "ai字幕疑点" in fields else {}),
+                **{key: _text_field(fields.get(label))
+                   for key, label in ROW_FIELDS.items()},
             })
         page_token = resp.get("page_token", "")
         if not page_token:
@@ -748,6 +891,9 @@ def freeze_selection(batch_id: str, *, include_records=False):
     from .render_tasks import protected_record_ids
     protected = protected_record_ids(batch_id)
     rows = fetch_remote_rows(batch_id)
+    if any(row.get("status") == "选中" and row.get("aiReviewVerdict") in {"淘汰", "需人工判断"}
+           for row in rows if row.get("recordId") not in protected):
+        raise FeishuError("尚未通过AI审核的例外项不能自动纳入本轮制作")
     selected = sorted(int(row["index"]) for row in rows
                       if row.get("status") == "选中" and row.get("recordId") not in protected)
     if not selected:
@@ -755,7 +901,13 @@ def freeze_selection(batch_id: str, *, include_records=False):
     updates = []
     for row in rows:
         is_selected = int(row["index"]) in selected
-        if not is_selected or row.get("recordId") in protected:
+        if row.get("recordId") in protected:
+            continue
+        if row.get("aiReviewVerdict") == "需人工判断" and row.get("status") == "待选":
+            updates.append({"record_id": row["recordId"], "fields": {
+                COL_PRODUCTION_PROGRESS: "需人工处理", COL_PROGRESS_NOTE: "AI审核需人工判断，未纳入本轮制作"}})
+            continue
+        if not is_selected:
             continue
         fields = {
             COL_PRODUCTION_PROGRESS: "待真人剪辑审字幕",
@@ -764,11 +916,19 @@ def freeze_selection(batch_id: str, *, include_records=False):
         updates.append({"record_id": row["recordId"], "fields": fields})
     _batch_update_for_job(updates, batch_id)
     after = fetch_remote_rows(batch_id)
+    updated_ids = {item["record_id"] for item in updates}
+    if not updated_ids <= {row.get("recordId") for row in after}:
+        raise FeishuError("选题制作进度写后回读缺少记录")
     for row in after:
+        if row.get("recordId") not in updated_ids:
+            continue
         index = int(row["index"])
         if index in selected:
             if row.get("productionProgress") != "待真人剪辑审字幕":
                 raise FeishuError(f"D{index} 选中状态回读不一致")
+        elif row.get("aiReviewVerdict") == "需人工判断" and row.get("status") == "待选":
+            if row.get("productionProgress") != "需人工处理":
+                raise FeishuError(f"D{index} 人工判断标记回读不一致")
     if include_records:
         record_ids = [str(row.get("recordId") or "") for row in rows
                       if int(row["index"]) in selected and row.get("recordId") not in protected]
@@ -783,6 +943,9 @@ def _highlight_text_from_hook(row: dict, plan_item: dict,
     hook = plan_item.get("hook")
     if not hook:
         return NO_HIGHLIGHT_MARKER
+    if "quote" in hook:
+        from .clip_hooks import highlight_text
+        return highlight_text(hook, utterances)
     start = int(hook["startUtteranceIndex"])
     end = int(hook["endUtteranceIndex"])
     approved_by_timestamp = {}
@@ -1269,6 +1432,10 @@ def main() -> int:
     p_push = sub.add_parser("push", help="写选题行到表格")
     p_push.add_argument("--job", required=True)
     p_push.add_argument("--replace", action="store_true", help="先删该批次旧行再重写（格式迭代/重推）")
+    p_ai_schema = sub.add_parser("review-schema", help="只补建三个IP表的AI审核字段，不改已有类型")
+    p_ai_schema.add_argument("--apply", action="store_true")
+    p_ai_display = sub.add_parser("review-exceptions", help="展示淘汰与需人工判断的候选及审核原因")
+    p_ai_display.add_argument("--job", required=True)
     p_pull = sub.add_parser("pull", help="读回勾选状态")
     p_pull.add_argument("--job", required=True)
     p_pull.add_argument("--wait", type=float, default=0, help="轮询等待分钟数（0=单次）")
@@ -1296,6 +1463,10 @@ def main() -> int:
         return cmd_init(args.base_token)
     if args.cmd == "push":
         return cmd_push(args.job, args.replace)
+    if args.cmd == "review-schema":
+        return cmd_ai_review_schema(args.apply)
+    if args.cmd == "review-exceptions":
+        return cmd_review_exceptions(args.job)
     if args.cmd == "pull":
         return cmd_pull(args.job, args.wait, args.poll_interval, args.review_json)
     if args.cmd == "status":

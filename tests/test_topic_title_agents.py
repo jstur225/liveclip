@@ -15,7 +15,7 @@ from pipeline.topic_agent import (
 )
 
 
-def utterances(count=8, step_ms=15000, duration_ms=4000):
+def utterances(count=8, step_ms=19000, duration_ms=4000):
     rows = []
     for i in range(count):
         text = f"第{i + 1}句讨论私域团队和成交方法"
@@ -83,13 +83,14 @@ def test_topic_agent_stops_before_selection_when_subtitle_surface_is_dirty():
         topic_module._surface_quality_or_exit(rows)
 
 
-def test_topic_agent_accepts_semantic_clip_over_40_seconds_without_title():
+def test_topic_agent_accepts_semantic_clip_at_one_minute_without_title():
     rows = utterances()
+    rows[3]["end_time"] = 60000
     checked = validate_topic_payload(
         topic_payload([topic()], rows, 1), rows,
         batch_id="b1", fingerprint=source_fingerprint(rows), target_count=1)
 
-    assert checked[0]["durationMs"] == 49000
+    assert checked[0]["durationMs"] == 60000
     assert checked[0]["coreViewpoint"].startswith("私域团队")
     assert checked[0]["account"] == ["商学院商业号"]
     assert checked[0]["aiTags"] == ["私域经营", "团队管理"]
@@ -157,11 +158,28 @@ def test_topic_agent_accepts_protected_brand_spelling():
 
 
 def test_topic_agent_rejects_short_clip_and_title_leakage():
-    rows = utterances(step_ms=9000)
-    with pytest.raises(TopicProposalError, match="40~600"):
+    rows = utterances()
+    rows[3]["end_time"] = 59999
+    with pytest.raises(TopicProposalError, match=r"59\.999s.*60~360"):
         validate_topic_payload(
             topic_payload([topic()], rows, 1), rows,
             batch_id="b1", fingerprint=source_fingerprint(rows), target_count=1)
+
+
+def test_topic_agent_enforces_six_minute_limit_at_millisecond_precision():
+    rows = utterances(count=24, step_ms=15000)
+    proposal = topic(end=23)
+    rows[-1]["end_time"] = 360000
+    checked = validate_topic_payload(
+        topic_payload([proposal], rows), rows,
+        batch_id="b1", fingerprint=source_fingerprint(rows))
+    assert checked[0]["durationMs"] == 360000
+
+    rows[-1]["end_time"] += 1
+    with pytest.raises(TopicProposalError, match=r"360\.001s.*60~360"):
+        validate_topic_payload(
+            topic_payload([proposal], rows), rows,
+            batch_id="b1", fingerprint=source_fingerprint(rows))
 
 
 def test_topic_agent_rejects_hook_in_first_five_seconds_over_three_sentences_or_five_seconds():
