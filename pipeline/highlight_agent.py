@@ -27,6 +27,7 @@ from .publish_text_policy import (
 )
 from .subtitle_reader import SubtitleReadbackError, align_content, parse_approved_content
 from .topics_local import NO_HIGHLIGHT_MARKER
+from .topic_rounds import current_round
 
 
 TASK_JSON = "highlight-task.json"
@@ -57,8 +58,10 @@ def review_source_fingerprint(rows: list[dict]) -> str:
 
 
 def _load_sources(batch_id: str) -> tuple[list[dict], list[dict]]:
+    from .topic_rounds import require_current_round
     directory = job_dir(batch_id)
     plan = read_json(directory / "semantic-plan.json") or []
+    require_current_round(read_manifest(batch_id), *plan)
     source = read_json(directory / "semantic-source.json") or {}
     utterances = ((source.get("result") or {}).get("utterances") or [])
     if not plan or not utterances:
@@ -227,6 +230,7 @@ def prepare_task(batch_id: str, indexes: set[int] | None = None) -> dict:
     task = {
         "version": 2,
         "batchId": batch_id,
+        "topicRoundKey": current_round(manifest)["key"],
         "reviewSourceFingerprint": source_fp,
         "publishLexiconFingerprint": publish_lexicon.fingerprint,
         "itemCount": len(items),
@@ -245,6 +249,7 @@ def prepare_task(batch_id: str, indexes: set[int] | None = None) -> dict:
     write_json(directory / PROPOSALS_JSON, {
         "version": 2,
         "batchId": batch_id,
+        "topicRoundKey": task["topicRoundKey"],
         "reviewSourceFingerprint": source_fp,
         "publishLexiconFingerprint": publish_lexicon.fingerprint,
         "proposals": [],
@@ -377,6 +382,7 @@ def validate_proposals(payload: dict, task: dict, rows: list[dict],
 
 def apply_proposals(batch_id: str, proposals_path: str | None = None,
                     dry_run: bool = False) -> dict:
+    from .topic_rounds import require_current_round
     manifest = read_manifest(batch_id)
     if manifest.get("stage") not in ALLOWED_STAGES:
         raise HighlightProposalError(
@@ -384,6 +390,7 @@ def apply_proposals(batch_id: str, proposals_path: str | None = None,
     directory = job_dir(batch_id)
     task = read_json(directory / TASK_JSON)
     payload = read_json(proposals_path or str(directory / PROPOSALS_JSON))
+    require_current_round(manifest, task, payload)
     plan, utterances = _load_sources(batch_id)
     target_indexes = {int(value) for value in (task.get("targetIndexes") or [])}
     rows = _filter_rows(_fetch_rows(batch_id), target_indexes or None)

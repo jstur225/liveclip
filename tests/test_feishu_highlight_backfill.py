@@ -143,6 +143,7 @@ def test_push_invalidates_previous_highlight_audit(tmp_path, monkeypatch):
     write_json(tmp_path / "feishu-rows.json", {"rows": [{"index": 1}]})
     monkeypatch.setattr(feishu, "job_dir", lambda _batch: tmp_path)
     monkeypatch.setattr(feishu, "require_stage", lambda *_args: None)
+    monkeypatch.setattr(feishu, "read_manifest", lambda *_args: {"batchId": "b1", "stage": "planned"})
     monkeypatch.setattr(config, "feishu_configured", lambda: False)
     captured = {}
 

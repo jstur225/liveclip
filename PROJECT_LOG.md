@@ -5,7 +5,7 @@
 ## 当前双机开发状态（置顶）
 
 - **主力开发机（本机）是唯一正式开发与发布端**：工作目录为 `D:\ai\liveclip`，正式发布版本以 GitHub 私有仓库 `jstur225/liveclip` 的 `master` 当前提交为准。代码、测试、素材编目和文档变更均先在本机完成、验收、提交，再推送。
-- 本机当前分支为 `master`，upstream 为 `github/master`；仓库级 SSH 已固定专用 Deploy Key，默认推送远端为 `github`，普通 `git pull` / `git push` 可直接使用。拉取仅允许快进，分叉时停止；原 `codex/reproducible-baseline` 分支保留为历史基线。
+- 正式分支 `master` 跟踪 `github/master`。本次分批制作通过独立工作树合入主线，`D:\ai\liveclip` 工作区当前在 `codex/checkpoint-before-topic-review-20261103`。仓库级 SSH 使用专用 Deploy Key，默认推送远端为 `github`，拉取仅允许快进。`codex/reproducible-baseline` 保留为历史基线。
 - **GitHub 管理机只承担账号侧管理、只读排查和灾备接手**：该机保留个人 GitHub 登录，但不应与主力机并行直接修改 `master`。需要临时开发时，必须先从 `master` 拉取并新建独立交接分支，完成后交由主力机审查、合并与发布。
 - 本机不登录个人 GitHub 账号；通过只绑定 `jstur225/liveclip` 的专用 SSH Deploy Key 读写仓库。该 Key 不可复用于其他仓库；若主力机不再需要发布权限，应在 GitHub 仓库设置中删除或改回只读。
 - 已知旧远端快照 `c8cbb71` 保留在 `archive/pre-baseline-c8cbb71`，不可作为日常开发分支；正常同步只围绕 `master`。任何发现远端非快进变化、LFS 异常或两机出现独有提交时，停止直接推送，先做只读排查与交接。
@@ -753,3 +753,10 @@ created → transcribed → corrected → sanitized → planned → awaiting_sel
 
 - 将用户更新的 素材/陈安逸老师素材/介绍贴片/星座号贴片.png 原样同步至正式资源 assets/teacher-stickers/astrology.png。新版为带透明通道的 430×380 PNG，替换原 430×292 版本。
 - 保持星座号显示宽度规则不变；1080×1920 中部候选自动计算为 390×345、y=980，合法字幕档为 standard。同步更新旧尺寸与几何回归断言。历史成片不自动重渲，后续布局使用新版资源指纹。
+
+# 2026-11-05｜分批制作与重渲染合入主线
+
+- `prepare-render` 按一个或多个飞书 `record-id` 创建独立制作任务。原批次尚未整批完成时，可先做已审核记录，之后追加下一组。已完成记录可用新请求重渲染并保留旧成片。
+- 同一 `request-id` 恢复原任务。已有任务只处理自己锁定的记录，后续选中的记录可另建任务。剩余待选记录留待后续处理。`render-tasks` 查看任务和历史版本，`cancel-render` 取消指定任务并释放记录占用。
+- 制作继续核对人工终稿、字幕时间轴、源素材 SHA256 和渲染质量，成片路径按指定记录写入并回读。取消或暂停后的旧渲染进程在发布前被拦截。
+- 从 `master` 建立独立工作树，提取分批制作及直接依赖，通过 385 项正式测试、newcut 运行环境检查、公开树校验和仓库审计。提交 `9466595` 已快进合入本地及 GitHub `master`，两端提交一致。执行入口见 [Hermes 操作说明](HERMES.md#分组制作与重新渲染统一入口)。

@@ -75,13 +75,29 @@ Hermes 不可以：
 .\liveclip.ps1 next --job <batch-id> --json
 ```
 
-### 选题好了
+### 同一批次重新选题（正常能力）
+
+老师要求“重新选题”“再跑一次选题”时，对明确的现有 batch-id 调用：
+
+```text
+.\liveclip.ps1 reselect --job <batch-id> --request-id <本次指令的稳定编号> --reason <老师重选原话或准确摘要> --json
+```
+
+这是 Hermes 可执行的普通入口，不要求 Codex、不制造 incident，也不要求再次确认同一授权。`request-id` 优先使用该重选消息 ID；不来自消息时使用稳定操作编号，网络/进程中断后必须沿用同一编号重试。相同编号不会再开一轮，不同指令可继续开新轮。`--dry-run` 可只读预览，`rounds --job <batch-id> --json` 可查看当前轮及历史归档。
+
+入口保留原转录及两遍纠错，归档旧轮候选、标题、计划、高光、本地飞书关联和远端审阅快照，清理当前轮旧机器产物并返回新轮 `next` 动作。下一步应是 `agent_task / topics`，执行器必须重新 prepare 并完整重审素材，不能照搬旧候选，也不能把历史条数当配额。新任务、提案和计划的 `topicRoundKey` 必须保留；跨轮旧提案即使源字幕指纹相同也会被拒绝。40–600秒、优先60–120秒、不设数量配额和合理重叠规则不变。
+
+飞书旧行无需先删除。它们保持原样，新轮通过不同的“批次”记录键（如 `<batch-id>__r0002`）隔离，D序号可在各轮重新从1开始；群命令仍使用原逻辑 batch-id。查询、人工信号、高光和回写只处理当前轮，不覆盖或批量删除旧轮的标题、字幕、选题状态。旧轮快照是切换时的记录，远端旧行以后的人工修改仍留在原记录。
+
+已冻结集合、字幕批准/制作产物、远端已有制作进度、当前事故/暂停等真实冲突会返回 `reselect_conflict`，不自动改为 `needs_codex`；按具体事实处理，不能改 manifest 绕过。读取失败或准备期间人工内容变化时，原轮保持，可沿用 request-id 重试。切换中断时 `next` 会先返回 `reselect_recovery`；执行它后再继续，不能绕过恢复去应用旧产物。正常重选与 Codex 专用的候选事故 `topic_agent revise` 是两个入口。
+
+### 选题好了（冻结当前轮）
 
 ```text
 .\liveclip.ps1 signal --job <batch-id> --event selection_done --event-id <群消息ID> --json
 ```
 
-这会冻结已选中项，把其余待选项改为弃选及“未选中·不制作”，然后等待真人剪辑。
+这是未指定记录集合的兼容入口：锁定当前尚未由独立任务承接的选中项，然后等待真人剪辑。其余待选、弃选和已独立制作的记录保持原状，不自动弃选。老师明确说“先做这几条”“再做另一组”或“重新渲染”时，使用下方独立制作入口，不重复发送整批信号。
 
 ### 字幕精修好了
 
@@ -92,7 +108,7 @@ Hermes 不可以：
 控制器同时按“消息 ID”和“业务信号”去重。即使飞书把同一句“选题好了”或
 “字幕精修好了”以新的消息 ID 再次投递，也只会返回当前断点，不会重复冻结、
 重复渲染或生成诊断包。Hermes 应直接采用返回的 `action`，不要自行推断或补发
-前一个信号。
+前一个信号。以上是未指定记录集合的兼容行为；指定 record-id 的新制作请求按 request-id 去重，不受原批次曾接收过业务信号的限制。
 
 执行返回命令后继续调用 `next`。标题排版完成后，控制器会先返回 `step=speech_activity` 的确定性命令；它只生成 `speech-activity.json` 审计，不生成成片。随后控制器返回 `step=teacher_sticker_layout` 的 Agent 任务：启用贴片的 IP 会先抽取每条视频前、中、后三张代表帧，再由 Agent 判断主讲人物的典型水平位置。适用账号选择商业版、星座版、红莲老师版或菲一老师版贴图；人物偏左时贴片固定在右侧，人物偏右时固定在左侧，人物居中或不明确时优先固定在左侧。每条只生成一组坐标，零位置变化。Hermes 必须完整查看任务中的代表帧，只填写 `subjectPosition=left|center|right`、`confidence=high|medium|low` 和理由，然后依次 dry-run、apply、post-success；不能按账号猜左右、不能填写坐标，也不能生成时间段、轨迹或关键帧。“四柱八字号”只能使用 `素材/菲一老师素材/贴片素材/` 中的菲一老师专属贴片，不得改用其他老师素材。
 
@@ -115,19 +131,40 @@ writeback。没有有效封面契约或批次级 `enabled` 不为 `true` 的历�
 
 `重试` 只对诊断包明确标记为安全重试的当前步骤生效，其他异常必须交给 Codex。
 
-### 总控指定单条成片重测
+### 分组制作与重新渲染（统一入口）
 
-仅当总控同时明确给出旧批次 batch-id 和飞书 record-id 时使用：
+老师明确给出制作范围并确认这些记录的字幕已审核后，使用素材批次 batch-id、准确的飞书 record-id 和本次指令稳定编号：
 
 ```text
-.\liveclip.ps1 prepare-retest --job <batch-id> --record-id <record-id> --json
+.\liveclip.ps1 prepare-render --job <素材批次> --record-id <记录1> --record-id <记录2> --request-id <本次消息ID> --subtitles-approved --json
 ```
 
-该命令只归档旧机器产物、轮换 run-id 并锁定一个飞书记录，不渲染、不修改飞书。成功后按返回的 `command` 继续循环 `next`。字幕回读、标题布局、无语音检测、渲染和路径回写都只能处理该 record-id；即使同批还有其他“选中”记录也不得带入。重测完成后沿用原封面，不进入封面生成或付费任务。旧成片和审计保存在 `jobs/<batch-id>/retests/<retest-id>/previous/`。
+一条记录也用这个入口；多条重复传 `--record-id`。`--subtitles-approved` 代表老师明确审核了本次记录集合，不能从旧批次已完成推断新修改也获批。飞书记录仍须为“选中”，每条明确一个有效账号。先加 `--dry-run` 可只读检查，不创建任务、不写飞书。
 
-没有 record-id、匹配到零条/多条、或该记录不是“选中”时必须停止，不得按 D 序号猜测。
+- “先做D1、D2”：按准确 record-id 创建一个独立制作任务，其余条目保持原状态。
+- “再做D3、D4”：用新消息ID创建下一组任务；不要求原素材批次未冻结或整批完成。
+- “重新渲染D1、D3”：重新确认终稿后用新 request-id 创建新版本，保留旧成片、计划和审计；不归档或重置原批次。
+- 同一指令重投沿用原 request-id：恢复同一任务；已完成则返回完成，不再渲染。相同 request-id 不能改换记录集合。
+- 范围不重叠的任务可独立推进。同一记录已有未完成任务（包括暂停、异常）时拒绝占用；继续原任务，或明确取消后以新请求重新制作。素材批次正在处理的同一记录也受保护。
+
+`signal --event subtitles_done --record-id <记录1> --record-id <记录2> --event-id <消息ID>` 是等效入口；有明确记录集合时不会被旧批次信号当成重复。缺少唯一制作范围时先定位记录，不按标题或D序号猜 record-id。
+
+准备成功后，后续所有 `next`、Agent任务、stop、continue 都使用返回的**制作子任务 batchId**，不要继续驱动原素材批次。独立任务仍经过终稿双读、逐字时间轴、素材 SHA256、VAD、标题与贴片布局、渲染质量以及路径回读。当前高光5秒规则不变。本入口只制作视频，不自动生成或付费制作封面；完成说明写明本次未生成封面。
+
+```text
+.\liveclip.ps1 render-tasks --job <素材批次> --json
+.\liveclip.ps1 cancel-render --job <制作子任务> --reason <取消原因> --json
+```
+
+取消只归档该任务的机器状态并保留历史产物，不改变飞书人工字段或将记录弃选；旧渲染进程即使完成编码，也不能再发布回写。终稿改动时取消旧任务，重新确认审核后创建新请求，不能改指纹绕过。
+
+`prepare-single-render` 保留为单记录兼容入口。`prepare-retest` 也改用独立任务，必须提供 `--request-id <本次指令编号> --subtitles-approved`，不再移动原批次整个 `out/`。已有旧版 singleRender 任务按原契约继续，也可明确取消后从素材批次创建新版任务。
 
 ## 五类动作怎么执行
+
+### 命令解释器
+
+动作中的 `argv` 应直接作为子进程参数数组执行。`argv[0]` 是项目生产 Python 时，直接启动该可执行文件，不要改写成系统 `python`、`bash` 或把整串交给 shell。`liveclip.ps1` 只由 PowerShell 执行，禁止 `bash liveclip.ps1`、`sh liveclip.ps1` 或在 Bash 中直接运行该脚本。PowerShell 7 可用 `pwsh -NoProfile -File <项目绝对路径>/liveclip.ps1 ...`；如果脚本执行策略禁止加载，改用项目 `.venv-sensevoice/Scripts/python.exe -m pipeline.workflow ...`，不修改系统执行策略。子模块仍按动作给出的生产 Python argv 调用。
 
 - `command`：按 `command.argv` 原样执行。退出码为 0 后运行 `postSuccessCommand`（如有），再调用 `next`。
 - `agent_task`：普通任务先运行 `prepareCommand`（任务文件不存在时），完整阅读 `taskFile`，只填写 `proposalFile`，再依次运行 `dryRunCommand`、`applyCommand` 和 `postSuccessCommand`。`taskKind=cover_planning` 也按此标准流程执行，并先完整读取动作中声明的 Skill 与参考文件。`taskKind=cover_production` 是生产特例：完整读取不可变任务和同一 Skill，使用 `runnerCommand` 生成或恢复图片，亲自查看每张成图，再用运行脚本的 `record-qa` 记录通过或带完整修改理由的重试。前两次视觉失败必须修改完整提示词后再生成；第 3 次仍只有视觉问题时记录警告并接受。文件损坏、比例错误、缺产物或哈希不一致属于技术失败，不能强制接受。全部记录完成后运行 `finalizeCommand` 和 `postSuccessCommand`，再调用 `next`。
@@ -164,6 +201,8 @@ writeback。没有有效封面契约或批次级 `enabled` 不为 `true` 的历�
 
 所有任务与提案都在 `jobs/<batch-id>/`。必须先 dry-run，再 apply。校验失败时不要自行放宽门槛。
 
+共享同一纠错词表的批次，按批次串行完成“首轮 prepare → 填提案 → dry-run → apply → 独立漏错复核 prepare → 填提案 → dry-run → apply”，再准备下一批的纠错任务。apply 新增未知词也会改变词表指纹，空纠正词不代表词表版本未变。已经准备的其他未完成任务必须归档旧任务与提案，重新运行相应 prepare，再对新保护词、原文和上下文逐项复查提案并重新 dry-run；禁止只替换指纹。不要并行推进两个会写同一词表的纠错环节。
+
 ## 重复消息和断点
 
 - 所有群信号都传 `--event-id`。重复消息不会重复推进。
@@ -180,6 +219,8 @@ writeback。没有有效封面契约或批次级 `enabled` 不为 `true` 的历�
 
 `resolve-incident` 是 Codex 专用审计恢复命令。Hermes 禁止调用；拿到
 `incident` 后仍按本说明停止并把诊断编号交给 Codex。
+
+`topic_agent revise` 同样仅供 Codex 处理已应用候选的语义事故，Hermes 不得自行调用或回退阶段。收到候选修订恢复回执后，旧空标题任务可能已经归档失效；按回执重新 prepare 标题任务，不能把控制器返回 `titles` 当成标题已完成。选题 dry-run/apply 退出码 0 仅证明程序契约通过，仍须检查实际片段是否履行开头承诺、对象和指代是否清楚。
 
 `needs_codex` 是硬停止状态。控制器一旦返回该状态，Hermes 必须发送诊断编号并立即结束当前执行，不得继续读取 `pipeline/`、`scripts/` 或测试代码，不得加载或委派 Codex/Claude/其他子智能体，不得自行推断根因，也不得尝试 `retry`、`continue` 或修改批次状态。即使 Codex CLI、API Key 或委派失败，也仍然保持停止，等待老师把诊断交给独立 Codex 会话处理。
 

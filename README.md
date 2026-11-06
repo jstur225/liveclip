@@ -21,6 +21,8 @@ liveclip 把沙龙、直播和长视频加工成可审阅、可追溯的短视�
 
 项目不包含 Hermes 安装、飞书机器人部署、事件订阅、Webhook 或系统服务配置。
 
+分组制作或重渲染已审核记录，使用 `prepare-render --job <素材批次> --record-id <记录1> --record-id <记录2> --request-id <本次指令编号> --subtitles-approved --json`。每次返回独立制作任务；不重置原批次或弃选其他记录。任务查询、取消和恢复见 [Hermes 分组制作入口](HERMES.md#分组制作与重新渲染统一入口)。
+
 ## 双机 Git 同步
 
 主力开发机工作目录为 `D:\ai\liveclip`，当前使用本地 `master` 跟踪 `github/master`，正式版本以远端 `master` 为准。`codex/reproducible-baseline` 保留为接轨时的基线分支；`archive/pre-baseline-c8cbb71` 保留旧远端快照，两者均不是日常操作入口。

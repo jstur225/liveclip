@@ -15,6 +15,33 @@ metadata:
 
 Drive the `pipeline.workflow` state machine to turn a long video into reviewed, rendered short clips.
 
+## Current record-group production contract (2026-11-05)
+
+For partial production, the next group, or rerendering previously completed records,
+follow `HERMES.md` → “分组制作与重新渲染（统一入口）” and
+`docs/LIVECLIP_WORKFLOW.md` → “按记录集合创建制作任务”. These current
+contracts supersede the historical batch-freezing/retest recipes below.
+
+```text
+.\liveclip.ps1 prepare-render --job <source-batch> --record-id <record-1> --record-id <record-2> --request-id <instruction-message-id> --subtitles-approved --json
+```
+
+Use exact live record IDs and explicit approval of this group's current subtitles.
+Continue with the returned production-task batchId. The source batch and remaining
+rows stay unchanged; pending rows are not automatically rejected. Reuse the same
+request-id for retries; a new approved production/rerender instruction uses a new
+request-id and retains old outputs. Do not change message IDs merely to bypass an
+already-consumed legacy batch signal. A scoped `signal subtitles_done --record-id ...`
+creates the same kind of task and uses its event-id as the request-id.
+
+Inspect tasks with `render-tasks --job <source-batch> --json`. An overlapping unfinished
+task must be resumed or explicitly cancelled with `cancel-render --job <task> --reason ...`.
+`prepare-retest` is now an isolated single-record compatibility entry and requires
+`--request-id ... --subtitles-approved`; it no longer archives the source batch's out/.
+Do not follow older instructions to rewrite local snapshots or bypass live terminal
+subtitle validation. Production tasks retain the subtitle, timeline, source fingerprint,
+VAD, layout, render-quality and path-readback gates. This entry produces video only.
+
 ## Required Architecture Context
 
 Before choosing tools or taking action for any LiveClip task, read [README.md](README.md)

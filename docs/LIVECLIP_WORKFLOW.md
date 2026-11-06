@@ -103,6 +103,8 @@ JSON 必须包含 `schemaVersion`、`action`、`batchId`、`state`、`step` 和 
 
 第一遍应用后，控制器必须进入 `correction_audit_agent` 的独立第二遍，不能直接开始选题。第二遍只检查字词语义漏错，不再以纯标点清理为主要目标；必须逐窗标记 `lexicalReviewComplete=true`，并检查同音/近音、领域术语、成语固定搭配、数字夹杂和语义角色。飞书已经批准的识别词是硬门禁：预览字幕中只要仍残留一处，dry-run 就失败。只有 `correction-audit-report.json` 写入成功，`corrected` 阶段才允许进入选题。
 
+共享同一纠错词表的批次，纠错准备、首轮应用和独立漏错复核必须按批次串行执行。一批正式应用新增待确认词后，即使纠正词仍为空，也会使其他未完成任务的词表指纹过期。下一批执行前应归档过期任务和提案，正常重新 prepare，按新保护词及完整上下文复查提案，再重新 dry-run；不得只修改指纹或忽略空纠正词的版本变化。此前已准备但尚未复核的任务，应在前一批两遍纠错全部应用完成后再刷新，不要提前批量刷新。
+
 ### 选题与标题
 
 选题 Agent 判断内容价值和自然边界，不写标题。选题数量由实际合格内容决定，不设固定条数、最低配额或按素材时长折算的配额；兼容参数 `--target-count` 已废弃并忽略。没有合格候选时填写 `noCandidatesReason` 并停止，不得凑数；空候选不会推进标题环节。单条40～600秒，优先60～120秒，不能跨越不连续语境拼接。每条必须且只能选择一个当前 IP 允许的发布账号；红莲老师固定为“塔罗卡牌号”，菲一老师固定为“四柱八字号”，不得填写其他 IP 的账号。每条另提交两个与正文、核心观点和关键词相关的主题 Tag。每个 AI Tag 限 2～4 字并优先使用 2 字词，必须低敏感、易传播；禁用“佛学”等敏感表达，避免把完整标题短语直接作为 Tag。
@@ -125,6 +127,16 @@ JSON 必须包含 `schemaVersion`、`action`、`batchId`、`state`、`step` 和 
 
 ## 5. 人工选题节点
 
+### 同素材的正常多轮选题
+
+同一批次素材允许多次完整选题；已推送选题不是永久禁止重选的条件。老师授权后，执行器使用 `workflow reselect --job <batch-id> --request-id <稳定指令/操作编号> --reason <要求> --json`，无需升级为事故或再请 Codex。相同 request-id 幂等；`--dry-run` 预览，`workflow rounds --job <batch-id> --json` 只读查看版本。
+
+每轮共享原始素材、转录和已完成的两遍纠错；新轮只重启选题及其下游。正式切换将旧候选、标题、计划、高光、飞书记录关联、远端人工审阅快照及切换前后 manifest 存入 `topic-rounds/r<轮号>-<id>/`，保留已有 incidents/topic-revisions 等历史审计。manifest 为当前轮机器真源：归档前轮后轮换 run-id，stage 从 corrected 启动新轮，原转录/纠错产物不改写、不冒称重新完成。
+
+旧远端记录保持原样。第一轮沿用原 batch-id 作为“批次”记录键，新轮使用 `<batch-id>__r0002` 等键；本地逻辑 batch-id 和源素材不变。所有当前轮飞书查询、写入和人工选择路由使用当前记录键，各轮 D序号不会混合。新候选、标题、计划、高光任务及提案绑定 topicRoundKey，不能仅凭相同字幕指纹复用旧轮内容。切换后须重新完整审阅，数量按合格内容决定，不继承历史数量。
+
+已冻结生产集合、已批准字幕/制作产物、远端已制作记录或当前异常/暂停，才属于需要先处理的具体冲突。普通远端待选行（包括人工改字）可保留在旧轮，不必删除。重选只读取远端；读失败/并发改动时未切换，不能无条件删改人工行。切换用本地日志和原子 manifest 提交，提交前中断恢复旧轮，提交后中断完成已有切换；重试使用同一 request-id，控制器在恢复结束前不推进其他步骤。此正常能力不替代 `topic_agent revise` 的受限事故修订。
+
 老师完成选择后：
 
 ```text
@@ -133,8 +145,10 @@ JSON 必须包含 `schemaVersion`、`action`、`batchId`、`state`、`step` 和 
 
 - 至少一条“选中”，否则停止。
 - 选中项被冻结为本轮生产集合，制作进度改为“待真人剪辑审字幕”。
-- 其余项统一变为“弃选 / 未选中·不制作”。
-- 后续渲染、封面和回写只接受冻结集合。
+- 其余项保持人工原状态，允许稍后制作；不因本次未选择而自动弃选。独立制作任务承接过的记录不被整批进度重置。
+- 此兼容整批任务的后续渲染、封面和回写只接受本次锁定集合；分组与重渲染使用独立制作任务。
+
+锁定时保存准确 record-id 集合；后续终稿回读只接收这些记录。后来新增的选中项不进入已有任务，已锁定记录取消选中则停止。历史只有 selectedIndexes 的批次按原序号集合兼容，但缺失或重复时拒绝扩大范围。
 
 ## 6. 真人字幕精修节点
 
@@ -144,7 +158,7 @@ JSON 必须包含 `schemaVersion`、`action`、`batchId`、`state`、`step` 和 
 .\liveclip.ps1 signal --job <batch-id> --event subtitles_done --event-id <消息ID> --json
 ```
 
-群信号必须具备语义幂等性：同一消息 ID 重复、或同一业务信号换消息 ID 重复，
+未指定记录集合的兼容批次信号具备语义幂等性：同一消息 ID 重复、或同一业务信号换消息 ID 重复，
 均不得再次改变飞书或批次状态。过期、乱序信号应记录为 `ignored` 并返回当前等待
 节点，不得作为系统事故生成诊断包。
 
@@ -212,7 +226,7 @@ JSON 必须包含 `schemaVersion`、`action`、`batchId`、`state`、`step` 和 
 - `cover_planning`：执行 AI 完整读取 Skill、版式参考、最终飞书标题、批准正文、核心观点、账号和素材库，为全部选中记录填写主副标题、信息卡及原文证据、版式、场景、隐喻、照片 assetId 和完整生图提示词。
 - `cover_production`：以不可变 `cover-production-task.json` 为正式输入。生产脚本只做压缩去 EXIF、FluxPort 请求、task-id 持久化/恢复、下载、JPG/provenance 导出和技术校验；执行 AI 必须实际查看每次成图并记录视觉质检。
 
-十种版式使用 `%HERMES_HOME%\state\xingzuo-cover\layout-rotation.json` 跨正式批次轮换，以 `batchId + recordId` 幂等占号。月运等不兼容“巨字拆分”的内容跳到下一个合法版式并记录原因。并发由共享锁保护，恢复和重试不重复占号。
+十一种版式（含“四角大字”）使用 `%HERMES_HOME%\state\xingzuo-cover\layout-rotation.json` 跨正式批次轮换，以 `batchId + recordId` 幂等占号。月运等不兼容“巨字拆分”的内容跳到下一个合法版式并记录原因。并发由共享锁保护，恢复和重试不重复占号。
 
 每条最多三次付费生成。网络超时只按已经落盘的 task-id 恢复，不计新尝试；第 1、2 次视觉失败只有在记录具体问题并修改完整提示词后才能重试。第 3 次仍有错字、五官、手部、人物比例、文字对比、版式或账号气质等视觉问题时，保存警告并以 `accepted_after_max_attempts` 继续上传。文件损坏、无法解码、比例错误、缺少产物或溯源哈希不一致属于技术失败，始终拒绝上传。
 
@@ -250,20 +264,39 @@ writeback 只上传完成报告中的 JPG `uploadPath`，写后回读飞书附�
 .\liveclip.ps1 reconcile --job <batch-id> --json
 ```
 
-- 每批一个运行锁。新鲜锁不能删除；超过两小时的锁可由控制器恢复。
+- 每批一个短期编排锁。新鲜锁不能删除；超过两小时的编排锁可由控制器恢复。渲染另持有 `.render.lock` 执行锁，跨整个编码过程且不按两小时自动删除；暂停/取消无需等待编码，发布前重新校验运行状态。发布与回写期间按素材批次、制作子任务顺序持有编排锁，串行化取消、记录占用和版本切换。
 - 群事件按 message-id 去重，保留最近 500 个。
 - 停止保留全部产物和断点；继续恢复 `pausedFrom`。
 - `next` 根据 manifest 和审计产物推断下一步，不根据聊天记录猜测。
 
-### 已完成批次的单记录成片重测
+### 按记录集合创建制作任务（首次制作与重渲染统一）
 
-总控明确给出 batch-id 和飞书 record-id 后，Hermes 才可运行：
+素材批次保存转录、选题和来源；每次实际制作拥有独立任务、批准快照、run-id、计划、输出和回执。一条、多条、分次追加和已完成后重渲染使用同一入口：
 
 ```text
-.\liveclip.ps1 prepare-retest --job <batch-id> --record-id <record-id> --json
+.\liveclip.ps1 prepare-render --job <素材批次> --record-id <记录1> --record-id <记录2> --request-id <稳定指令编号> --subtitles-approved --json
 ```
 
-准备命令不渲染、不写飞书。它把旧字幕批准、标题布局、渲染计划、凭证和批次 `out/` 移入 `jobs/<batch-id>/retests/<retest-id>/previous/`，轮换 run-id，并把后续飞书回读硬锁到该 record-id。随后仍按 `next` 执行终稿回读、标题排版、FSMN-VAD无语音检测、单条渲染和成片路径回写。单条成片重测沿用原封面，不进入封面生成；同批其他选中项也不得进入本轮。
+`--subtitles-approved` 只表示老师明确批准本次指定集合的当前终稿。记录仍须在飞书为“选中”，且每条明确一个当前IP的有效账号。源素材SHA256、原始计划映射和字幕时间轴先校验；正式终稿回读仍使用当前词表与VAD证据。`--dry-run` 不创建任务、不写远端。校验或占用冲突返回 `wait_human / render_task_conflict`，不把正常业务冲突伪装为控制器事故。
+
+每个请求创建 `<素材批次>__render_<请求哈希>`，只复制不可变转录、时间轴、纠错审计和指定计划。原批次 manifest 和其他记录不改写；不要求原批次必须处于等待选题阶段。目标记录已属于原批次未完成生产集合时拒绝重叠，但不阻止其他记录制作。旧批次技术异常或暂停仍须先恢复，不能借新任务绕过来源问题。
+
+同一 request-id 和同一记录集合幂等；相同编号换集合拒绝。已完成请求重投返回完成，新请求编号可创建下一制作版本。新版本不移动或覆盖原批次 `out/` 或旧任务产物，只在成功发布并回读后更新准确记录的成片路径。先做D1/D2，再做D3/D4，再重做D1/D3都是正常请求，无需制造事故。记录集合明确的 `signal subtitles_done --record-id ... --event-id ...` 直接创建上述任务，不受原批次旧业务信号去重影响。
+
+已提交任务的 manifest 是记录占用凭证：完成或明确取消前，其他任务不能制作相同记录；不重叠的任务可以独立推进。普通批次的选题锁定、进度同步和事故同步跳过独立任务占用或已完成的记录，不自动弃选剩余记录。
+
+任务固定读取创建时的飞书轮次键和 record-id，并核验本任务输入文件哈希、素材SHA256以及人工终稿指纹。来源批次其他记录变化、推进后续阶段或切换轮次，不改变该任务的不可变输入与远端记录关联。目标终稿变化仍停止，不能覆盖新稿。新任务只能从素材批次发起；历史轮次的新制作范围需先准确定位其来源记录，不以当前轮的同D序号替代。
+
+```text
+.\liveclip.ps1 render-tasks --job <素材批次> --json
+.\liveclip.ps1 cancel-render --job <制作子任务> --reason <取消原因> --json
+```
+
+取消保留文件和审计，将任务记为 archived 并释放记录占用，不修改飞书人工字段；编码中的旧进程在发布前被最新运行状态拦截。同一任务的并发渲染由独立执行锁拒绝。发布与回写在锁内核对任务状态、终稿前后指纹、准确record-id及来源轮次，失败不标记完成。完成只表示本次视频任务完成，说明必须写明本次未生成封面；不发起付费封面任务。
+
+`prepare-single-render` 兼容单记录调用。`prepare-retest` 同样创建独立任务，现须传 `--request-id <指令编号> --subtitles-approved`，不再归档原批次全部机器产物或将原批次回退。已建立的旧版singleRender任务仍按原绑定校验续跑；可明确取消后创建新版制作任务。
+
+### 使用新转录的单记录重测
 
 如果先建立了一个重新转录并完成两遍纠错的新批次，再复测旧批次的单条飞书记录，使用：
 
@@ -294,13 +327,26 @@ jobs/<batch-id>/incidents/<incident-id>/
 
 诊断包含 batch-id、run-id、失败步骤、脱敏命令、退出码、日志尾部、输入指纹、已有产物、安全重试记录、复现命令和恢复判断。状态进入 `needs_codex`。只有 `retrySafe=true` 才能调用 `workflow retry`；否则把诊断目录交给 Codex。
 
+### 已应用候选的语义事故修订（Codex 专用）
+
+候选已经进入 `topic_candidates` 后，普通 `topic_agent apply` 仍拒绝回退重跑。尚无标题内容、发布行或下游产物，且当前 `needs_codex` 事故的失败步骤为 `topics` 时，Codex 可使用 `topic_agent revise` 修订该阶段的候选。先保存独立修订提案文件，完整复核原文和全部候选，再传入当前事故编号及原 `topic-candidates.json` 的 SHA256：
+
+```text
+.venv-sensevoice/Scripts/python.exe -m pipeline.topic_agent revise --job <batch-id> --proposals <独立修订提案.json> --incident-id <当前诊断编号> --expected-candidates-sha256 <原候选文件SHA256> --reason <修订依据> --dry-run
+# dry-run 通过并完成语义审阅后，以相同参数去掉 --dry-run 正式应用修订。
+```
+
+入口复用普通 apply 的结构、指纹、边界、账号、关键词及重叠校验；不增加猜测性的语义关键词规则，也不把程序退出码 0 当成语义合格。正式修订前将原 manifest、任务、提案、候选、审阅稿及空标题任务归档到 `topic-revisions/<revision-id>/`，重建候选和审阅稿，失效旧的空标题任务。已有填写过的标题提案、最终计划或飞书行时拒绝该入口。写入失败会恢复该组旧文件并保留失败修订审计。
+
+修订始终保持 `stage=topic_candidates` 与 `needs_codex` 事故状态；须核对实际候选、连续原文及审计一致后，再使用 `workflow resolve-incident` 正式恢复。恢复后由执行器重新准备标题任务，不得复用旧任务；标题、高光和飞书发布仍各自按正常流程执行。
+
 ## 11. 环境预检
 
 liveclip 自身路径以项目根目录为基准。Windows 人工操作统一从项目根运行 `.\liveclip.ps1`；脚本固定调用 `.venv-sensevoice\Scripts\python.exe`，不依赖 PATH 中的 `python`。运行环境需有项目 Python 依赖、Node.js、FFmpeg/FFprobe、SenseVoice 模型缓存、飞书 Base 配置、FluxPort 图片 API 凭据，以及可读的 `xingzuo-cover` 唯一 Skill 目录和可写的全局版式状态目录。
 
 `requirements.txt` 是核心运行依赖，`requirements-dev.txt` 用于测试，`requirements-cover.txt` 用于独立封面抠图环境。Hermes 不自行安装依赖；预检缺失时交给总控/Codex。
 
-正式发布前还必须让 `scripts/repository_audit.py --json` 返回成功。该命令只读检查核心代码、测试、文档和已批准封面素材是否都已纳入 Git，并拒绝仍有已跟踪文件改动的工作树；它不会自动暂存或提交文件。
+发布项目代码版本前还必须让 `scripts/repository_audit.py --json` 返回成功。该命令只读检查核心代码、测试、文档和已批准封面素材是否都已纳入 Git，并拒绝仍有已跟踪文件改动的工作树；它不会自动暂存或提交文件。该审计用于代码版本发布，不是逐条视频的素材、字幕或时间轴校验；视频制作门闸由批准输入、记录占用、运行状态和成片质量决定。
 
 ```text
 .\.venv-sensevoice\Scripts\python.exe -m pytest -q

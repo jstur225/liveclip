@@ -440,14 +440,35 @@ def cmd_init(base_token: str) -> int:
 # ---------------------------------------------------------------------------
 # push：写选题行
 # ---------------------------------------------------------------------------
-def _record_fields(row: dict, batch_id: str | None = None) -> dict:
+def _account_field_type(table_path: str) -> int:
+    path = f"{table_path}/fields?page_size=100"
+    while True:
+        page = _api("GET", path)
+        for field in page.get("items", []):
+            if field.get("field_name") == COL_ACCOUNT:
+                field_type = field.get("type")
+                if field_type in (3, 4):
+                    return field_type
+                raise FeishuError(f"飞书「{COL_ACCOUNT}」必须是单选或多选字段，实际类型：{field_type}")
+        if not page.get("has_more") or not page.get("page_token"):
+            raise FeishuError(f"飞书选题表缺少「{COL_ACCOUNT}」字段")
+        path = f"{table_path}/fields?page_size=100&page_token={page['page_token']}"
+
+
+def _record_fields(row: dict, batch_id: str | None = None, *, account_field_type: int = 4) -> dict:
+    from .topic_rounds import record_batch_key
     _, _, profile = _target(batch_id)
     allowed_accounts = tuple(profile.get("accounts") or ACCOUNTS)
     accounts = [a for a in (row.get("account") or []) if a in allowed_accounts]
     if profile.get("accountStrategy") == "fixed":
         accounts = [allowed_accounts[0]]
+    account_value = accounts
+    if account_field_type == 3:
+        if len(accounts) > 1:
+            raise FeishuError(f"D{row['index']} 的「{COL_ACCOUNT}」是单选，只能写入一个账号")
+        account_value = accounts[0] if accounts else None
     return {
-        COL_BATCH: row.get("batchId", ""),
+        COL_BATCH: record_batch_key(batch_id or row.get("batchId", "")),
         COL_IP: profile.get("name", "陈安逸老师"),
         COL_INDEX: int(row["index"]),
         COL_TITLE: row.get("title", ""),
@@ -460,7 +481,7 @@ def _record_fields(row: dict, batch_id: str | None = None) -> dict:
         COL_MATERIAL_TYPE: row.get("materialType", ""),
         COL_HIGHLIGHT: row.get("highlightContent") or HIGHLIGHT_PENDING_MARKER,
         COL_RENDERED_PATH: row.get("renderedPath", ""),
-        COL_ACCOUNT: accounts,
+        COL_ACCOUNT: account_value,
         COL_STATUS: row.get("status", "待选"),
         COL_PRODUCTION_PROGRESS: row.get("productionProgress", "待老师选题"),
         COL_PROGRESS_NOTE: row.get("progressNote", "选题已生成，等待高光审核和老师选题"),
@@ -470,6 +491,8 @@ def _record_fields(row: dict, batch_id: str | None = None) -> dict:
 def _delete_batch_records(batch_id: str) -> int:
     """删除表格里该批次的所有行（--replace 重推用）。"""
     base_token, table_id, _ = _target(batch_id)
+    from .topic_rounds import record_batch_key
+    key = record_batch_key(batch_id)
     page_token = ""
     ids = []
     while True:
@@ -478,7 +501,7 @@ def _delete_batch_records(batch_id: str) -> int:
             path += f"&page_token={page_token}"
         resp = _api("GET", path)
         for rec in resp.get("items", []):
-            if rec.get("fields", {}).get(COL_BATCH) == batch_id:
+            if _text_field(rec.get("fields", {}).get(COL_BATCH)) == key:
                 ids.append(rec["record_id"])
         page_token = resp.get("data", {}).get("page_token", "")
         if not page_token:
@@ -499,6 +522,8 @@ def cmd_push(batch_id: str, replace: bool = False) -> int:
         record_job_policy_report,
     )
     data = read_json(d / "feishu-rows.json")
+    from .topic_rounds import require_current_round
+    require_current_round(read_manifest(batch_id), data)
     rows = data["rows"]
     if not rows:
         raise SystemExit("feishu-rows.json 为空：请先运行 topics 环节。")
@@ -518,6 +543,7 @@ def cmd_push(batch_id: str, replace: bool = False) -> int:
 
     plan_path = d / "semantic-plan.json"
     plan = read_json(plan_path)
+    require_current_round(read_manifest(batch_id), *plan)
     publish_lexicon = load_publish_lexicon()
     try:
         plan, rows, publish_changes = normalize_generated_plan_rows(
@@ -525,25 +551,29 @@ def cmd_push(batch_id: str, replace: bool = False) -> int:
     except PublishTextPolicyError as error:
         raise SystemExit(f"发布文案校验失败，未写入飞书：{error}") from None
     write_json(plan_path, plan)
-    write_json(d / "feishu-rows.json", {"batchId": batch_id, "rows": rows})
+    write_json(d / "feishu-rows.json", {**data, "batchId": batch_id, "rows": rows})
     record_job_policy_report(
         batch_id, publish_lexicon, stage="before_feishu_push",
         changes=publish_changes)
+
+    base_token, table_id, profile = _target(batch_id)
+    table_path = f"/bitable/v1/apps/{base_token}/tables/{table_id}"
+    account_field_type = _account_field_type(table_path)
+    records = [{"fields": _record_fields({**r, "batchId": batch_id}, batch_id,
+                                        account_field_type=account_field_type)}
+               for r in rows]
 
     if replace:
         deleted = _delete_batch_records(batch_id)
         print(f"[push] --replace：删除旧行 {deleted} 条")
 
-    base_token, table_id, profile = _target(batch_id)
-    records = [{"fields": _record_fields({**r, "batchId": batch_id}, batch_id)}
-               for r in rows]
     resp = _api("POST",
-                f"/bitable/v1/apps/{base_token}/tables/{table_id}/records/batch_create",
+                f"{table_path}/records/batch_create",
                 {"records": records})
     created = resp.get("records", [])
     for row, rec in zip(rows, created):
         row["recordId"] = rec.get("record_id")
-    write_json(d / "feishu-rows.json", {"batchId": batch_id, "rows": rows})
+    write_json(d / "feishu-rows.json", {**data, "batchId": batch_id, "rows": rows})
     # 重跑容忍：rendered 等已过 awaiting_selection 的批次重推时 advance 会抛"不能回退"，
     # 改为直接置回（与 topics.py 重跑容忍同款），未过则正常 advance
     from .core.job import STAGES as _S
@@ -588,9 +618,11 @@ def _text_field(value) -> str:
     return str(value)
 
 
-def fetch_remote_rows(batch_id: str | None = None) -> list[dict]:
+def fetch_remote_rows(batch_id: str | None = None, *, record_key: str | None = None) -> list[dict]:
     """读取飞书选题表记录；可按批次过滤，并归一化人工字段。"""
     base_token, table_id, profile = _target(batch_id)
+    from .topic_rounds import record_batch_key
+    key = record_key if record_key is not None else (record_batch_key(batch_id) if batch_id else None)
     if not base_token or not table_id:
         raise FeishuError("未配置 FEISHU_BASE_TOKEN/FEISHU_TABLE_ID")
     allowed_accounts = tuple(profile.get("accounts") or ACCOUNTS)
@@ -606,7 +638,7 @@ def fetch_remote_rows(batch_id: str | None = None) -> list[dict]:
         resp = _api("GET", path)
         for rec in resp.get("items", []):
             fields = rec.get("fields") or {}
-            if batch_id is not None and fields.get(COL_BATCH) != batch_id:
+            if key is not None and _text_field(fields.get(COL_BATCH)) != key:
                 continue
             remote_ip = fields.get(COL_IP)
             if require_ip and remote_ip != expected_ip:
@@ -615,11 +647,14 @@ def fetch_remote_rows(batch_id: str | None = None) -> list[dict]:
                     f"飞书记录实际为“{remote_ip or '空'}”，拒绝跨 IP 读取")
             rows.append({
                 "index": fields.get(COL_INDEX),
-                "batchId": _text_field(fields.get(COL_BATCH)),
+                "batchId": batch_id or _text_field(fields.get(COL_BATCH)),
+                "recordBatchKey": _text_field(fields.get(COL_BATCH)),
                 "status": fields.get(COL_STATUS, "待选"),
                 "recordId": rec.get("record_id"),
                 "ipTeacher": remote_ip or expected_ip,
-                "account": [a for a in (fields.get(COL_ACCOUNT) or [])
+                "account": [a for a in ([fields[COL_ACCOUNT]]
+                                       if isinstance(fields.get(COL_ACCOUNT), str)
+                                       else (fields.get(COL_ACCOUNT) or []))
                             if a in allowed_accounts],
                 "title": _text_field(fields.get(COL_TITLE)),
                 "shortTitle": _text_field(fields.get(COL_SHORT_TITLE)),
@@ -665,7 +700,8 @@ def _batch_update_for_job(updates: list[dict], batch_id: str) -> None:
 
 
 def update_production_progress(batch_id: str, status: str,
-                               note: str = "", indexes: list[int] | None = None) -> int:
+                               note: str = "", indexes: list[int] | None = None,
+                               *, exclude_record_ids=None) -> int:
     """Incrementally update only production fields and verify remote readback."""
     if status not in PRODUCTION_PROGRESS:
         raise FeishuError(f"未知制作进度：{status}")
@@ -680,7 +716,9 @@ def update_production_progress(batch_id: str, status: str,
             # 机器进度只属于可寻址的选题记录，不能因此中断所选项回写。
             continue
         indexed_rows.append((index, row))
-    targets = [row for index, row in indexed_rows if not wanted or index in wanted]
+    excluded = set(exclude_record_ids or [])
+    targets = [row for index, row in indexed_rows
+               if (not wanted or index in wanted) and row.get("recordId") not in excluded]
     if wanted:
         found = {index for index, _ in indexed_rows if index in wanted}
         missing = sorted(wanted - found)
@@ -705,23 +743,24 @@ def update_production_progress(batch_id: str, status: str,
     return len(targets)
 
 
-def freeze_selection(batch_id: str) -> list[int]:
-    """Freeze human selection and terminate every unselected row for this run."""
+def freeze_selection(batch_id: str, *, include_records=False):
+    """Lock current legacy work; leave pending and independent task rows alone."""
+    from .render_tasks import protected_record_ids
+    protected = protected_record_ids(batch_id)
     rows = fetch_remote_rows(batch_id)
-    selected = sorted(int(row["index"]) for row in rows if row.get("status") == "选中")
+    selected = sorted(int(row["index"]) for row in rows
+                      if row.get("status") == "选中" and row.get("recordId") not in protected)
     if not selected:
         raise FeishuError("没有任何已选中选题，不能冻结批次")
     updates = []
     for row in rows:
         is_selected = int(row["index"]) in selected
+        if not is_selected or row.get("recordId") in protected:
+            continue
         fields = {
-            COL_PRODUCTION_PROGRESS: (
-                "待真人剪辑审字幕" if is_selected else "未选中·不制作"),
-            COL_PROGRESS_NOTE: (
-                "选题已冻结，等待真人精修字幕" if is_selected else "本轮未选中，已终止生产"),
+            COL_PRODUCTION_PROGRESS: "待真人剪辑审字幕",
+            COL_PROGRESS_NOTE: "选题已锁定，等待真人精修字幕",
         }
-        if not is_selected and row.get("status") != "弃选":
-            fields[COL_STATUS] = "弃选"
         updates.append({"record_id": row["recordId"], "fields": fields})
     _batch_update_for_job(updates, batch_id)
     after = fetch_remote_rows(batch_id)
@@ -730,9 +769,12 @@ def freeze_selection(batch_id: str) -> list[int]:
         if index in selected:
             if row.get("productionProgress") != "待真人剪辑审字幕":
                 raise FeishuError(f"D{index} 选中状态回读不一致")
-        elif (row.get("status") != "弃选"
-              or row.get("productionProgress") != "未选中·不制作"):
-            raise FeishuError(f"D{index} 未选中终止状态回读不一致")
+    if include_records:
+        record_ids = [str(row.get("recordId") or "") for row in rows
+                      if int(row["index"]) in selected and row.get("recordId") not in protected]
+        if any(not value for value in record_ids) or len(record_ids) != len(set(record_ids)):
+            raise FeishuError("锁定选题缺少唯一 record-id，拒绝进入字幕回读")
+        return {"indexes": selected, "recordIds": record_ids}
     return selected
 
 
@@ -811,9 +853,17 @@ def cmd_backfill_review_fields(batch_id: str, apply: bool = False) -> int:
     return 0
 
 
-def write_rendered_paths(batch_id: str, items: list[dict]) -> None:
+def write_rendered_paths(batch_id: str, items: list[dict], *, record_key=None,
+                         expected_fingerprint=None) -> None:
     """只回写本机绝对成片路径，并在写后逐条回读核验。"""
-    remote = fetch_remote_rows(batch_id)
+    kwargs = {"record_key": record_key} if record_key is not None else {}
+    remote = fetch_remote_rows(batch_id, **kwargs)
+    if expected_fingerprint is not None:
+        from .render_tasks import _targets
+        from .subtitle_reader import readback_fingerprint
+        wanted_records = [str(item["recordId"]) for item in items]
+        if readback_fingerprint(_targets(remote, wanted_records)) != expected_fingerprint:
+            raise FeishuError("成片路径回写前人工终稿已变化，拒绝回写")
     by_index = {int(row["index"]): row for row in remote}
     updates = []
     expected = {}
@@ -830,7 +880,11 @@ def write_rendered_paths(batch_id: str, items: list[dict]) -> None:
                         "fields": {COL_RENDERED_PATH: path}})
         expected[row["recordId"]] = path
     _batch_update_for_job(updates, batch_id)
-    verified = {row["recordId"]: row for row in fetch_remote_rows(batch_id)}
+    verified_rows = fetch_remote_rows(batch_id, **kwargs)
+    if expected_fingerprint is not None:
+        if readback_fingerprint(_targets(verified_rows, wanted_records)) != expected_fingerprint:
+            raise FeishuError("成片路径回写期间人工终稿发生变化，结果需重新审核")
+    verified = {row["recordId"]: row for row in verified_rows}
     for record_id, path in expected.items():
         if verified.get(record_id, {}).get("renderedPath") != path:
             raise FeishuError(f"成片路径写后回读不一致：{record_id}")
