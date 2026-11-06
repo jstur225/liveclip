@@ -817,3 +817,18 @@ created → transcribed → corrected → sanitized → planned → awaiting_sel
 - 三批 9 条 A/B 的待核听由 47 处降至 19 处，约少 60%。该数字是核听条目数。另两批三条补审开关对照，字幕和 3 处待核听一致，母片在选题范围外额外确认一处「公域」，该轮没有触发漏判候选补改。最新版 dev 全量回归 452 项通过。
 - 按用户决定结束专项调优，进入审核员实际试用。记录每条核听用时及 AI 的漏错、误改，反复出现的情况再集中处理。
 - 合并前 GitHub 正式 master 为 94665955757c88e89e66d83fe49a4b237bb7df53。本机 Hermes 从 D:/ai/liveclip 启动，实际运行代码已完整存为 1e7423ef0f5d40dd692c06a7e61b6f0c461cad9d，本地回滚标签为 liveclip-runtime-pre-20261106。dev 本轮工作起点为 4224c22。
+
+# 2026-11-06｜正式工作流发布与回滚记录
+
+| 节点 | Git 版本 |
+|---|---|
+| 上线前 GitHub master | 94665955757c88e89e66d83fe49a4b237bb7df53，标签 liveclip-master-pre-20261106 |
+| 上线前本机 Hermes 运行快照 | 1e7423ef0f5d40dd692c06a7e61b6f0c461cad9d，标签 liveclip-runtime-pre-20261106 |
+| 本轮 dev 提交 | 282936e314d43b19ab983f9be4823fbe6f65fde0 |
+| 合并后工作流代码 | 13ab4b01346d9c93cdcbdb3cc6ffe90c565d255a |
+| 含本发布日志的正式提交 | 标签 liveclip-20261106 |
+
+- 合并保留分批制作、按记录重渲、同批重选、选题修订和素材替换来源校验。重选轮次隔离生成和审核收据，并归档上轮选题及字幕精查产物。历史候选修订沿用原任务时长下限。
+- 合并后全量离线回归 527 项通过，生产预检、本机 Paraformer、newcut doctor、Git LFS 和仓库审计通过。陈安逸表的字幕疑点文本列原已存在，红莲和菲一表各补一个同名空文本列。三张表回读均通过。
+- 正式入口为 D:/ai/liveclip 的 liveclip.ps1。新批次由本机 .env.local 的 LIVECLIP_ISOLATED_TOPICS_ENABLED=true 启用，并使用本机已验证的 Hermes 配置。已登记批次继续按 manifest 契约执行。上线后的首批实际用时和字幕误改、漏错由审核员验收。
+- 如需恢复本机上一运行版本，使用 liveclip-runtime-pre-20261106，并恢复上线前本机的开关和 Hermes 工作流说明。恢复基线和本机切换回执保存在忽略目录 artifacts/liveclip-release-20261106/。若需回滚远端正式代码，基线为 liveclip-master-pre-20261106，使用正常回滚提交保留历史。
