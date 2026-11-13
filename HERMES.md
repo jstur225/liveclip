@@ -110,7 +110,7 @@ Hermes 不可以：
 重复渲染或生成诊断包。Hermes 应直接采用返回的 `action`，不要自行推断或补发
 前一个信号。以上是未指定记录集合的兼容行为；指定 record-id 的新制作请求按 request-id 去重，不受原批次曾接收过业务信号的限制。
 
-执行返回命令后继续调用 `next`。标题排版完成后，控制器会先返回 `step=speech_activity` 的确定性命令；它只生成 `speech-activity.json` 审计，不生成成片。随后控制器返回 `step=teacher_sticker_layout` 的 Agent 任务：启用贴片的 IP 会先抽取每条视频前、中、后三张代表帧，再由 Agent 判断主讲人物的典型水平位置。适用账号选择商业版、星座版、红莲老师版或菲一老师版贴图；人物偏左时贴片固定在右侧，人物偏右时固定在左侧，人物居中或不明确时优先固定在左侧。每条只生成一组坐标，零位置变化。Hermes 必须完整查看任务中的代表帧，只填写 `subjectPosition=left|center|right`、`confidence=high|medium|low` 和理由，然后依次 dry-run、apply、post-success；不能按账号猜左右、不能填写坐标，也不能生成时间段、轨迹或关键帧。“四柱八字号”只能使用 `素材/菲一老师素材/贴片素材/` 中的菲一老师专属贴片，不得改用其他老师素材。
+执行返回命令后继续调用 `next`。标题排版完成后，控制器会先返回 `step=speech_activity` 的确定性命令；它只生成 `speech-activity.json` 审计，不生成成片。随后控制器返回 `step=teacher_sticker_layout` 的 Agent 任务，按本条视频的三张代表帧检查贴片位置和尺寸。人物偏左时只检查右侧，偏右时只检查左侧，居中时检查两侧。从原尺寸开始，再按 90%、80%、75%、70% 逐档检查，每档检查任务列出的可用位置。选最先通过的尺寸和位置，填写 `scalePercent`、`placementZone`、人脸净空和兼容字幕带，用 `rejectedScalePercents` 记录所有已排除的较大档。只有全部候选失败才关闭贴片，记录所有已检查的尺寸和原因，并保留独立核对过的字幕带。贴片全程固定。Hermes 按任务填写提案后依次 dry-run、apply、post-success。适用账号决定贴图素材，“四柱八字号”使用 `素材/菲一老师素材/贴片素材/` 中的菲一老师专属贴片。
 
 Hermes 工作流随后会直接整批渲染；不要插入样片人工闸门。旧的手工 `pipeline.render` 命令仍需样片验收，且也必须先有当前素材对应的无语音检测产物，不能用它绕过统一入口。
 
@@ -201,13 +201,15 @@ manifest 带 `isolatedTopics={version:1,enabled:true}` 的批次使用 `pipeline
 | 标题 | `title-task.md` | `title-proposals.json` |
 | 高光 | `highlight-task.md` | `highlight-proposals.json` |
 | 标题排版 | `title-layout-task.md` | `title-layout-proposals.json` |
-| 老师介绍贴片位置 | `teacher-sticker-task.md` | `teacher-sticker-proposals.json` |
+| 老师介绍贴片位置和尺寸 | `teacher-sticker-scale-task.md` | `teacher-sticker-proposals.json` |
 | 封面方案 | `cover-planning-task.md` | `cover-planning-proposals.json` |
 | 封面生产与视觉质检 | `cover-production-task.md` | `cover-production-state.json` |
 
 所有任务与提案都在 `jobs/<batch-id>/`。必须先 dry-run，再 apply。校验失败时不要自行放宽门槛。
 
-共享同一纠错词表的批次，按批次串行完成“首轮 prepare → 填提案 → dry-run → apply → 独立漏错复核 prepare → 填提案 → dry-run → apply”，再准备下一批的纠错任务。apply 新增未知词也会改变词表指纹，空纠正词不代表词表版本未变。已经准备的其他未完成任务必须归档旧任务与提案，重新运行相应 prepare，再对新保护词、原文和上下文逐项复查提案并重新 dry-run；禁止只替换指纹。不要并行推进两个会写同一词表的纠错环节。
+两遍纠错的 `applyCommand.background=true` 表示正式应用须用 Hermes `terminal` 后台运行。记录返回的 `session_id`，用 `process` 的 `poll` 或 `wait` 跟踪同一个进程。一次等待结束时若进程仍在运行，继续查原会话。实际退出码为 0 才执行 `postSuccessCommand`。如果控制器返回 `applyCommand.resume=true`，先确认原进程已退出，沿用现有任务和原提案，重新 dry-run 后继续 apply。实际命令失败按异常流程处理。
+
+两遍纠错都沿用现有飞书词表。按任务模板填写 `unknownTerms`。长句、人名、数字和一次性疑点留在批次报告。可复用的 2–6 字词单独提交 `term`、`suggestion`、`utteranceIndex` 和 `kind`。同一词对在两份独立素材中出现后才送飞书人工确认。普通待确认记录不保护原词，也不会使其他新版任务过期。生效规则变化时重新 prepare，复查提案并重新 dry-run。继续按批次串行执行会写同一词表的正式应用，旧断点按原提案恢复。
 
 ## 重复消息和断点
 

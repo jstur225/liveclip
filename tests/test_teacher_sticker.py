@@ -241,11 +241,12 @@ def test_prepare_and_apply_write_adaptive_static_layout(isolated_jobs, monkeypat
     assert len(task["items"]) == 2
     assert all(len(item["frameEvidence"]) == 3 for item in task["items"])
     assert len({item["evidenceFingerprint"] for item in task["items"]}) == 2
-    assert {candidate["placementZone"]
-            for candidate in task["items"][0]["candidatePlacements"]} == {
+    candidates = task["items"][0]["candidatePlacements"]
+    assert {candidate["placementZone"] for candidate in candidates
+            if candidate["scalePercent"] == 100} == {
         "left-middle", "right-middle"}
-    assert all(candidate["compatibleSubtitleBands"] == ["standard"]
-               for candidate in task["items"][0]["candidatePlacements"])
+    assert all("standard" in candidate["compatibleSubtitleBands"] for candidate in candidates)
+    assert list(dict.fromkeys(candidate["scalePercent"] for candidate in candidates)) == [100, 90, 80, 75, 70]
     proposals = read_json(directory / sticker.PROPOSALS_JSON)
     assert proposals["taskFingerprint"] == sticker._fingerprint(task)
     proposals["items"] = [
@@ -253,17 +254,30 @@ def test_prepare_and_apply_write_adaptive_static_layout(isolated_jobs, monkeypat
          "subjectPosition": "left", "confidence": "high",
          "faceBand": "middle", "faceClearance": "clear",
          "placementZone": "right-middle",
+         "scalePercent": 100,
          "subtitleBand": "standard", "subtitleFaceClearance": "clear",
          "reason": "人物持续位于左侧中部，贴片与脸部有明显空隙"},
         {"index": 2, "evidenceFingerprint": task["items"][1]["evidenceFingerprint"],
          "subjectPosition": "right", "confidence": "high",
          "faceBand": "upper", "faceClearance": "clear",
          "placementZone": "left-middle",
+         "scalePercent": 75, "rejectedScalePercents": [100, 90, 80],
          "subtitleBand": "standard", "subtitleFaceClearance": "clear",
          "reason": "人物持续位于右侧上部，贴片与脸部有明显空隙"},
     ]
     write_json(directory / sticker.PROPOSALS_JSON, proposals)
 
+    proposals["items"][1]["rejectedScalePercents"] = [100]
+    write_json(directory / sticker.PROPOSALS_JSON, proposals)
+    with pytest.raises(sticker.TeacherStickerError, match="先检查所有较大尺寸"):
+        sticker.apply_proposals(batch_id, dry_run=True)
+    proposals["items"][1]["rejectedScalePercents"] = [100, 90, 80]
+    proposals["items"][0]["subtitleBand"] = "high"
+    write_json(directory / sticker.PROPOSALS_JSON, proposals)
+    with pytest.raises(sticker.TeacherStickerError, match="有效组合"):
+        sticker.apply_proposals(batch_id, dry_run=True)
+    proposals["items"][0]["subtitleBand"] = "standard"
+    write_json(directory / sticker.PROPOSALS_JSON, proposals)
     dry_run = sticker.apply_proposals(batch_id, dry_run=True)
     assert dry_run["dryRun"] is True
     sticker.apply_proposals(batch_id)
@@ -277,6 +291,7 @@ def test_prepare_and_apply_write_adaptive_static_layout(isolated_jobs, monkeypat
         "positionChanges": 0}
     assert [item["anchor"] for item in payload["items"]] == [
         "right-middle", "left-middle"]
+    assert [item["width"] for item in payload["items"]] == [380, 292]
     assert all(item["placementMode"] == "per-clip-static"
                and item["positionChanges"] == 0 for item in payload["items"])
     assert sticker.artifact_is_current(batch_id)
@@ -318,10 +333,10 @@ def test_render_plan_receives_one_static_sticker_without_timeline():
     assert compiled[0]["subtitles"]["positionBand"] == "standard"
 
 
-def test_v8_proposal_requires_valid_face_band():
+def test_proposal_requires_valid_face_band():
     plan = [{"index": 1}]
     payload = {
-        "version": 8, "batchId": "b1",
+        "version": sticker.PROPOSAL_VERSION, "batchId": "b1",
         "renderLayoutPlanFingerprint": "fp1",
         "policyVersion": sticker.POLICY_VERSION,
         "items": [{
@@ -336,10 +351,10 @@ def test_v8_proposal_requires_valid_face_band():
             payload, plan, batch_id="b1", plan_fp="fp1")
 
 
-def test_v8_lower_face_requires_disabling_sticker():
+def test_lower_face_requires_disabling_sticker():
     plan = [{"index": 1}]
     payload = {
-        "version": 8, "batchId": "b1",
+        "version": sticker.PROPOSAL_VERSION, "batchId": "b1",
         "renderLayoutPlanFingerprint": "fp1",
         "policyVersion": sticker.POLICY_VERSION,
         "items": [{
@@ -371,7 +386,7 @@ def test_old_proposal_version_is_rejected_for_clearance_recheck():
 def test_proposal_cannot_reuse_another_videos_evidence_fingerprint():
     plan = [{"index": 1}]
     payload = {
-        "version": 8, "batchId": "b1",
+        "version": sticker.PROPOSAL_VERSION, "batchId": "b1",
         "renderLayoutPlanFingerprint": "fp1",
         "policyVersion": sticker.POLICY_VERSION,
         "taskFingerprint": "current-task",
@@ -386,13 +401,14 @@ def test_proposal_cannot_reuse_another_videos_evidence_fingerprint():
     with pytest.raises(sticker.TeacherStickerError, match="其他视频"):
         sticker._validate_proposals(
             payload, plan, batch_id="b1", plan_fp="fp1",
-            task_fingerprint="current-task", evidence_by_index={1: "b" * 64})
+            task_fingerprint="current-task",
+            task_items_by_index={1: {"evidenceFingerprint": "b" * 64}})
 
 
-def test_v8_requires_explicit_non_tangent_face_clearance():
+def test_proposal_requires_explicit_non_tangent_face_clearance():
     plan = [{"index": 1}]
     payload = {
-        "version": 8, "batchId": "b1",
+        "version": sticker.PROPOSAL_VERSION, "batchId": "b1",
         "renderLayoutPlanFingerprint": "fp1",
         "policyVersion": sticker.POLICY_VERSION,
         "items": [{
@@ -409,18 +425,31 @@ def test_v8_requires_explicit_non_tangent_face_clearance():
 
 def test_disabled_sticker_proposal_compiles_to_a_null_render_sticker():
     plan = [{"index": 1, "account": ["商学院商业号"]}]
-    decisions = sticker._validate_proposals({
-        "version": 8,
+    payload = {
+        "version": sticker.PROPOSAL_VERSION,
         "batchId": "b1", "renderLayoutPlanFingerprint": "fp1",
         "policyVersion": sticker.POLICY_VERSION,
         "items": [{"index": 1, "evidenceFingerprint": "a" * 64,
                    "subtitleBand": "high", "subtitleFaceClearance": "clear",
-                   "disabled": True}],
-    }, plan, batch_id="b1", plan_fp="fp1")
+                   "disabled": True, "reason": "所有候选均无法避开脸部"}],
+    }
+    with pytest.raises(sticker.TeacherStickerError, match="核对全部候选尺寸"):
+        sticker._validate_proposals(payload, plan, batch_id="b1", plan_fp="fp1")
+    scales = list(sticker.STICKER_SCALE_PERCENTS)
+    payload["items"][0]["rejectedScalePercents"] = scales
+    decisions = sticker._validate_proposals(payload, plan, batch_id="b1", plan_fp="fp1")
 
     assert decisions == [{"index": 1, "evidenceFingerprint": "a" * 64,
                           "subtitleBand": "high",
-                          "subtitleFaceClearance": "clear", "disabled": True}]
+                          "subtitleFaceClearance": "clear", "disabled": True,
+                          "rejectedScalePercents": scales, "reason": "所有候选均无法避开脸部"}]
+    payload["items"][0].pop("rejectedScalePercents")
+    payload["items"][0].pop("reason")
+    assert sticker._validate_proposals(
+        payload, plan, batch_id="b1", plan_fp="fp1", task_items_by_index={1: {
+            "evidenceFingerprint": "a" * 64, "disabledByPolicy": True,
+            "candidatePlacements": [],
+        }})[0]["disabled"] is True
     compiled = render.apply_teacher_sticker_layout(
         [{"index": 1, "title": "test"}],
         {1: {"placementMode": "disabled", "positionChanges": 0,

@@ -669,11 +669,12 @@ def next_action(batch_id: str) -> dict:
                     f"批次 {batch_id} 正在检测超过1秒的无语音停顿；此步骤不生成成片。")
                 return _set_action(
                     batch_id, orchestration, "detecting_pauses", action)
-            from .teacher_sticker import artifact_is_current as sticker_layout_is_current
+            from .teacher_sticker import (TASK_MD as STICKER_TASK_MD,
+                                          artifact_is_current as sticker_layout_is_current)
             if not sticker_layout_is_current(batch_id, manifest):
                 action = _agent(
                     batch_id, "planning_teacher_stickers", "teacher_sticker_layout",
-                    "pipeline.teacher_sticker", "teacher-sticker-task.md",
+                    "pipeline.teacher_sticker", STICKER_TASK_MD,
                     "teacher-sticker-proposals.json",
                     f"批次 {batch_id} 正在根据代表帧判断人物位置，并生成反侧固定贴片布局。")
                 return _set_action(
