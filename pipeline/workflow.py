@@ -298,9 +298,13 @@ def _result(action: str, batch_id: str, state: str, step: str,
     }
 
 
-def _command(batch_id: str, state: str, step: str, argv: list[str], reply: str = "") -> dict:
+def _command(batch_id: str, state: str, step: str, argv: list[str], reply: str = "", *,
+             background: bool = False) -> dict:
+    command = {"argv": argv, "display": shlex.join(argv)}
+    if background:
+        command["background"] = True
     return _result("command", batch_id, state, step, reply,
-                   command={"argv": argv, "display": shlex.join(argv)},
+                   command=command,
                    postSuccessCommand={"argv": [sys.executable, "-m", "pipeline.workflow",
                                                 "reconcile", "--job", batch_id, "--json"]})
 
@@ -683,7 +687,7 @@ def next_action(batch_id: str) -> dict:
             _save(batch_id, orchestration)
             action = _command(batch_id, "rendering", "render_full", [
                 sys.executable, "-m", "pipeline.render", "--job", batch_id,
-                "--workflow-full", "--run-id", orchestration["runId"]])
+                "--workflow-full", "--run-id", orchestration["runId"]], background=True)
             return action
         retest = orchestration.get("retest") or {}
         if (stage == "rendered" and retest.get("active")

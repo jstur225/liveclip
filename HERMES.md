@@ -172,7 +172,8 @@ manifest 带 `isolatedTopics={version:1,enabled:true}` 的批次使用 `pipeline
 
 新登记的 `humanTopicReview=true` 批次将AI通过项以“待选”推送，随后自动精查字幕，等待人工二审选题。新批次的全片二识和母片裁决在选题之前完成；选题后按需定点重识别。人工在表格中改成“选中／弃选”，发送原有“选题好了”后才冻结制作集合，再进入真人字幕终稿节点；不得自动把AI通过项改为选中。识别尚未结束时收到的选题完成信号会保存，识别及回写完成后自动继续，无需重复提醒。不要运行会改变已审核开头的旧高光任务。没有通过项时停止并给出报告；缺少新标记的历史独立批次仍沿用原自动冻结方式。正式运行环境为新登记批次启用，已有批次按各自契约运行。配置、上下文预算和验证见 `docs/ISOLATED_TOPIC_PIPELINE.md`。
 
-- `command`：按 `command.argv` 原样执行。退出码为 0 后运行 `postSuccessCommand`（如有），再调用 `next`。
+- `command`：按 `command.argv` 原样执行。带 `command.background=true` 时，启动一次 Hermes `terminal` 后台进程，保留 `session_id`，用 `process` 轮询同一个进程。等待窗口结束但进程仍在运行时继续查该会话。实际退出码为 0 后运行 `postSuccessCommand`（如有），再调用 `next`。
+- `render_full` 始终按后台命令执行。单次查询到期后继续查原 `session_id`。会话丢失或退出码未知时，先核对进程、成片凭证和飞书路径，再决定如何恢复。
 - `agent_task`：普通任务先运行 `prepareCommand`（任务文件不存在时），完整阅读 `taskFile`，只填写 `proposalFile`，再依次运行 `dryRunCommand`、`applyCommand` 和 `postSuccessCommand`。`taskKind=cover_planning` 也按此标准流程执行，并先完整读取动作中声明的 Skill 与参考文件。`taskKind=cover_production` 是生产特例：完整读取不可变任务和同一 Skill，使用 `runnerCommand` 生成或恢复图片，亲自查看每张成图，再用运行脚本的 `record-qa` 记录通过或带完整修改理由的重试。前两次视觉失败必须修改完整提示词后再生成；第 3 次仍只有视觉问题时记录警告并接受。文件损坏、比例错误、缺产物或哈希不一致属于技术失败，不能强制接受。全部记录完成后运行 `finalizeCommand` 和 `postSuccessCommand`，再调用 `next`。
 - `wait_human`：如有 `syncCommand` 先执行一次，再停止循环，按 `waitingFor` 等待老师、真人剪辑或总控的新群命令。
 - `complete`：发送 `replyText`，关闭本批次主动执行，但保留全部产物。

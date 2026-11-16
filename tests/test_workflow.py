@@ -467,6 +467,7 @@ def test_layout_ready_detects_no_speech_before_hermes_render(
     assert rendering["action"] == "command"
     assert rendering["state"] == "rendering"
     assert rendering["step"] == "render_full"
+    assert rendering["command"]["background"] is True
 
 
 def test_subtitle_readback_runs_speech_detection_first(isolated_jobs, monkeypatch):
