@@ -1,4 +1,5 @@
 import copy
+import hashlib
 import sys
 from concurrent.futures import ThreadPoolExecutor
 
@@ -14,6 +15,7 @@ def production(tmp_path, monkeypatch):
     monkeypatch.setattr(job, "JOBS_DIR", tmp_path / "jobs")
     monkeypatch.setattr(job, "SOURCE_MANIFEST", tmp_path / "sources.json")
     monkeypatch.setattr(config, "feishu_configured", lambda: True)
+    monkeypatch.setattr(config, "AUTO_COVER_PIPELINE_ENABLED", True)
     monkeypatch.setattr(workflow, "feishu_configured", lambda: True)
     source = tmp_path / "source.mp4"
     source.write_bytes(b"immutable test media")
@@ -60,8 +62,15 @@ def production(tmp_path, monkeypatch):
             for field, value in item["fields"].items():
                 row[{"制作进度": "productionProgress", "进度说明": "progressNote",
                      "成片路径": "renderedPath"}[field]] = value
+    def upload(record_id, image_path, *, batch_id=None):
+        assert batch_id == batch
+        row = next(row for row in rows if row["recordId"] == record_id)
+        token = f"new-{record_id}"
+        row["cover"] = [{"file_token": token}]
+        return token
     monkeypatch.setattr(feishu_sync, "fetch_remote_rows", fetch)
     monkeypatch.setattr(feishu_sync, "batch_update_record_fields", update)
+    monkeypatch.setattr(feishu_sync, "upload_cover_for_record", upload)
     monkeypatch.setattr(feishu_sync, "cmd_mirror", lambda *a: None)
     return batch, directory, rows, writes, reads
 
@@ -70,11 +79,24 @@ def prepare(batch, records, request):
     return render_tasks.prepare(batch, records, request, subtitles_approved=True)
 
 
-def complete(child):
-    # Simulate the renderer's successful, verified path-writeback checkpoint.
-    # Render media decoding has its own integration tests; this tests scheduling.
+def render_finished(child):
     job.update_manifest(child, stage="rendered")
     return workflow.next_action(child)
+
+
+def covers_finished(child, rows):
+    directory = job.job_dir(child)
+    items = []
+    for row in rows:
+        cover = directory / f"test-cover-{row['index']}.jpg"
+        cover.write_bytes(b"verified cover fixture")
+        items.append({"index": row["index"], "recordId": row["recordId"],
+                      "uploadPath": cover.name, "uploadSha256": hashlib.sha256(cover.read_bytes()).hexdigest()})
+    write_json(directory / "cover-production-complete.json", {
+        "batchId": child, "provider": "xingzuo-cover", "contractVersion": 1, "items": items,
+    })
+    job.update_manifest(child, stage="cover_generated")
+    return workflow.writeback(child)
 
 
 def test_partial_groups_then_another_group_then_rerender_preserve_history(production):
@@ -87,8 +109,10 @@ def test_partial_groups_then_another_group_then_rerender_preserve_history(produc
     old = job.job_dir(a) / "out" / "old.mp4"
     old.parent.mkdir()
     old.write_bytes(b"first-version")
-    complete(a)
-    complete(b)
+    assert render_finished(a)["step"] == "cover_planning"
+    assert covers_finished(a, rows[:2])["action"] == "complete"
+    assert render_finished(b)["step"] == "cover_planning"
+    assert covers_finished(b, rows[2:])["action"] == "complete"
     c = prepare(batch, ["r1", "r3"], "rerender-group")["batchId"]
     assert len({a, b, c}) == 3
     assert old.read_bytes() == b"first-version"
@@ -123,12 +147,53 @@ def test_request_idempotency_and_record_scope_are_checked_before_parent_stage(pr
     assert prepare(batch, ["r1", "r2"], "req")["batchId"] == a
     with pytest.raises(render_tasks.ProductionConflict, match="不能改变"):
         prepare(batch, ["r3"], "req")
-    complete(a)
+    assert render_finished(a)["step"] == "cover_planning"
+    assert covers_finished(a, rows[:2])["action"] == "complete"
     orch = job.read_manifest(batch)["orchestration"]
     orch.update(state="paused")
     job.update_manifest(batch, orchestration=orch)
     assert prepare(batch, ["r1", "r2"], "req")["action"] == "complete"
     assert writes and not list(directory.glob("retests/*"))
+
+
+def test_mixed_render_only_replaces_covers_for_eligible_records(production):
+    batch, directory, rows, writes, reads = production
+    rows[1]["renderedPath"] = rows[2]["renderedPath"] = "old.mp4"
+    child = prepare(batch, ["r1", "r2", "r3"], "mixed")["batchId"]
+    # The latest remote cover is authoritative even if it was added after preparation.
+    rows[2]["cover"] = [{"file_token": "old-r3"}]
+    for row in rows:
+        row["renderedPath"] = "new.mp4"
+    assert render_finished(child)["step"] == "cover_planning"
+    retest = job.read_manifest(child)["orchestration"]["retest"]
+    assert retest["coverRecordIds"] == ["r1", "r3"]
+    assert retest["active"] is True
+
+    assert covers_finished(child, [rows[0], rows[2]])["action"] == "complete"
+    assert rows[0]["cover"] == [{"file_token": "new-r1"}]
+    assert not rows[1].get("cover")
+    assert rows[2]["cover"] == [{"file_token": "new-r3"}]
+    assert {row["productionProgress"] for row in rows} == {"已完成"}
+    assert all(call == {"record_key": batch} for call in reads)
+    assert job.read_manifest(child)["orchestration"]["retest"]["active"] is False
+
+    rows[2]["cover"] = [{"file_token": "later-version"}]
+    assert workflow.writeback(child)["action"] == "complete"
+    assert rows[2]["cover"] == [{"file_token": "later-version"}]
+    writes.clear()
+    workflow.reconcile(child)
+    assert writes == []
+
+
+def test_explicit_rerender_with_missing_old_path_skips_empty_cover(production):
+    batch, _, rows, _, _ = production
+    child = workflow.prepare_record_retest(batch, "r1", "rerender", subtitles_approved=True)["batchId"]
+    assert rows[0]["renderedPath"] == ""
+    rows[0]["renderedPath"] = "new.mp4"
+    assert render_finished(child)["step"] == "video_retest_complete"
+    retest = job.read_manifest(child)["orchestration"]["retest"]
+    assert retest["coverRecordIds"] == []
+    assert retest["active"] is False
 
 
 def test_scoped_signals_make_new_requests_even_after_batch_signals_were_consumed(production):

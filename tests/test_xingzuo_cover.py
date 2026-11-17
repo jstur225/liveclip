@@ -162,9 +162,18 @@ def test_layout_rotation_refuses_a_live_concurrent_lock(tmp_path, monkeypatch):
         }])
 
 
-@pytest.mark.parametrize("layout", ["大字压顶", "四角大字"])
-def test_planning_apply_and_technical_finalize_contract(tmp_path, monkeypatch, layout):
+@pytest.mark.parametrize("layout,scoped", [("大字压顶", False), ("四角大字", False), ("大字压顶", True)])
+def test_planning_apply_and_technical_finalize_contract(tmp_path, monkeypatch, layout, scoped):
     batch_id, directory = _rendered_job(tmp_path, monkeypatch)
+    if scoped:
+        manifest = job_state.read_manifest(batch_id)
+        orchestration = manifest["orchestration"]
+        orchestration["retest"] = {"active": True, "coverRecordIds": ["rec-1"]}
+        job_state.update_manifest(batch_id, orchestration=orchestration)
+        approved_path = directory / "subtitle-approved-plan.json"
+        approved = read_json(approved_path)
+        approved.append({**approved[0], "index": 2, "recordId": "rec-to-skip"})
+        write_json(approved_path, approved)
     skill = _fake_skill(tmp_path)
     source_photo, source_hash = _fake_catalog(tmp_path / "project")
     monkeypatch.setattr(config, "ROOT", tmp_path / "project")
@@ -186,7 +195,7 @@ def test_planning_apply_and_technical_finalize_contract(tmp_path, monkeypatch, l
         })
     task = cover.prepare_task(batch_id)
     assert task["provider"] == "xingzuo-cover"
-    assert task["items"][0]["recordId"] == "rec-1"
+    assert [item["recordId"] for item in task["items"]] == ["rec-1"]
     assert task["items"][0]["layoutReservation"]["layout"] == layout
     assert task["catalog"]["assetIds"] == ["TEACHER-01"]
     assert task["catalog"]["assets"][0]["moods"] == ["通用"]

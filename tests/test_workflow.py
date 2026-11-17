@@ -518,7 +518,9 @@ def test_retest_alias_requires_new_approved_request_without_archiving_parent(iso
     monkeypatch.setattr(render_tasks, "prepare", prepare)
     result = workflow.prepare_record_retest(batch_id, "rec-one", "request-two", subtitles_approved=True)
     assert result["batchId"] == "isolated-child"
-    assert calls == [(batch_id, ["rec-one"], "request-two", {"subtitles_approved": True, "dry_run": False})]
+    assert calls == [(batch_id, ["rec-one"], "request-two", {
+        "subtitles_approved": True, "dry_run": False, "rerender": True,
+    })]
     assert old.read_bytes() == b"old-video"
     assert (directory / "manifest.json").read_bytes() == before
 

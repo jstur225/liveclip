@@ -24,7 +24,7 @@ from pathlib import Path
 
 from . import config
 from .config import ROOT, ensure_utf8_stdout, feishu_configured
-from .core.job import (JobStateError, advance_stage, create_job, job_dir,
+from .core.job import (JobStateError, create_job, job_dir,
                        read_manifest, update_manifest)
 from .core.utils import read_json, write_json
 from .render_tasks import is_task, ProductionConflict
@@ -106,6 +106,45 @@ def _feishu_record_batch_id(batch_id: str, orchestration: dict) -> str:
     if retest.get("sourceBatchId"):
         return str(retest["sourceBatchId"])
     return batch_id
+
+
+def _retest_rows(manifest: dict, retest: dict) -> list[dict]:
+    from .render_tasks import binding_for, fetch_rows
+    binding = binding_for(manifest) or {
+        "sourceBatchId": _feishu_record_batch_id(manifest["batchId"], {"retest": retest}),
+        "recordIds": retest["recordIds"],
+    }
+    return fetch_rows(binding)
+
+
+def _retest_cover_record_ids(manifest: dict, retest: dict) -> list[str]:
+    from .render_tasks import binding_for
+    binding = binding_for(manifest)
+    previous_paths = binding.get("previousPaths", {})
+    eligible = []
+    for row in _retest_rows(manifest, retest):
+        record_id = row["recordId"]
+        first = retest.get("firstProduction", False)
+        if record_id in previous_paths:
+            first = not binding.get("rerender") and not previous_paths[record_id]
+        if first or row.get("cover"):
+            eligible.append(record_id)
+    return eligible
+
+
+def _finish_retest(batch_id: str, orchestration: dict, note: str, **artifacts) -> None:
+    retest = orchestration["retest"]
+    retest.update(active=False, completedAt=_now(), completionNote=note)
+    orchestration["state"] = "completed"
+    audit_path = job_dir(batch_id) / "active-retest.json"
+    if audit_path.exists():
+        audit = read_json(audit_path)
+        audit.update(completedAt=retest["completedAt"], completed=True)
+        if "coverRecordIds" in retest:
+            audit["coverRecordIds"] = retest["coverRecordIds"]
+        write_json(audit_path, audit)
+    _save(batch_id, orchestration, stage="completed", status="ok", error=None,
+          artifacts={"videoRetestCompletedAt": retest["completedAt"], **artifacts})
 
 
 def _record_event(orchestration: dict, event: str, event_id: str,
@@ -690,41 +729,34 @@ def next_action(batch_id: str) -> dict:
                 "--workflow-full", "--run-id", orchestration["runId"]], background=True)
             return action
         retest = orchestration.get("retest") or {}
-        if (stage == "rendered" and retest.get("active")
-                and retest.get("mode") == "video_only"):
+        if stage == "rendered" and retest.get("active"):
             indexes = [int(value) for value in retest.get("indexes") or []]
             if not indexes:
                 raise WorkflowError("单条重测缺少锁定序号")
-            first_production = bool(retest.get("firstProduction"))
-            note = ("制作任务视频完成，本次未生成封面" if manifest.get("renderTask") else
-                    "单条视频完成，未制作封面" if first_production
-                    else "单条成片重测完成，沿用原封面")
-            if is_task(manifest) and feishu_configured():
-                from .render_tasks import sync_progress
-                sync_progress(batch_id, "已完成", note)
-            elif feishu_configured():
-                from .feishu_sync import update_production_progress
-                update_production_progress(
-                    _feishu_record_batch_id(batch_id, orchestration),
-                    "已完成", note, indexes)
-            retest["active"] = False
-            retest["completedAt"] = _now()
-            orchestration["retest"] = retest
-            orchestration["state"] = "completed"
-            update_manifest(batch_id, stage="completed", status="ok", error=None,
-                            artifacts={"videoRetestCompletedAt": retest["completedAt"]},
-                            orchestration=orchestration)
-            audit_path = directory / "active-retest.json"
-            if audit_path.exists():
-                audit = read_json(audit_path)
-                audit.update({"completedAt": retest["completedAt"], "completed": True})
-                write_json(audit_path, audit)
-            return _result(
-                "complete", batch_id, "completed", "video_retest_complete",
-                (f"制作任务 {batch_id} 的 D{'、D'.join(map(str, indexes))} 已完成并回写路径；本次未生成封面。"
-                 if first_production or manifest.get("renderTask") else
-                 f"批次 {batch_id} 的 D{indexes[0]} 单条成片重测已完成并回写路径；原封面保持不变。"),
-                indexes=indexes, feishuUrl=_feishu_url(batch_id))
+            if "coverRecordIds" not in retest and retest.get("recordIds"):
+                if feishu_configured():
+                    from .xingzuo_cover import POLICY
+                    retest["coverRecordIds"] = _retest_cover_record_ids(manifest, retest)
+                    if retest["coverRecordIds"]:
+                        manifest["coverPipeline"] = dict(POLICY)
+                        _save(batch_id, orchestration, cover_pipeline=manifest["coverPipeline"])
+                    else:
+                        _save(batch_id, orchestration)
+                elif is_task(manifest) or retest.get("sourceBatchId"):
+                    raise WorkflowError("制作任务需要回读飞书封面字段，当前缺少飞书配置")
+            if not retest.get("coverRecordIds"):
+                note = "成片路径已回写，本次未生成封面"
+                if is_task(manifest) and feishu_configured():
+                    from .render_tasks import sync_progress
+                    sync_progress(batch_id, "已完成", note)
+                elif feishu_configured():
+                    from .feishu_sync import update_production_progress
+                    update_production_progress(_feishu_record_batch_id(batch_id, orchestration),
+                                               "已完成", note, indexes)
+                _finish_retest(batch_id, orchestration, note)
+                return _result("complete", batch_id, "completed", "video_retest_complete",
+                               f"制作任务 {batch_id} 已完成。{note}。",
+                               indexes=indexes, feishuUrl=_feishu_url(batch_id))
         cover_policy = manifest.get("coverPipeline") or {}
         new_cover_enabled = (
             config.AUTO_COVER_PIPELINE_ENABLED
@@ -800,8 +832,10 @@ def next_action(batch_id: str) -> dict:
         if stage == "completed":
             orchestration["state"] = "completed"
             _save(batch_id, orchestration)
+            note = (retest.get("completionNote") or "成片路径已回写，本次未生成封面"
+                    if retest else "成片、封面和飞书结果均已回写")
             return _result("complete", batch_id, "completed", "complete",
-                           f"批次 {batch_id} 已完成：成片、封面和飞书结果均已回写。",
+                           f"批次 {batch_id} 已完成：{note}。",
                            feishuUrl=_feishu_url(batch_id))
         raise WorkflowError(f"无法识别 stage={stage} 的下一步")
 
@@ -1153,7 +1187,7 @@ def prepare_record_retest(batch_id: str, record_id: str, request_id: str = "", *
     """Compatibility name; rerenders use a new isolated, approved request."""
     from .render_tasks import prepare
     return prepare(batch_id, [record_id], request_id,
-                   subtitles_approved=subtitles_approved, dry_run=dry_run)
+                   subtitles_approved=subtitles_approved, dry_run=dry_run, rerender=True)
 
 
 def prepare_fresh_record_retest(batch_id: str, source_batch_id: str,
@@ -1306,7 +1340,6 @@ def prepare_fresh_record_retest(batch_id: str, source_batch_id: str,
             "retest": {
                 "id": retest_id,
                 "active": True,
-                "mode": "video_only",
                 "sourceBatchId": source_batch_id,
                 "recordIds": [record_id],
                 "indexes": [index],
@@ -1322,7 +1355,6 @@ def prepare_fresh_record_retest(batch_id: str, source_batch_id: str,
             "batchId": batch_id,
             "sourceBatchId": source_batch_id,
             "retestId": retest_id,
-            "mode": "video_only",
             "recordId": record_id,
             "index": index,
             "preparedAt": orchestration["retest"]["preparedAt"],
@@ -1456,10 +1488,28 @@ def resolve_incident(batch_id: str, incident_id: str, resolution: str) -> dict:
 
 
 def writeback(batch_id: str) -> dict:
+    with workflow_lock(batch_id):
+        return _writeback(batch_id)
+
+
+def _writeback(batch_id: str) -> dict:
     if not config.AUTO_COVER_PIPELINE_ENABLED:
         raise WorkflowError("自动封面流水线当前暂停，拒绝执行飞书封面回写")
     if not feishu_configured():
         raise WorkflowError("结果回写需要配置飞书选题表凭据")
+    manifest = read_manifest(batch_id)
+    orchestration = _orchestration(manifest)
+    if orchestration["state"] in {"paused", "archived", "needs_codex"}:
+        raise WorkflowError("制作任务已停止，禁止写入封面")
+    if manifest.get("stage") not in {"cover_generated", "completed"}:
+        raise WorkflowError("封面通过终稿校验后才可回写飞书")
+    retest = orchestration.get("retest") or {}
+    source_batch = _feishu_record_batch_id(batch_id, orchestration)
+    if retest and manifest.get("stage") == "completed":
+        note = retest.get("completionNote") or "成片路径已回写"
+        return _result("complete", batch_id, "completed", "result_writeback",
+                       f"批次 {batch_id} 已完成：{note}。", feishuUrl=_feishu_url(source_batch))
+    cover_record_ids = retest.get("coverRecordIds")
     directory = job_dir(batch_id)
     report = read_json(directory / "cover-production-complete.json")
     if (report.get("batchId") != batch_id
@@ -1469,7 +1519,19 @@ def writeback(batch_id: str) -> dict:
         raise WorkflowError("封面完成报告与当前批次或 xingzuo-cover v1 契约不匹配")
     from .feishu_sync import (fetch_remote_rows, update_production_progress,
                               update_record_cover, upload_cover_for_record)
-    rows = {int(row["index"]): row for row in fetch_remote_rows(batch_id)}
+    if cover_record_ids is not None:
+        report_ids = [item.get("recordId") for item in report["items"]]
+        if len(report_ids) != len(cover_record_ids) or set(report_ids) != set(cover_record_ids):
+            raise WorkflowError("封面完成报告与锁定的制作记录不匹配")
+        if is_task(manifest):
+            from .render_tasks import verify
+            verify(batch_id)
+
+    def fetch_rows():
+        return (_retest_rows(manifest, retest) if cover_record_ids is not None
+                else fetch_remote_rows(source_batch))
+
+    rows = {int(row["index"]): row for row in fetch_rows()}
     audit_path = directory / "result-writeback-audit.json"
     audit = read_json(audit_path) if audit_path.exists() else {
         "batchId": batch_id, "covers": {}, "completed": False,
@@ -1491,7 +1553,7 @@ def writeback(batch_id: str) -> dict:
             continue
         if existing_token:
             if "batch_id" in inspect.signature(update_record_cover).parameters:
-                update_record_cover(row["recordId"], existing_token, batch_id=batch_id)
+                update_record_cover(row["recordId"], existing_token, batch_id=source_batch)
             else:
                 update_record_cover(row["recordId"], existing_token)
         else:
@@ -1510,15 +1572,20 @@ def writeback(batch_id: str) -> dict:
                 raise WorkflowError(f"D{index} 待上传 JPG 哈希与完成报告不一致")
             if "batch_id" in inspect.signature(upload_cover_for_record).parameters:
                 uploaded_tokens[index] = upload_cover_for_record(
-                    row["recordId"], str(upload_path), batch_id=batch_id)
+                    row["recordId"], str(upload_path), batch_id=source_batch)
             else:
                 uploaded_tokens[index] = upload_cover_for_record(
                     row["recordId"], str(upload_path))
             audit["covers"] = {str(key): value for key, value in uploaded_tokens.items()}
             write_json(audit_path, audit)
-    after_upload = {int(row["index"]): row for row in fetch_remote_rows(batch_id)}
-    for index, token in uploaded_tokens.items():
-        attachments = after_upload.get(index, {}).get("cover") or []
+    after_upload = {int(row["index"]): row for row in fetch_rows()}
+    for item in report["items"]:
+        index = int(item["index"])
+        token = uploaded_tokens[index]
+        row = after_upload.get(index, {})
+        if row.get("recordId") != rows[index]["recordId"]:
+            raise WorkflowError(f"D{index} 封面写后记录不一致")
+        attachments = row.get("cover") or []
         if not any(isinstance(item, dict) and item.get("file_token") == token
                    for item in attachments):
             raise WorkflowError(f"D{index} 封面写后回读不一致")
@@ -1526,23 +1593,28 @@ def writeback(batch_id: str) -> dict:
     warning_count = sum(
         item.get("visualQaDecision") == "accepted_after_max_attempts"
         for item in report.get("items") or [])
-    note = "成片、封面和路径均已回写"
+    note = (f"成片路径已回写，已更新 {len(selected)} 条封面" if retest
+            else "成片、封面和路径均已回写")
     if warning_count:
         note += f"；{warning_count} 张封面在第3次自动质检后带视觉告警发布"
-    update_production_progress(batch_id, "已完成", note, selected)
+    if is_task(manifest):
+        from .render_tasks import sync_progress
+        sync_progress(batch_id, "已完成", note)
+    else:
+        update_production_progress(source_batch, "已完成", note, selected)
     audit["completed"] = True
     audit["completedAt"] = _now()
     write_json(audit_path, audit)
-    manifest = read_manifest(batch_id)
-    if manifest.get("stage") == "cover_generated":
-        advance_stage(batch_id, "completed", artifacts={
-            "resultWritebackAt": _now(), "resultWritebackAudit": audit_path.name})
-    orchestration = _orchestration(read_manifest(batch_id))
-    orchestration["state"] = "completed"
-    _save(batch_id, orchestration)
+    artifacts = {"resultWritebackAt": _now(), "resultWritebackAudit": audit_path.name}
+    if retest.get("active"):
+        _finish_retest(batch_id, orchestration, note, **artifacts)
+    elif manifest.get("stage") == "cover_generated":
+        orchestration["state"] = "completed"
+        _save(batch_id, orchestration, stage="completed", status="ok", error=None,
+              artifacts=artifacts)
     return _result("complete", batch_id, "completed", "result_writeback",
-                   f"批次 {batch_id} 已完成：{len(selected)} 条成片、封面和路径均已回写。",
-                   feishuUrl=_feishu_url(batch_id))
+                   f"批次 {batch_id} 已完成：{note}。",
+                   feishuUrl=_feishu_url(source_batch))
 
 
 def reconcile(batch_id: str) -> dict:
@@ -1552,6 +1624,9 @@ def reconcile(batch_id: str) -> dict:
     if (job_dir(batch_id) / ".reselect-pending.json").exists():
         return _result("wait_human", batch_id, orchestration["state"], "reselect_pending",
                        "先按 next 恢复中断的重选切换；未同步旧轮进度。", waitingFor="running_process")
+    retest = orchestration.get("retest") or {}
+    if orchestration["state"] == "completed" and retest.get("completionNote"):
+        return _result("complete", batch_id, "completed", "reconcile", retest["completionNote"])
     status_only = orchestration["state"] in {"archived", "pending_review"} or (
         orchestration["state"] == "completed" and manifest.get("closure"))
     if not status_only and manifest.get("stage", "created") != "created":
@@ -1816,6 +1891,7 @@ def main() -> int:
     production.add_argument("--record-id", action="append", required=True)
     production.add_argument("--request-id", required=True)
     production.add_argument("--subtitles-approved", action="store_true")
+    production.add_argument("--rerender", action="store_true", help="明确将本次记录全部按重渲染处理")
     production.add_argument("--dry-run", action="store_true")
     production.add_argument("--json", action="store_true")
     cancelled = sub.add_parser("cancel-render", help="取消一个制作子任务并释放记录占用，保留历史产物")
@@ -1867,7 +1943,8 @@ def main() -> int:
         elif args.command == "prepare-render":
             from .render_tasks import prepare
             result = prepare(args.job, args.record_id, args.request_id,
-                             subtitles_approved=args.subtitles_approved, dry_run=args.dry_run)
+                             subtitles_approved=args.subtitles_approved, dry_run=args.dry_run,
+                             rerender=args.rerender)
         elif args.command == "cancel-render":
             from .render_tasks import cancel
             result = cancel(args.job, args.reason)

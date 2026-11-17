@@ -104,7 +104,8 @@ def fetch_rows(binding):
     return _targets(fetch_remote_rows(binding["sourceBatchId"], **kwargs), record_ids(binding))
 
 
-def prepare(batch_id, wanted, request_id, *, subtitles_approved=False, dry_run=False):
+def prepare(batch_id, wanted, request_id, *, subtitles_approved=False, dry_run=False,
+            rerender=False):
     from .config import feishu_configured
     from .feishu_sync import fetch_remote_rows
     from .subtitle_reader import compile_approved_plan, readback_fingerprint, SubtitleReadbackError
@@ -132,6 +133,8 @@ def prepare(batch_id, wanted, request_id, *, subtitles_approved=False, dry_run=F
             binding = child["renderTask"]
             if binding["requestId"] != request_id or record_ids(binding) != wanted:
                 raise ProductionConflict("同一 request-id 不能改变制作记录集合")
+            if "rerender" in binding and binding["rerender"] != rerender:
+                raise ProductionConflict("同一 request-id 不能改变重渲染方式")
             return prepared_result(child, reused=True, dry_run=dry_run)
         orch = _orchestration(parent)
         if (parent.get("stage") not in {"awaiting_selection", "selected", "subtitle_approved",
@@ -175,8 +178,8 @@ def prepare(batch_id, wanted, request_id, *, subtitles_approved=False, dry_run=F
         binding = {"scopeVersion": 2, "sourceBatchId": batch_id, "sourceRoundKey": round_key,
                    "recordIds": wanted, "indexes": indexes, "requestId": request_id,
                    "subtitlesApproved": True, "readbackFingerprint": fingerprint,
-                   "preparedAt": _now(),
-                   "previousPaths": {r["recordId"]: r.get("renderedPath") or "" for r in rows}}
+                   "preparedAt": _now(), "rerender": rerender,
+                   "previousPaths": {r["recordId"]: r.get("renderedPath") or "" for r in after}}
         if len(wanted) == 1:
             binding.update(recordId=wanted[0], index=indexes[0])
         child = {"batchId": child_id, "sourcePath": str(source), "stage": "awaiting_selection",
@@ -190,8 +193,8 @@ def prepare(batch_id, wanted, request_id, *, subtitles_approved=False, dry_run=F
         child_orch = _orchestration(child)
         child_orch.update(state="validating_subtitles", selectedIndexes=indexes,
                           sourceFingerprint=expected,
-                          retest={"id": f"render-{key}", "active": True, "mode": "video_only",
-                                  "firstProduction": not any(binding["previousPaths"].values()),
+                          retest={"id": f"render-{key}", "active": True,
+                                  "firstProduction": not rerender and not any(binding["previousPaths"].values()),
                                   "sourceBatchId": batch_id, "recordIds": wanted, "indexes": indexes})
         child_orch["acceptedSignals"] = {
             signal: {"eventId": request_id, "at": _now(), "renderTask": True}
@@ -208,7 +211,7 @@ def prepare(batch_id, wanted, request_id, *, subtitles_approved=False, dry_run=F
                     name: hashlib.sha256((target / name).read_bytes()).hexdigest()
                     for name in (*names, "semantic-plan.json")}
                 write_json(target / "feishu-rows.json", {"rows": rows})
-                write_json(target / "active-retest.json", {**binding, "mode": "video_only"})
+                write_json(target / "active-retest.json", binding)
                 write_json(target / "manifest.json", child)
                 target.rename(job_dir(child_id))
         return prepared_result(child, dry_run=dry_run)

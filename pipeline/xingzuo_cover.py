@@ -240,7 +240,7 @@ def reserve_layouts(batch_id: str, items: list[dict]) -> dict[int, dict]:
     return result
 
 
-def _approved_items(batch_id: str) -> tuple[Path, list[dict]]:
+def _approved_items(batch_id: str, manifest: dict) -> tuple[Path, list[dict]]:
     directory = job_dir(batch_id)
     path = directory / "subtitle-approved-plan.json"
     if not path.is_file():
@@ -248,6 +248,12 @@ def _approved_items(batch_id: str) -> tuple[Path, list[dict]]:
     items = read_json(path)
     if not isinstance(items, list) or not items:
         raise XingzuoCoverError("字幕批准计划必须是非空数组")
+    record_ids = ((manifest.get("orchestration") or {}).get("retest") or {}).get("coverRecordIds")
+    if record_ids is not None:
+        wanted = set(record_ids)
+        items = [item for item in items if item.get("recordId") in wanted]
+        if not wanted or len(items) != len(wanted) or {item["recordId"] for item in items} != wanted:
+            raise XingzuoCoverError("封面制作记录与字幕批准计划不匹配")
     return directory, items
 
 
@@ -334,10 +340,14 @@ def prepare_task(batch_id: str) -> dict:
             f"封面规划要求 rendered，当前为 {manifest.get('stage')}")
     if not _cover_policy(manifest):
         raise XingzuoCoverError("该批次未启用 xingzuo-cover v1")
-    directory, approved = _approved_items(batch_id)
+    directory, approved = _approved_items(batch_id, manifest)
     publish_lexicon = load_publish_lexicon()
     skill = skill_snapshot()
-    catalog_path, catalog, catalog_by_id = _catalog(_catalog_path(manifest))
+    retest = (manifest.get("orchestration") or {}).get("retest") or {}
+    source_batch = retest.get("sourceBatchId")
+    from .render_tasks import is_task
+    profile_manifest = read_manifest(source_batch) if source_batch and not is_task(manifest) else manifest
+    catalog_path, catalog, catalog_by_id = _catalog(_catalog_path(profile_manifest))
     approved_assets = [item for item in catalog["assets"]
                        if _approved_reference_asset(item)]
     task_items = []
@@ -756,7 +766,7 @@ def finalize(batch_id: str) -> dict:
     states = {int(item["index"]): item for item in state.get("items") or []}
     if set(states) != set(expected):
         raise XingzuoCoverError("封面生产状态未完整覆盖任务")
-    approved = read_json(directory / "subtitle-approved-plan.json")
+    _, approved = _approved_items(batch_id, manifest)
     selected_records = {
         int(item["index"]): str(item.get("recordId") or "") for item in approved
     }

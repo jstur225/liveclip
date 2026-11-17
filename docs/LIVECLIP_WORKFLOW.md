@@ -75,7 +75,7 @@ Hermes 循环调用：
 | `command` | 执行确定性命令 | 运行 `postSuccessCommand`，再调用 `next` |
 | `agent_task` | Agent 阅读任务并填写提案 | prepare → 填提案 → dry-run → apply → reconcile → next |
 | `wait_human` | 到达人工等待节点 | 停止，等待指定群命令 |
-| `complete` | 成片、封面和飞书回写全部完成 | 回复群，结束主动执行 |
+| `complete` | 成片及本次需要的封面均已回写 | 按 `replyText` 回复群，结束主动执行 |
 | `incident` | 非预期异常 | 停止，诊断包交 Codex |
 
 JSON 必须包含 `schemaVersion`、`action`、`batchId`、`state`、`step` 和 `replyText`。命令使用 `argv` 数组传递，调用方不得拼接未经转义的 shell 字符串。
@@ -214,7 +214,7 @@ JSON 必须包含 `schemaVersion`、`action`、`batchId`、`state`、`step` 和 
 
 字幕固定单行、最多 13 字、85px；超量按标点、词边界、停顿和逐字时间拆分，禁止换行或缩字号。源素材无语音停顿以 `speech-activity.json` 的 FSMN-VAD 审计为准；人工删除后的最终时间线另做接缝复检。两者均采用严格大于 1 秒、完整删除、保留 0ms 的契约，且不得自动删除任何检测到的人声。缺任何选中项成片，阶段不得推进。
 
-当前 `AUTO_COVER_PIPELINE_ENABLED=true`，自动封面总入口已启用。带有 `coverPipeline={provider: xingzuo-cover, contractVersion: 1, enabled: true}` 的批次到达 `rendered` 后自动进入封面方案与生产，`cover_generated` 后自动执行 writeback。没有有效封面契约的历史批次仍返回 `wait_human: controller` 和 `step=cover_pipeline_paused`，不会被迁移或补跑；已经 `completed` 的旧批次不受影响。单条成片重测仍按既有 video-only 逻辑结束并沿用原封面。
+当前 `AUTO_COVER_PIPELINE_ENABLED=true`，自动封面总入口已启用。主流程带有 `coverPipeline={provider: xingzuo-cover, contractVersion: 1, enabled: true}` 的批次到达 `rendered` 后自动进入封面方案与生产，`cover_generated` 后自动执行 writeback。主流程没有有效封面契约的历史批次仍返回 `wait_human: controller` 和 `step=cover_pipeline_paused`，已经 `completed` 的旧批次不会自动补跑。独立制作和单条重测在成片路径回写后按记录决定封面范围，符合条件的记录接入同一套封面流程。
 
 ## 7. 自动封面方案、生成与质检
 
@@ -295,7 +295,9 @@ writeback 只上传完成报告中的 JPG `uploadPath`，写后回读飞书附�
 .\liveclip.ps1 cancel-render --job <制作子任务> --reason <取消原因> --json
 ```
 
-取消保留文件和审计，将任务记为 archived 并释放记录占用，不修改飞书人工字段；编码中的旧进程在发布前被最新运行状态拦截。同一任务的并发渲染由独立执行锁拒绝。发布与回写在锁内核对任务状态、终稿前后指纹、准确record-id及来源轮次，失败不标记完成。完成只表示本次视频任务完成，说明必须写明本次未生成封面；不发起付费封面任务。
+取消保留文件和审计，将任务记为 archived 并释放记录占用，不修改飞书人工字段；编码中的旧进程在发布前被最新运行状态拦截。同一任务的并发渲染由独立执行锁拒绝。发布与回写在锁内核对任务状态、终稿前后指纹、准确 record-id 及来源轮次，失败不标记完成。
+
+普通独立任务用准备时每条记录的原成片路径判断是否首次制作。明确要求整组重渲染时使用 `prepare-render --rerender`，单条也可用 `prepare-retest`。成片路径回写后，首次制作自动生成封面；重渲染实时回读飞书「封面」，已有附件则生成新封面并替换，空字段跳过。封面记录集合在进入策划前保存，续跑沿用同一集合。封面写回使用来源轮次和准确 record-id，任务在需要的封面均上传并回读确认后完成。
 
 `prepare-single-render` 兼容单记录调用。`prepare-retest` 同样创建独立任务，现须传 `--request-id <指令编号> --subtitles-approved`，不再归档原批次全部机器产物或将原批次回退。已建立的旧版singleRender任务仍按原绑定校验续跑；可明确取消后创建新版制作任务。
 
