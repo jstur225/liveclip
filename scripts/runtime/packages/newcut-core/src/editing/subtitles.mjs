@@ -95,7 +95,8 @@ export function intersectSourceSpansWithTimeline(sourceSpans, timeline) {
 }
 
 export function distributeTextAcrossSourceSpans(text, sourceSpans) {
-  const characters = [...String(text || "").trim()];
+  const clean = String(text || "").trim();
+  const characters = [...clean];
   if (!characters.length) return [];
   let cursor = 0;
   const spans = (sourceSpans || [])
@@ -113,15 +114,20 @@ export function distributeTextAcrossSourceSpans(text, sourceSpans) {
     });
   if (!spans.length) throw new Error("批准字幕没有可用的保留音视频区间");
   const tokenWidth = cursor / characters.length;
-  return characters.map((character, index) => {
-    const virtualStartMs = index * tokenWidth;
-    const virtualEndMs = (index + 1) * tokenWidth;
+  // 人工稿里的拼音和英文短词必须作为一个显示单元。逐字分配会让
+  // cheng 的 chen/g 落入删除口误前后的两个媒体片段，无法同屏显示。
+  const tokens = clean.match(/[A-Za-z]+|[\s\S]/gu) || [];
+  let characterIndex = 0;
+  return tokens.map(token => {
+    const virtualStartMs = characterIndex * tokenWidth;
+    characterIndex += [...token].length;
+    const virtualEndMs = characterIndex * tokenWidth;
     const virtualMidpoint = (virtualStartMs + virtualEndMs) / 2;
     const span = spans.find(item => virtualMidpoint < item.virtualEndMs) || spans.at(-1);
     const clippedStart = Math.max(virtualStartMs, span.virtualStartMs);
     const clippedEnd = Math.min(virtualEndMs, span.virtualEndMs);
     return {
-      text: character,
+      text: token,
       startMs: span.startMs + clippedStart - span.virtualStartMs,
       endMs: span.startMs + clippedEnd - span.virtualStartMs,
     };

@@ -6,7 +6,7 @@
   批次(Text) / 序号(Number) / 标题(Text) / 视频号短标题(Text) / 视频号视频描述(Text) /
   核心观点(Text) / 时间轴(Text) /
   U编号区间(Text) / 素材类型(Text) / 适用账号(SingleSelect/MultiSelect) /
-  状态(SingleSelect: 待选|选中|弃选)
+  状态(SingleSelect: 待选|选中|剪辑通过|老师通过|弃选|剪辑弃选|老师弃选|AI弃选)
   （重点词字段 2026-08-17 用户删除；keywords 仅用于字幕/阅读台高亮，不进表格）
 
 实现：裸 HTTP（urllib，零依赖）走开放平台 API，token 缓存到过期前 60s。
@@ -20,6 +20,7 @@
   python -m pipeline.feishu_sync status --job <batch-id>
 """
 import argparse
+from http.client import IncompleteRead
 import inspect
 import json
 from pathlib import PurePosixPath, PureWindowsPath
@@ -27,6 +28,7 @@ import sys
 import time
 import urllib.error
 import urllib.request
+from urllib.parse import urlencode
 
 from .config import (ROOT, FEISHU_APP_ID, FEISHU_APP_SECRET, FEISHU_BASE_TOKEN,
                      FEISHU_TABLE_ID, ensure_utf8_stdout, write_env_file)
@@ -39,6 +41,8 @@ from .ip_profiles import (all_ip_names, accounts_for_manifest,
 from .topics_local import (ACCOUNTS, HIGHLIGHT_PENDING_MARKER,
                            NO_HIGHLIGHT_MARKER)
 from .review_presentation import REVIEW_FIELDS, ROW_FIELDS
+from .selection_status import (KNOWN_STATUSES, SELECTED_STATUSES, PENDING_STATUSES,
+                               REJECTED_STATUSES, is_selected_status)
 
 API_ROOT = "https://open.feishu.cn/open-apis"
 TABLE_NAME = "选题表｜陈安逸老师"
@@ -83,7 +87,8 @@ FIELDS = [
          {"name": "研究院星座号"}, {"name": "商学院商业号"},
      ]}},
     {"field_name": "状态", "type": 3,
-     "property": {"options": [{"name": "待选"}, {"name": "选中"}, {"name": "弃选"}]}},
+     "property": {"options": [{"name": name} for name in (
+         "待选", "选中", "剪辑通过", "老师通过", "弃选", "剪辑弃选", "老师弃选", "AI弃选")]}},
     {"field_name": "制作进度", "type": 3,
      "property": {"options": [{"name": name} for name in (
          "待老师选题", "待真人剪辑审字幕", "终稿校验中", "标题排版中",
@@ -114,7 +119,7 @@ PRODUCTION_PROGRESS = {
     "未选中·不制作", "需人工处理",
 }
 
-STATUSES = {"待选", "选中", "弃选"}
+STATUSES = KNOWN_STATUSES
 
 # 常见错误码 → 人工修复指引
 KNOWN_ERRORS = {
@@ -133,13 +138,22 @@ class FeishuError(RuntimeError):
 class FeishuApiError(FeishuError):
     """A structured Feishu response error whose code can drive safe retries."""
 
-    def __init__(self, message: str, code: int | str | None = None):
+    def __init__(self, message: str, code: int | str | None = None, *, http_status: int | None = None):
         super().__init__(message)
         self.code = code
+        self.http_status = http_status
 
 
-EVENTUAL_READ_RETRY_CODES = {1254607}
-EVENTUAL_READ_RETRY_DELAYS = (5.0, 15.0, 30.0)
+class FeishuTransportError(FeishuError):
+    def __init__(self, message: str, *, transient: bool):
+        super().__init__(message)
+        self.transient = transient
+
+
+READ_RETRY_CODES = {1254001, 1254607}
+SERVER_FAILURE_HTTP_STATUSES = {500, 502, 503, 504}
+READ_RETRY_HTTP_STATUSES = SERVER_FAILURE_HTTP_STATUSES | {429}
+READ_RETRY_DELAYS = (5.0, 15.0, 30.0)
 
 
 _token_cache = {"token": None, "expire_at": 0.0}
@@ -157,7 +171,7 @@ def _tenant_token() -> str:
     req = urllib.request.Request(
         f"{API_ROOT}/auth/v3/tenant_access_token/internal", data=body,
         headers={"Content-Type": "application/json"})
-    data = _open(req)
+    data = _request_json(req, retry_read=True)
     if data.get("code") != 0:
         raise FeishuError(f"获取 tenant_access_token 失败：{data.get('code')} {data.get('msg')}")
     _token_cache["token"] = data["tenant_access_token"]
@@ -165,25 +179,54 @@ def _tenant_token() -> str:
     return _token_cache["token"]
 
 
-def _open(req, retries=2):
-    """发送请求并返回解析后的 JSON；网络错误重试 2 次。"""
-    last = None
-    for attempt in range(retries + 1):
+def _open(req):
+    """Send once. A lost response can follow an already committed write."""
+    try:
+        with urllib.request.urlopen(req, timeout=30) as resp:
+            result = json.loads(resp.read().decode("utf-8"))
+            if not isinstance(result, dict):
+                raise ValueError("response is not a JSON object")
+            return result
+    except urllib.error.HTTPError as ex:
         try:
-            with urllib.request.urlopen(req, timeout=30) as resp:
-                return json.loads(resp.read().decode("utf-8"))
-        except urllib.error.HTTPError as ex:
-            try:
-                body = json.loads(ex.read().decode("utf-8"))
-                code, msg = body.get("code"), body.get("msg")
-            except Exception:
-                code, msg = ex.code, str(ex)
-            raise FeishuApiError(
-                f"飞书 HTTP {code} {msg}：{KNOWN_ERRORS.get(code, '')}", code)
-        except Exception as ex:  # 网络抖动
-            last = ex
-            time.sleep(1.5 * (attempt + 1))
-    raise FeishuError(f"飞书请求失败（已重试 {retries} 次）：{last}")
+            body = json.loads(ex.read().decode("utf-8"))
+            code, msg = body.get("code", ex.code), body.get("msg")
+        except (ValueError, AttributeError, OSError, IncompleteRead):
+            code, msg = ex.code, ex.reason
+        raise FeishuApiError(f"飞书 HTTP {code} {msg}：{KNOWN_ERRORS.get(code, '')}",
+                             code, http_status=ex.code) from None
+    except (OSError, ValueError, IncompleteRead) as ex:
+        reason = ex.reason if isinstance(ex, urllib.error.URLError) else ex
+        transient = isinstance(reason, (TimeoutError, ConnectionError, IncompleteRead))
+        raise FeishuTransportError(f"飞书请求未收到有效响应（{type(reason).__name__}）",
+                                  transient=transient) from None
+
+
+def _request_json(req, *, retry_read: bool):
+    delays = READ_RETRY_DELAYS if retry_read else ()
+    for attempt in range(len(delays) + 1):
+        can_retry = attempt < len(delays)
+        try:
+            result = _open(req)
+        except FeishuTransportError as error:
+            if not retry_read:
+                raise FeishuError(f"飞书写入结果未知，需先核对远端记录。{error}") from None
+            if not error.transient:
+                raise
+            if not can_retry:
+                raise FeishuTransportError(f"{error}，已重试 {attempt} 次", transient=True) from None
+        except FeishuApiError as error:
+            if not retry_read and error.http_status in SERVER_FAILURE_HTTP_STATUSES:
+                raise FeishuApiError(f"飞书写入结果未知，需先核对远端记录。{error}",
+                                     error.code, http_status=error.http_status) from None
+            if not can_retry or (error.code not in READ_RETRY_CODES
+                                 and error.http_status not in READ_RETRY_HTTP_STATUSES):
+                raise
+        else:
+            if not can_retry or result.get("code") not in READ_RETRY_CODES:
+                return result
+        time.sleep(delays[attempt])
+    raise AssertionError("飞书请求退避循环意外结束")
 
 
 def _api(verb: str, path: str, body: dict = None):
@@ -194,27 +237,13 @@ def _api(verb: str, path: str, body: dict = None):
     else:
         data = None
     method = verb.upper()
-    retry_delays = EVENTUAL_READ_RETRY_DELAYS if method == "GET" else ()
-    for attempt in range(len(retry_delays) + 1):
-        req = urllib.request.Request(
-            f"{API_ROOT}{path}", data=data, headers=headers, method=method)
-        try:
-            result = _open(req)
-        except FeishuApiError as error:
-            if error.code not in EVENTUAL_READ_RETRY_CODES or attempt >= len(retry_delays):
-                raise
-            time.sleep(retry_delays[attempt])
-            continue
-        code = result.get("code")
-        if code == 0:
-            return result.get("data", {})
-        if code in EVENTUAL_READ_RETRY_CODES and attempt < len(retry_delays):
-            time.sleep(retry_delays[attempt])
-            continue
-        hint = KNOWN_ERRORS.get(code, "")
-        raise FeishuApiError(
-            f"飞书 {verb} {path} 失败：{code} {result.get('msg')} {hint}", code)
-    raise AssertionError("飞书读取退避循环意外结束")
+    req = urllib.request.Request(f"{API_ROOT}{path}", data=data, headers=headers, method=method)
+    result = _request_json(req, retry_read=method == "GET")
+    code = result.get("code")
+    if code == 0:
+        return result.get("data", {})
+    hint = KNOWN_ERRORS.get(code, "")
+    raise FeishuApiError(f"飞书 {verb} {path} 失败：{code} {result.get('msg')} {hint}", code)
 
 
 def _target(batch_id: str | None = None) -> tuple[str, str, dict]:
@@ -307,7 +336,7 @@ def upload_image_to_feishu(image_path: str, batch_id: str | None = None) -> str:
         method="POST",
     )
 
-    resp = _open(req)
+    resp = _request_json(req, retry_read=False)
     file_token = resp.get("data", {}).get("file_token")
     if not file_token:
         raise FeishuError(f"上传成功但未返回 file_token: {resp}")
@@ -505,6 +534,20 @@ def _account_field_type(fields) -> int:
     return field_type
 
 
+def ensure_ai_rejected_status(base_token: str, table_id: str, fields: list[dict]) -> None:
+    """Append the AI rejection option while preserving existing option IDs/colors."""
+    field = next((item for item in fields if item["field_name"] == COL_STATUS), None)
+    if not field or field.get("type") != 3:
+        raise FeishuError("状态必须是单选字段，无法添加AI弃选选项")
+    options = (field.get("property") or {}).get("options", [])
+    if any(option.get("name") == "AI弃选" for option in options):
+        return
+    _api("PUT", f"/bitable/v1/apps/{base_token}/tables/{table_id}/fields/{field['field_id']}",
+         {"field_name": COL_STATUS, "type": 3,
+          "property": {**(field.get("property") or {}),
+                       "options": [*options, {"name": "AI弃选"}]}})
+
+
 def require_subtitle_doubt_field(base_token: str, table_id: str) -> None:
     """Use the existing text field without changing any table schema."""
     from .subtitle_recheck import COL_DOUBTS
@@ -566,6 +609,20 @@ def review_exceptions_presented(batch_id: str, report: dict) -> bool:
             and audit.get("remote") is feishu_configured())
 
 
+def _review_exception_records(batch_id: str, phase: str) -> dict:
+    try:
+        rows = fetch_remote_rows(batch_id)
+    except FeishuError as error:
+        raise FeishuError(f"飞书审核例外{phase}失败：{error}") from None
+    records = {}
+    for row in rows:
+        index = int(row["index"])
+        if index in records:
+            raise FeishuError(f"飞书审核例外{phase}发现 D{index} 有重复记录")
+        records[index] = row
+    return records
+
+
 def cmd_review_exceptions(batch_id: str) -> int:
     """Publish non-production candidates, including an all-rejected batch, idempotently."""
     from .config import feishu_configured
@@ -583,32 +640,34 @@ def cmd_review_exceptions(batch_id: str) -> int:
     if feishu_configured() and rows:
         base_token, table_id, _ = _target(batch_id)
         ensure_ai_review_fields(base_token, table_id)
-        existing = {}
-        for row in fetch_remote_rows(batch_id):
-            index = int(row["index"])
-            if index in existing:
-                raise FeishuError(f"D{index} 存在重复飞书记录，停止自动写入")
-            existing[index] = row
+        existing = _review_exception_records(batch_id, "写前查询")
         creates, updates = [], []
         missing = [row for row in rows if row["index"] not in existing]
+        if any(row["status"] == "AI弃选" for row in rows):
+            ensure_ai_rejected_status(base_token, table_id, list(_selection_fields(base_token, table_id)))
         if missing:
-            account_type = _account_field_type(_selection_fields(base_token, table_id))
+            fields = list(_selection_fields(base_token, table_id))
+            account_type = _account_field_type(fields)
             creates = [{"fields": _record_fields(row, batch_id, account_type=account_type)} for row in missing]
         for row in rows:
             previous = existing.get(row["index"])
             if previous:
-                # Never replace an existing human title, body, status or account.
+                # Rejected candidates always carry the explicit AI rejection status.
+                fields = {label: row[key] for key, label in ROW_FIELDS.items()}
+                if row["status"] == "AI弃选":
+                    fields[COL_STATUS] = "AI弃选"
                 updates.append({"record_id": previous["recordId"],
-                    "fields": {label: row[key] for key, label in ROW_FIELDS.items()}})
+                    "fields": fields})
         for start in range(0, len(creates), 200):
             _api("POST", f"/bitable/v1/apps/{base_token}/tables/{table_id}/records/batch_create",
                  {"records": creates[start:start + 200]})
         if updates:
             _batch_update_for_job(updates, batch_id)
-        after = {int(row["index"]): row for row in fetch_remote_rows(batch_id)}
+        after = _review_exception_records(batch_id, "写后回读")
         for row in rows:
             found = after.get(row["index"])
-            if not found or any(found.get(key) != row[key] for key in ROW_FIELDS):
+            if (not found or any(found.get(key) != row[key] for key in ROW_FIELDS)
+                    or (row["status"] == "AI弃选" and found.get("status") != "AI弃选")):
                 raise FeishuError(f"D{row['index']} AI审核字段写后回读不一致")
             records[str(row["index"])] = found["recordId"]
     write_json(job_dir(batch_id) / REVIEW_EXCEPTION_AUDIT, {
@@ -645,9 +704,13 @@ def _delete_batch_records(batch_id: str) -> int:
 def cmd_push(batch_id: str, replace: bool = False) -> int:
     manifest = require_stage(batch_id, "planned")
     from .isolated_topics import enabled as isolated_enabled
+    controller_admitted = None
     if isolated_enabled(manifest or {}):
-        from .topic_review import require_plan_review
+        from .topic_review import require_plan_review, load_report, controller_selection
         require_plan_review(batch_id)
+        controller_admitted = controller_selection(batch_id, load_report(batch_id))
+        if controller_admitted and replace:
+            raise FeishuError("总控待选必须沿用已有审核记录")
         from .config import feishu_configured
         if feishu_configured():
             base_token, table_id, _ = _target(batch_id)
@@ -706,12 +769,44 @@ def cmd_push(batch_id: str, replace: bool = False) -> int:
         deleted = _delete_batch_records(batch_id)
         print(f"[push] --replace：删除旧行 {deleted} 条")
 
-    resp = _api("POST",
-                f"{table_path}/records/batch_create",
-                {"records": records})
-    created = resp.get("records", [])
-    for row, rec in zip(rows, created):
-        row["recordId"] = rec.get("record_id")
+    if controller_admitted:
+        row, = rows
+        record_id = controller_admitted["recordId"]
+        remote = _review_exception_records(batch_id, "总控待选写前").get(row["index"], {})
+        if (remote.get("recordId") != record_id or remote.get("status") not in STATUSES
+                or remote.get("renderedPath")):
+            raise FeishuError("总控待选的飞书审核记录已变化")
+        original, = read_json(d / "topic-review-display-rows.json")["rows"]
+        fields = {}
+        if remote["status"] in {"弃选", "AI弃选"}:
+            fields[COL_STATUS] = row["status"]
+        if not is_selected_status(remote["status"]):
+            fields[COL_PRODUCTION_PROGRESS] = row["productionProgress"]
+            fields[COL_PROGRESS_NOTE] = row["progressNote"]
+        for key, column in (("title", COL_TITLE), ("shortTitle", COL_SHORT_TITLE),
+                            ("videoDescription", COL_VIDEO_DESCRIPTION),
+                            ("highlightContent", COL_HIGHLIGHT), ("aiSubtitleDoubts", "ai字幕疑点")):
+            if row.get(key) and remote.get(key, "") == original.get(key, ""):
+                fields[column] = row[key]
+        if fields:
+            _batch_update_for_job([{"record_id": record_id, "fields": fields}], batch_id)
+        confirmed = _review_exception_records(batch_id, "总控待选回读").get(row["index"], {})
+        if (confirmed.get("recordId") != record_id or confirmed.get("status") not in {"待选"} | SELECTED_STATUSES
+                or (is_selected_status(remote["status"]) and confirmed["status"] != remote["status"])
+                or confirmed.get("renderedPath")):
+            raise FeishuError("总控待选写入后回读不一致")
+        row["status"] = confirmed["status"]
+        created = [{"record_id": record_id}]
+    else:
+        resp = _api("POST", f"{table_path}/records/batch_create", {"records": records})
+        created = resp.get("records", [])
+    ids = [rec.get("record_id") if isinstance(rec, dict) else None
+           for rec in created] if isinstance(created, list) else []
+    if (len(ids) != len(rows) or any(not isinstance(value, str) or not value for value in ids)
+            or len(set(ids)) != len(ids)):
+        raise FeishuError("飞书新增回执缺少完整且唯一的记录 ID，需先核对远端记录")
+    for row, record_id in zip(rows, ids):
+        row["recordId"] = record_id
     write_json(d / "feishu-rows.json", {**data, "batchId": batch_id, "rows": rows})
     # 重跑容忍：rendered 等已过 awaiting_selection 的批次重推时 advance 会抛"不能回退"，
     # 改为直接置回（与 topics.py 重跑容忍同款），未过则正常 advance
@@ -768,13 +863,13 @@ def fetch_remote_rows(batch_id: str | None = None, *, record_key: str | None = N
     require_ip = bool(batch_id and not profile.get("legacyDefault"))
     expected_ip = str(profile.get("name") or "")
     rows = []
-    page_token = ""
+    endpoint = f"/bitable/v1/apps/{base_token}/tables/{table_id}/records"
+    params: dict[str, str | int] = {"page_size": 100 if key is not None else 500}
+    if key is not None:
+        params["filter"] = f"CurrentValue.[{COL_BATCH}] = {json.dumps(key, ensure_ascii=False)}"
+    seen_page_tokens = set()
     while True:
-        path = (f"/bitable/v1/apps/{base_token}/tables/"
-                f"{table_id}/records?page_size=500")
-        if page_token:
-            path += f"&page_token={page_token}"
-        resp = _api("GET", path)
+        resp = _api("GET", f"{endpoint}?{urlencode(params)}")
         for rec in resp.get("items", []):
             fields = rec.get("fields") or {}
             if key is not None and _text_field(fields.get(COL_BATCH)) != key:
@@ -815,7 +910,13 @@ def fetch_remote_rows(batch_id: str | None = None, *, record_key: str | None = N
             })
         page_token = resp.get("page_token", "")
         if not page_token:
+            if resp.get("has_more"):
+                raise FeishuError("飞书选题表返回了不完整的分页，缺少下一页标记")
             break
+        if page_token in seen_page_tokens:
+            raise FeishuError("飞书选题表返回了重复的分页标记")
+        seen_page_tokens.add(page_token)
+        params["page_token"] = page_token
     return rows
 
 
@@ -891,11 +992,11 @@ def freeze_selection(batch_id: str, *, include_records=False):
     from .render_tasks import protected_record_ids
     protected = protected_record_ids(batch_id)
     rows = fetch_remote_rows(batch_id)
-    if any(row.get("status") == "选中" and row.get("aiReviewVerdict") in {"淘汰", "需人工判断"}
+    if any(is_selected_status(row.get("status")) and row.get("aiReviewVerdict") in {"淘汰", "需人工判断"}
            for row in rows if row.get("recordId") not in protected):
         raise FeishuError("尚未通过AI审核的例外项不能自动纳入本轮制作")
     selected = sorted(int(row["index"]) for row in rows
-                      if row.get("status") == "选中" and row.get("recordId") not in protected)
+                      if is_selected_status(row.get("status")) and row.get("recordId") not in protected)
     if not selected:
         raise FeishuError("没有任何已选中选题，不能冻结批次")
     updates = []
@@ -1118,7 +1219,9 @@ def _pull_feishu(batch_id: str) -> list:
     return rows
 
 
-_STATUS_TO_KEY = {"选中": "selected", "弃选": "rejected", "待选": "pending"}
+_STATUS_TO_KEY = {**{status: "selected" for status in SELECTED_STATUSES},
+                  **{status: "rejected" for status in REJECTED_STATUSES},
+                  **{status: "pending" for status in PENDING_STATUSES}}
 
 
 def summarize(rows: list, accounts: tuple[str, ...] | list[str] | None = None) -> dict:

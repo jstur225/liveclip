@@ -9,6 +9,7 @@ from pathlib import Path
 import time
 import uuid
 
+from .core.asr_surface import suspicious_internal_stop_fragments
 from .core.job import job_dir, read_manifest, update_manifest
 from .core.utils import ms_to_clock, read_json, write_json
 from .correction_lexicon import CorrectionLexiconClient
@@ -25,6 +26,7 @@ REPORT_JSON = "subtitle-recheck-report.json"
 COL_DOUBTS = "ai字幕疑点"
 ROW_KEY = "aiSubtitleDoubts"
 PENDING_TEXT = "尚未执行音频二次识别"
+PUNCTUATION_EVIDENCE = "subtitle_surface"
 INSTRUCTIONS = """核对直播切片字幕。本任务只找字词疑点，不改写正文，不改变选题和时间轴。
 original是当前字幕，secondary是独立Paraformer音频识别，后者也可能识别错误。
 逐句检查同音近音、专业术语、人名昵称、数字、否定、漏字和语义角色。
@@ -89,7 +91,8 @@ def _source_signature(source: Path) -> list[dict]:
 
 
 def _selected_rows(rows: list[dict], report: dict, *, include_pending: bool = False) -> list[dict]:
-    indexes = {item["topicIndex"] for item in report["items"] if item["decision"] == "pass"}
+    from .topic_review import eligible_topic_indexes
+    indexes = eligible_topic_indexes(report.get("batchId"), report)
     statuses = {"待选", "选中"} if include_pending else {"选中"}
     selected = [row for row in rows if int(row["index"]) in indexes and row.get("status") in statuses]
     if len({int(row["index"]) for row in rows}) != len(rows):
@@ -155,22 +158,71 @@ def validate_comparison(result: dict, original: list[dict], secondary: list[dict
     return issues
 
 
+def recognize_window(directory, source, source_id, window, recognizer):
+    """Share source/model/window audio evidence between formal and draft work."""
+    folder = directory / "subtitle-recheck"
+    folder.mkdir(parents=True, exist_ok=True)
+    material = {"source": source_id, "window": window, "recognizer": recognizer.configuration}
+    key = fingerprint(material)
+    cache = folder / (key + ".json")
+    if cache.exists():
+        saved = read_json(cache)
+        if saved.get("inputFingerprint") == key and all(saved.get(k) == v for k, v in material.items()):
+            return normalize_recognition(saved["recognition"], window["startMs"], window["endMs"]), cache
+    # A new-style batch may already have a valid full-mother secondary pass.
+    full_path = directory / "secondary-full-transcript.json"
+    if full_path.exists():
+        full = read_json(full_path)
+        if full.get("source") == source_id and full.get("recognizer") == recognizer.configuration:
+            for item in full.get("windows", []):
+                if all(item.get(k) == v for k, v in window.items()):
+                    result = normalize_recognition(item["recognition"], window["startMs"], window["endMs"])
+                    write_json(cache, {"inputFingerprint": key, **material, "recognition": result})
+                    return result, cache
+    audio = folder / (key + ".wav")
+    try:
+        result = normalize_recognition(recognizer(source, audio, window["startMs"], window["endMs"]),
+                                       window["startMs"], window["endMs"])
+    finally:
+        audio.unlink(missing_ok=True)
+    write_json(cache, {"inputFingerprint": key, **material, "recognition": result})
+    return result, cache
+
+
 def doubt_text(item: dict) -> str:
     if item["status"] == "failed":
         return ("音频二次识别或比对失败，尚未完成。请重试本批次字幕二次识别。\n原因："
                 + item.get("errorReason", "任务未完成"))
     issues = item["issues"]
+    blocked = sum(bool(issue.get("reviewBlock")) for issue in issues)
+    references = sum(issue.get("reviewKind") == "reference" and not issue.get("reviewBlock")
+                     for issue in issues)
+    listen = len(issues) - blocked - references
     corrected = len(item.get("automaticCorrections", []))
     prefix = f"自动修正{corrected}项｜" if corrected else ""
-    count = "".join(digit + "\ufe0f\u20e3" for digit in str(len(issues)))
-    summary = prefix + (f"待核听 {count} 处" if issues else "无待核听项")
+    reviewed = len(item.get("manualCorrections", []))
+    if reviewed:
+        prefix += f"复核修正{reviewed}项｜"
+    count = "".join(digit + "\ufe0f\u20e3" for digit in str(listen))
+    summary = prefix + (f"待核听 {count} 处" if listen else "无待核听项")
+    if references:
+        summary += f"｜待查资料 {references} 处"
+    if blocked:
+        summary += f"｜待校验 {blocked} 处"
     if not issues:
         return summary
     lines = [summary]
     for issue in issues:
         stamp = ms_to_clock(issue["startMs"], with_ms=False)
-        lines.extend(["", f"[{stamp}] 原稿“{issue['originalQuote']}”｜二次识别“{issue['secondaryQuote']}”",
+        quote = f"[{stamp}] 原稿“{issue['originalQuote']}”"
+        if issue["secondaryQuote"]:
+            quote += f"｜二次识别“{issue['secondaryQuote']}”"
+        lines.extend(["", quote,
                       "建议：" + (issue["suggestion"] or "无法确认，需核听"), "原因：" + issue["reason"]])
+        if issue.get("reviewBlock"):
+            lines[-2] = "待校验：" + issue["reviewBlock"]
+        elif issue.get("reviewKind") == "reference":
+            lines[-2] = "待查资料"
     return "\n".join(lines)
 
 
@@ -178,6 +230,24 @@ def _failure(error: Exception) -> dict:
     safe = isinstance(error, (SubtitleRecheckError, SubtitleAsrError, IsolatedAgentError))
     return {"status": "failed", "errorType": type(error).__name__,
             "errorReason": str(error) if safe else type(error).__name__}
+
+
+def _controller_issues(batch_id: str, review: dict) -> dict:
+    from .topic_review import controller_selection
+    decision = controller_selection(batch_id, review)
+    if not decision or not decision.get("listeningIssues"):
+        return {}
+    directory = job_dir(batch_id)
+    source = read_json(directory / "semantic-source.json")["result"]["utterances"]
+    candidate = review["items"][0]["effectiveCandidate"]
+    issues = []
+    for issue in decision["listeningIssues"]:
+        index = issue["utteranceIndex"]
+        if (not candidate["startUtteranceIndex"] <= index <= candidate["endUtteranceIndex"]
+                or issue["originalQuote"] not in source[index]["text"]):
+            raise SubtitleRecheckError("总控核听疑点与原字幕不匹配")
+        issues.append({**issue, "startMs": source[index]["start_time"], "evidenceSource": "controller"})
+    return {decision["topicIndex"]: issues}
 
 
 def artifact_is_current(batch_id: str, rows: list[dict] | None = None, *, require_resolution: bool = True) -> bool:
@@ -194,19 +264,24 @@ def artifact_is_current(batch_id: str, rows: list[dict] | None = None, *, requir
         include_pending = human_review_required(manifest)
         expected = {int(row["index"]) for row in _selected_rows(rows, review, include_pending=include_pending)}
         covered = {item["index"] for item in report["items"]}
+        controller_issues = _controller_issues(batch_id, review)
+        if any([issue for issue in item["issues"] if issue.get("evidenceSource") == "controller"]
+               != controller_issues.get(item["index"], []) for item in report["items"]):
+            return False
         current_content = report.get("contentFingerprint") == _content_fingerprint(rows, review)
         coverage_current = covered == expected
         if include_pending:
             current_content = all(report.get("rowFingerprints", {}).get(key) == value
                                   for key, value in _row_fingerprints(rows, expected).items())
-            approved = {item["topicIndex"] for item in review["items"] if item["decision"] == "pass"}
+            from .topic_review import eligible_topic_indexes
+            approved = eligible_topic_indexes(batch_id, review)
             coverage_current = expected <= covered <= approved
         from .subtitle_resolution import RULES_FP as resolution_fp
         from .subtitle_adjudication import enabled as adjudication_enabled, refinement_fingerprint
         if adjudication_enabled(manifest):
             highlights = {int(row["index"]): row.get("highlightContent", "") for row in rows}
             if (report.get("refinementFingerprint") != refinement_fingerprint(directory)
-                    or any(item.get("beforeHighlightContent") != highlights.get(item["index"])
+                    or any(item.get("afterHighlightContent", item.get("beforeHighlightContent")) != highlights.get(item["index"])
                            for item in report["items"] if item["index"] in expected)
                     or report.get("resolutionRulesFingerprint") != resolution_fp):
                 return False
@@ -278,13 +353,13 @@ def _run(batch_id: str, *, rows, recognizer, execute, lexicon_client) -> dict:
               "sourceSignature": _source_signature(source), "items": [], "status": "running"}
     report.update(comparisonRulesFingerprint=fingerprint(INSTRUCTIONS), runtimeSettings=_runtime_settings())
     previous_report = read_json(directory / REPORT_JSON) if (directory / REPORT_JSON).exists() else {}
+    if previous_report.get("semanticFingerprint") == report["semanticFingerprint"]:
+        report["autoCorrectionHistory"] = previous_report.get("autoCorrectionHistory", [])
     from .subtitle_adjudication import enabled as adjudication_enabled
     if adjudication_enabled(manifest):
         _refine_adjudicated_topics(directory, manifest, candidates, selected, report, previous_report,
                                   recognizer, execute)
-        return _save_result(batch_id, report, rows, local_before)
-    if previous_report.get("semanticFingerprint") == report["semanticFingerprint"]:
-        report["autoCorrectionHistory"] = previous_report.get("autoCorrectionHistory", [])
+        return _save_result(batch_id, report, rows, local_before, utterances, review)
     folder = directory / "subtitle-recheck"
     folder.mkdir(exist_ok=True)
     lexicon = None
@@ -316,6 +391,12 @@ def _run(batch_id: str, *, rows, recognizer, execute, lexicon_client) -> dict:
                 reused_indexes.add(index)
                 print(f"[字幕二次识别] D{index}，复用已完成复核", flush=True)
                 continue
+            from .review_draft_handoff import formal_item
+            draft_item = formal_item(directory, row, utterances, recognizer, lexicon.fingerprint)
+            if draft_item is not None:
+                report["items"].append(draft_item)
+                print(f"[字幕二次识别] D{index}复用人工认可草稿的逐句比对证据，直接修正字幕", flush=True)
+                continue
             print(f"[字幕二次识别] D{index}，共{len(selected)}条", flush=True)
             item = {"index": index, "status": "running", "issues": [], "windows": []}
             report["items"].append(item)
@@ -341,22 +422,7 @@ def _run(batch_id: str, *, rows, recognizer, execute, lexicon_client) -> dict:
                     original = [{"index": part["utteranceIndex"], "text": part["approvedText"],
                                  "startMs": part["startMs"], "endMs": part["endMs"]}
                                 for part in parts]
-                    asr_input = {"source": source_id, "window": window, "recognizer": recognizer.configuration}
-                    key = fingerprint(asr_input)
-                    cache = folder / (key + ".json")
-                    recognition = None
-                    if cache.exists():
-                        cached = read_json(cache)
-                        if cached.get("inputFingerprint") == key:
-                            recognition = normalize_recognition(cached["recognition"], window["startMs"], window["endMs"])
-                    if recognition is None:
-                        audio = folder / (key + ".wav")
-                        try:
-                            recognition = normalize_recognition(recognizer(source, audio, window["startMs"], window["endMs"]),
-                                                                window["startMs"], window["endMs"])
-                        finally:
-                            audio.unlink(missing_ok=True)
-                        write_json(cache, {"inputFingerprint": key, **asr_input, "recognition": recognition})
+                    recognition, cache = recognize_window(directory, source, source_id, window, recognizer)
                     secondary = recognition["segments"]
                     if recognition["silenceConfirmed"]:
                         if has_subtitles:
@@ -400,20 +466,15 @@ def _run(batch_id: str, *, rows, recognizer, execute, lexicon_client) -> dict:
                 item["issues"] = sorted(unique.values(), key=lambda issue: issue["startMs"])
             except Exception as error:
                 item.update(_failure(error))
-            row[ROW_KEY] = doubt_text(item)
     except Exception as error:
         report["items"] = [{"index": int(row["index"]), "issues": [], **_failure(error)} for row in selected]
-        for row, item in zip(selected, report["items"]):
-            row[ROW_KEY] = doubt_text(item)
     from .subtitle_resolution import resolve_report
     report["status"] = "complete" if all(item["status"] == "complete" for item in report["items"]) else "failed"
     write_json(directory / REPORT_JSON, report)
     if lexicon is not None:
         resolve_report(directory, report, rows, utterances, review, lexicon, execute,
                        skip_indexes=reused_indexes)
-    for item in report["items"]:
-        next(row for row in rows if int(row["index"]) == item["index"])[ROW_KEY] = doubt_text(item)
-    return _save_result(batch_id, report, rows, local_before)
+    return _save_result(batch_id, report, rows, local_before, utterances, review)
 
 
 def _refine_adjudicated_topics(directory, manifest, candidates, selected, report, previous, recognizer, execute):
@@ -421,6 +482,7 @@ def _refine_adjudicated_topics(directory, manifest, candidates, selected, report
     from .subtitle_resolution import RULES_FP
 
     recognizer = recognizer or ParaformerRecognizer()
+    controller_issues = _controller_issues(manifest["batchId"], load_report(manifest["batchId"]))
     report.update(refinementFingerprint=refinement_fingerprint(directory), resolutionRulesFingerprint=RULES_FP,
                   recognizer=recognizer.configuration)
     saved = {}
@@ -430,34 +492,116 @@ def _refine_adjudicated_topics(directory, manifest, candidates, selected, report
     for row in selected:
         index = int(row["index"])
         old = saved.get(index, {})
-        if old.get("afterContent") == row["content"] and old.get("beforeHighlightContent") == row.get("highlightContent", ""):
+        if (old.get("afterContent") == row["content"]
+                and old.get("afterHighlightContent", old.get("beforeHighlightContent")) == row.get("highlightContent", "")):
             item = old
         else:
             item = {"index": index, "beforeContent": row["content"],
                     "beforeHighlightContent": row.get("highlightContent", ""), "issues": []}
             try:
+                from .review_draft_handoff import formal_item
+                handoff = directory / "review-draft-recheck" / "handoff" / f"{row.get('recordId')}.json"
+                draft_item = None
+                if handoff.exists():
+                    from .subtitle_resolution import resolve_report
+                    live_lexicon = CorrectionLexiconClient.from_config().fetch()
+                    source = read_json(directory / "semantic-source.json")["result"]["utterances"]
+                    draft_item = formal_item(directory, row, source, recognizer, live_lexicon.fingerprint)
+                if draft_item is not None:
+                    mini = {"batchId": manifest["batchId"], "items": [draft_item]}
+                    resolve_report(directory, mini, [row], source,
+                                   {"items": [{"topicIndex": index, "effectiveCandidate": candidates[index]}]},
+                                   live_lexicon, execute)
+                    item = mini["items"][0]
+                    report.setdefault("autoCorrectionHistory", []).extend(mini.get("autoCorrectionHistory", []))
+                    item["issues"].extend(controller_issues.get(index, []))
+                    report["items"].append(item)
+                    continue
                 result = refine_topic(directory, manifest, candidates[index], row,
                                       execute=execute, recognizer=recognizer)
                 item.update(status="complete", afterContent=result["afterContent"],
+                            afterHighlightContent=result["afterHighlightContent"],
                             automaticCorrections=result["corrections"], targeted=result["targeted"],
                             lexiconConflicts=result.get("lexiconConflicts", []),
                             issues=[{"startMs": issue["startMs"], "utteranceIndex": issue["u"],
                                      "originalQuote": issue["before"], "secondaryQuote": issue["secondaryQuote"],
-                                     "suggestion": issue["suggestion"], "reason": issue["reason"]}
+                                     "suggestion": issue["suggestion"], "reason": issue["reason"],
+                                     "evidenceSource": issue.get("source"), "sourceQuote": issue.get("source_quote"),
+                                     "reviewBlock": issue.get("reviewBlock"),
+                                     "reviewKind": issue.get("reviewKind")}
                                     for issue in result["issues"]])
                 row["content"] = item["afterContent"]
+                row["highlightContent"] = item["afterHighlightContent"]
+                if result["correctedLines"]:
+                    report.setdefault("autoCorrectionHistory", []).append({
+                        "index": index, "correctedLines": result["correctedLines"],
+                        "beforeHighlightContent": item["beforeHighlightContent"],
+                        "afterHighlightContent": item["afterHighlightContent"],
+                    })
             except Exception as error:
                 item.update(_failure(error))
-        row[ROW_KEY] = doubt_text(item)
+        if item["status"] == "complete":
+            item["issues"] = [issue for issue in item["issues"] if issue.get("evidenceSource") != "controller"]
+            item["issues"].extend(controller_issues.get(index, []))
         report["items"].append(item)
 
 
-def _save_result(batch_id, report, rows, local_before):
+def _punctuation_issues(row, candidate, utterances, *, before_content=None):
+    index = int(row["index"])
+    parsed = parse_approved_content(row["content"], clip_index=index)
+    flagged = {line["lineNo"]: line["text"] for line in parsed
+               if suspicious_internal_stop_fragments(line["text"])}
+    if not flagged:
+        return []
+    # Use the already checked draft for same-second matching. Recheck edits
+    # change text in place and preserve line numbers and time labels.
+    if before_content is not None and before_content != row["content"]:
+        parsed = parse_approved_content(before_content, clip_index=index)
+    aligned = align_content(parsed, utterances, start=candidate["startUtteranceIndex"],
+                            end=candidate["endUtteranceIndex"], clip_index=index)
+    return [
+        {"utteranceIndex": line["utteranceIndex"], "startMs": line["startMs"], "endMs": line["endMs"],
+         "originalQuote": flagged[line["lineNo"]], "secondaryQuote": "", "suggestion": "",
+         "reason": "疑似句中错断，请结合前后句和原音复核标点。",
+         "evidenceSource": PUNCTUATION_EVIDENCE}
+        for line in aligned if line["lineNo"] in flagged
+    ]
+
+
+def _save_result(batch_id, report, rows, local_before, utterances, review):
     directory = job_dir(batch_id)
     local_path = directory / "feishu-rows.json"
-    report["contentFingerprint"] = _content_fingerprint(rows, load_report(batch_id),
+    report["contentFingerprint"] = _content_fingerprint(rows, review,
                                                        include_pending=report.get("includePending", False))
     report["rowFingerprints"] = _row_fingerprints(rows, {item["index"] for item in report["items"]})
+    rows_by_index = {int(row["index"]): row for row in rows}
+    candidates = {item["topicIndex"]: item["effectiveCandidate"] for item in review["items"]}
+    listening = {}
+    for item in report["items"]:
+        index = item["index"]
+        row = rows_by_index[index]
+        if item["status"] == "complete":
+            item["issues"] = [issue for issue in item["issues"]
+                              if issue.get("evidenceSource") != PUNCTUATION_EVIDENCE]
+            existing = {(issue["utteranceIndex"], issue["originalQuote"]) for issue in item["issues"]
+                        if not issue.get("reviewBlock") and issue.get("reviewKind") != "reference"}
+            warnings = _punctuation_issues(row, candidates[index], utterances,
+                                          before_content=item.get("beforeContent"))
+            item["issues"].extend(issue for issue in warnings
+                                  if (issue["utteranceIndex"], issue["originalQuote"]) not in existing)
+        row[ROW_KEY] = doubt_text(item)
+        for issue in item["issues"]:
+            if issue.get("reviewBlock") or issue.get("reviewKind") == "reference":
+                continue
+            key = issue.get("listenGroup") or (issue["utteranceIndex"], issue["startMs"], issue["originalQuote"])
+            task = listening.setdefault(key, {**issue, "affectedIndexes": []})
+            if issue.get("listenGroup"):
+                positions = task.setdefault("relatedUtteranceIndexes", [])
+                if issue["utteranceIndex"] not in positions:
+                    positions.append(issue["utteranceIndex"])
+            if item["index"] not in task["affectedIndexes"]:
+                task["affectedIndexes"].append(item["index"])
+    report["listeningTasks"] = sorted(listening.values(), key=lambda task: task["startMs"])
     report["status"] = "complete" if all(item["status"] == "complete" for item in report["items"]) else "failed"
     report["completedAt"] = int(time.time())
     write_json(directory / REPORT_JSON, report)
@@ -497,10 +641,11 @@ def _resolve_saved(batch_id, *, rows, execute, lexicon_client):
         write_json(backup, report)
     from .subtitle_resolution import resolve_report
     lexicon = (lexicon_client or CorrectionLexiconClient.from_config()).fetch()
-    resolve_report(directory, report, rows, source, review, lexicon, execute)
     for item in report["items"]:
-        next(row for row in rows if int(row["index"]) == item["index"])[ROW_KEY] = doubt_text(item)
-    return _save_result(batch_id, report, rows, local_before)
+        item["issues"] = [issue for issue in item["issues"]
+                          if issue.get("evidenceSource") != PUNCTUATION_EVIDENCE]
+    resolve_report(directory, report, rows, source, review, lexicon, execute)
+    return _save_result(batch_id, report, rows, local_before, source, review)
 
 
 def publish(batch_id: str, before: list[dict]) -> None:
@@ -533,8 +678,8 @@ def _publish(batch_id: str, before: list[dict]) -> None:
         previous, now = snapshots[index], by_index[index]
         for key in ("recordId", "content", "highlightContent", "uRange", "status", ROW_KEY):
             if (key == "status" and report.get("includePending")
-                    and previous.get(key) in {"待选", "选中", "弃选"}
-                    and now.get(key) in {"待选", "选中", "弃选"}):
+                    and previous.get(key) in f.STATUSES
+                    and now.get(key) in f.STATUSES):
                 continue
             if previous.get(key) != now.get(key):
                 raise SubtitleRecheckError(f"D{index} 的{key}已被修改，请读取当前表格后重新比对")

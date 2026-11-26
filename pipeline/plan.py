@@ -14,15 +14,16 @@ from .config import ensure_utf8_stdout
 from .core.job import job_dir, require_stage, advance_stage, read_manifest
 from .core.utils import read_json, write_json
 from .ip_profiles import accounts_for_manifest
+from .selection_status import is_selected_status
 
 
 def filter_plan(batch_id: str, only: list = None) -> list:
-    """按 feishu-rows.json 中 status==选中 的行 join plan；only 用于调试直选。"""
+    """按飞书选中或老师通过的行 join plan；only 用于调试直选。"""
     d = job_dir(batch_id)
     plan = read_json(d / "semantic-plan.json")
     rows = read_json(d / "feishu-rows.json").get("rows", [])
     selected_indexes = only if only is not None else [
-        r["index"] for r in rows if r.get("status") == "选中"
+        r["index"] for r in rows if is_selected_status(r.get("status"))
     ]
     by_index = {r["index"]: r for r in rows}
     selected = []

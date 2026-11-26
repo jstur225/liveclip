@@ -183,7 +183,9 @@ def test_commit_error_rolls_back_without_incident(reselection_job, monkeypatch):
     assert read_json(audits[0])["status"]=="rolled_back"
 
 
-def test_record_round_keys_isolate_new_rows_and_preserve_previous_edits(reselection_job, monkeypatch):
+@pytest.mark.parametrize("complete_receipt", [True, False])
+def test_record_round_keys_isolate_new_rows_and_preserve_previous_edits(
+        reselection_job, monkeypatch, complete_receipt):
     import pipeline.title_agent as titles
     import pipeline.publish_text_policy as policy
     from pipeline.correction_lexicon import build_snapshot
@@ -201,7 +203,7 @@ def test_record_round_keys_isolate_new_rows_and_preserve_previous_edits(reselect
         for item in body["records"]:
             entry={"record_id":f"new-{len(records)}", "fields":copy.deepcopy(item["fields"])}
             records.append(entry); created.append(entry)
-        return {"records":created}
+        return {"records": created if complete_receipt else []}
     monkeypatch.setattr(feishu,"_api",api)
     monkeypatch.setattr(feishu,"fetch_remote_rows",real_fetch)
     monkeypatch.setattr(config,"feishu_configured",lambda:True)
@@ -227,6 +229,13 @@ def test_record_round_keys_isolate_new_rows_and_preserve_previous_edits(reselect
                       "evidence":"客户案例体现专业经验","reason":"从实践案例揭示专业能力提升的关键来源"}]
     write_json(directory/titles.PROPOSALS_JSON,p)
     titles.apply_proposals(batch)
+    if not complete_receipt:
+        with pytest.raises(feishu.FeishuError, match="新增回执缺少完整且唯一的记录 ID"):
+            feishu.cmd_push(batch)
+        assert jobs.read_manifest(batch)["stage"] == "planned"
+        assert not read_json(directory/"feishu-rows.json")["rows"][0].get("recordId")
+        assert len(records) == 2 and records[0] == original
+        return
     assert feishu.cmd_push(batch)==0
     current=feishu.fetch_remote_rows(batch)
     assert [row["recordId"] for row in current]==["new-1"]

@@ -21,6 +21,7 @@ ROUND_FILES = (
     "highlight-selection.json", "highlight-selection-audit.json",
     "topic-generation-audit.json", "story-map.json", "generation-rejections.json",
     "topic-review-report.json", "topic-review-feishu-audit.json", "topic-review-display-rows.json",
+    "topic-controller-selection.json",
     "subtitle-recheck-report.json", "subtitle-recheck-publish-audit.json",
     "subtitle-recheck-remote-before.json", "subtitle-recheck-before-auto-correction.json",
     "subtitle-recheck-write-request.json",

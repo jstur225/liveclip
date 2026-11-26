@@ -7,6 +7,19 @@ from PIL import Image
 from pipeline.config import FFMPEG_BIN, NODE_EXE, ROOT
 
 
+@pytest.mark.parametrize('flag,message', [('--formal-preview','需要当前人工终稿批准计划'),
+                                        ('--plan-only','仅用于720P草稿静态预检')])
+def test_static_preview_flags_cannot_accept_unapproved_formal_input(tmp_path,flag,message):
+    source=tmp_path/'source.json';source.write_text(json.dumps({'result':{'utterances':[]}}),encoding='utf-8')
+    plan=tmp_path/'plan.json';plan.write_text(json.dumps([{'index':1,'title':'测试标题','titleLines':['测试标题'],
+        'startUtteranceIndex':0,'endUtteranceIndex':0}]),encoding='utf-8')
+    result=subprocess.run([str(NODE_EXE),'scripts/newcut.mjs','render','--video',str(tmp_path/'unused.mp4'),
+        '--transcript',str(source),'--plan',str(plan),'--output',str(tmp_path/'out'),flag,'true'],cwd=ROOT,
+        capture_output=True,text=True,encoding='utf-8')
+    assert result.returncode!=0 and message in result.stderr
+    assert not list(tmp_path.rglob('*.mp4'))
+
+
 def run_node(source: str) -> dict:
     result = subprocess.check_output(
         [str(NODE_EXE), "--input-type=module", "-e", source],
@@ -307,6 +320,34 @@ def test_edited_text_distribution_skips_compressed_pause_without_losing_characte
     assert len(payload["tokens"]) == 6
     assert all(not (400 < token["startMs"] < 1600)
                for token in payload["tokens"])
+
+
+def test_edited_pinyin_stays_in_one_caption_across_a_removed_retake():
+    payload = run_node(r"""
+      import {
+        mapApprovedSubtitlesToOutput, groupCaptions,
+      } from './scripts/runtime/packages/newcut-core/src/index.mjs';
+      const text = '12月运cheng来了。戊土的小伙伴，这段时间表达力想法的吸引力可能会比较出彩。';
+      const approved = [{ utteranceIndex: 0, text,
+        sourceStartMs: 3880, sourceEndMs: 14740,
+        sourceSpans: [{ startMs: 3880, endMs: 5829 },
+                      { startMs: 7500, endMs: 14740 }] }];
+      const timeline = [
+        { kind: 'body', sourceStartMs: 3880, sourceEndMs: 5829,
+          outputStartMs: 0, outputEndMs: 1949 },
+        { kind: 'body', sourceStartMs: 7500, sourceEndMs: 14740,
+          outputStartMs: 1949, outputEndMs: 9189 },
+      ];
+      const words = mapApprovedSubtitlesToOutput(
+        approved, [{ rawIndex: 0, text: '修改前的原字幕', words: [] }], timeline);
+      const captions = groupCaptions(words, { maxCharsPerLine: 13 });
+      console.log(JSON.stringify({ text, words, captions }));
+    """)
+    assert any(word["text"] == "cheng" for word in payload["words"])
+    assert sum("cheng" in caption["text"] for caption in payload["captions"]) == 1
+    assert "".join(word["text"] for word in payload["words"]) == payload["text"]
+    assert all(len(caption["text"]) <= 13 for caption in payload["captions"])
+    assert all(word["outputStartMs"] < word["outputEndMs"] for word in payload["words"])
 
 
 def test_caption_split_does_not_leave_single_character_before_punctuation():

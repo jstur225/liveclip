@@ -24,6 +24,53 @@ def receipt(material, decisions):
     return {"result": {"reviewed": [item["u"] for item in material["current"]], "decisions": decisions}}
 
 
+def test_punctuation_evidence_uses_contiguous_context_and_the_aligned_audio():
+    line = {"u": 10, "startMs": 1000, "endMs": 2000, "text": "只内，找，不外招。"}
+    material = {"prior": [], "context": [
+        {"u": 10, "text": line["text"]}, {"u": 11, "text": "都是老学员。"},
+    ], "secondary": [
+        {"startMs": 500, "endMs": 1010, "text": "这是前一句。"},
+        {"startMs": 1010, "endMs": 1950, "text": "只内招不外招，"},
+    ]}
+    proposed = decision(line, before="只内，找，不外招", suggestion="只内招，不外招", quote="只内招不外招，")
+    assert adjudication._supports(proposed, material, line)
+    assert adjudication._context_contains("不外招，都是老学员。", material)
+    material["context"][1]["u"] = 12
+    assert not adjudication._context_contains("不外招，都是老学员。", material)
+    assert adjudication._secondary_quote(material, line) == "只内招不外招，"
+
+
+def test_adjudication_masks_a_nickname_only_with_independent_role_confirmation(tmp_path):
+    line = {"u": 0, "startMs": 1000, "endMs": 2000, "text": "感谢石非十2同学。"}
+    material = {"current": [line], "context": [line], "secondary": [line], "prior": [], "lexicon": {}}
+
+    def run(allow):
+        def execute(_, task, rules, evidence):
+            if task.endswith("-names-verify"):
+                assert evidence["proposedCorrections"][0]["evidenceType"] == "person_name"
+                return {"sessionId": "independent", "result": {
+                    "approved": [0] if allow else [],
+                    "unresolved": [] if allow else [{"correctionId": 0, "reason": "角色不明确"}]}}
+            return {**receipt(evidence, [decision(line, before="石非十2", suggestion="xx",
+                                                  source="person_name", quote=line["text"])]),
+                    "sessionId": "producer"}
+
+        proposed, = adjudication._request(tmp_path, "topic", material, execute)
+        return adjudication._supports(proposed, material, line)
+
+    assert run(True)
+    assert not run(False)
+
+
+def test_topic_refinement_updates_only_the_matching_highlight_line(tmp_path):
+    from pipeline.subtitle_resolution import _highlight
+
+    row = {"index": 7, "highlightContent": "[00:00:10] 充满。信心\n[00:00:12] 充满。信心"}
+    candidate = {"hook": {"startUtteranceIndex": 3, "endUtteranceIndex": 4}}
+    changes = {4: {"before": "充满。信心", "after": "充满，信心", "timestamp": "00:00:12"}}
+    assert _highlight(row, candidate, changes) == "[00:00:10] 充满。信心\n[00:00:12] 充满，信心"
+
+
 def test_mother_adjudicates_full_audio_and_reuses_complete_receipts(tmp_path):
     media = tmp_path / "source.mp4"
     media.write_bytes(b"source")

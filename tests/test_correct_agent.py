@@ -22,7 +22,29 @@ from pipeline.correct_agent import (
     validate_proposal,
     validate_unknown_terms,
 )
-from pipeline.correction_lexicon import build_snapshot
+from pipeline.correction_lexicon import SCOPED_APPROVALS, build_snapshot
+
+
+def test_series_lexicon_rules_apply_only_in_approved_contexts():
+    terms = ("疗愈的预", "策略的测", "侍女座", "恢复顺性")
+    snapshot = build_snapshot([(term, term, "", SCOPED_APPROVALS[term][1]) for term in terms])
+    rows = [utterance(text) for text in (
+        "赶快搜索预ce小程序。疗愈的预",
+        "策略的测，愈策陪你疗愈。",
+        "海王星在日常工作领域恢复顺性。",
+        "12月是侍女座重新建立规则的关键月份。",
+        "这段介绍疗愈的预约和策略的测试。",
+        "舞台上的侍女座次和恢复顺性的台词。",
+    )]
+    apply_lexicon_round(rows, snapshot, use_scoped=True)
+    assert [row["text"] for row in rows] == [
+        "赶快搜索预ce小程序。疗愈的愈",
+        "策略的策，愈策陪你疗愈。",
+        "海王星在日常工作领域恢复顺行。",
+        "12月是室女座重新建立规则的关键月份。",
+        "这段介绍疗愈的预约和策略的测试。",
+        "舞台上的侍女座次和恢复顺性的台词。",
+    ]
 
 
 def utterance(text="胖若来值得学习"):
@@ -335,9 +357,11 @@ def test_prepare_reads_lexicon_and_writes_snapshot(tmp_path, monkeypatch):
     assert task["lexiconFingerprint"] == snapshot.fingerprint
     assert task["pass"] == "semantic_correction_round_1"
     assert "lexicon" not in task
-    assert task["protectedLexicon"]["recognizedTerms"] == ["小额通", "青天间"]
+    assert task["protectedLexicon"]["recognizedTerms"] == ["小额通"]
+    assert task["lexiconRulesFingerprint"] == snapshot.rules_fingerprint
     assert task["protectedLexicon"]["replacementTargetsExposedToRoundOne"] is False
     assert proposals["lexiconFingerprint"] == snapshot.fingerprint
+    assert proposals["lexiconRulesFingerprint"] == snapshot.rules_fingerprint
     assert proposals["pass"] == "semantic_correction_round_1"
     assert proposals["unknownTerms"] == []
     assert lexicon_file["source"] == "feishu_base_unique_source"
@@ -347,26 +371,53 @@ def test_prepare_reads_lexicon_and_writes_snapshot(tmp_path, monkeypatch):
 def test_apply_runs_semantic_round_then_exact_lexicon_round(tmp_path, monkeypatch):
     directory = tmp_path / "b1"
     directory.mkdir()
-    rows = [utterance("胖若来喜欢占星")]
+    rows = [
+        utterance("胖若来喜欢占星"),
+        utterance("升水平讲完就讲天蝎。"),
+        utterance("星座课能提升水平。"),
+        utterance("什么 APP 预测。啊，"),
+        utterance("哈哈，有 IOS。"),
+        utterance("这个 App 预测未来。"),
+        utterance("这是预测 App 销量的方法。"),
+        utterance("这次小礼盒会和阔香石一起寄出。"),
+    ]
     source = {"result": {"utterances": rows}}
     (directory / "semantic-source.json").write_text(
         json.dumps(source, ensure_ascii=False), encoding="utf-8")
     (directory / "transcript.json").write_text("[]", encoding="utf-8")
     snapshot = build_snapshot([
         ("r1", "占星", "占xing", "领域词"),
+        ("r2", "预测", "预ce", ""),
+        *[(term, term, "", note) for term, (_, note) in SCOPED_APPROVALS.items()],
     ])
 
     class FakeClient:
-        def fetch(self):
-            return snapshot
+        current = snapshot
 
-        def add_unknown_terms(self, terms, **_):
-            return {"added": terms, "skippedExisting": []}
+        def fetch(self):
+            return self.current
+
+        def add_unknown_terms(self, terms, *, contexts, **_):
+            assert terms == ["阔香石"]
+            self.current = build_snapshot([
+                (row.record_id, row.recognized, row.corrected, row.context)
+                for row in self.current.entries
+            ] + [("new", "阔香石", "", contexts["阔香石"])])
+
+    prior_batch = tmp_path / "b0"
+    prior_batch.mkdir()
+    (prior_batch / "correction-audit-report.json").write_text(json.dumps({
+        "lexiconCandidates": [{
+            "term": "阔香石", "suggestion": "扩香石", "eligible": True,
+            "source": "prior-video", "occurrenceFingerprint": "earlier-utterance",
+        }],
+    }, ensure_ascii=False), encoding="utf-8")
 
     monkeypatch.setattr(correct_agent_module, "require_stage", lambda *_: None)
     monkeypatch.setattr(
         correct_agent_module, "read_manifest",
-        lambda *_: {"stage": "transcribed", "sourcePath": "test.mp4"})
+        lambda *_: {"stage": "transcribed", "sourcePath": "test.mp4",
+                    "orchestration": {"sourceFingerprint": {"sha256": "current-video"}}})
     monkeypatch.setattr(correct_agent_module, "job_dir", lambda *_: directory)
     monkeypatch.setattr(correct_agent_module, "update_manifest", lambda *_, **__: None)
     monkeypatch.setattr(
@@ -378,20 +429,26 @@ def test_apply_runs_semantic_round_then_exact_lexicon_round(tmp_path, monkeypatc
             "hardErrorCount": 0,
         })
 
-    prepare_task("b1", lexicon_client=FakeClient())
+    client = FakeClient()
+    prepare_task("b1", lexicon_client=client)
     proposal_path = directory / "correction-proposals.json"
     payload = json.loads(proposal_path.read_text(encoding="utf-8"))
     payload["proposals"] = [proposal("胖若来喜欢占星", "胖东来喜欢占星")]
+    payload["unknownTerms"] = [
+        {"term": "阔香石", "suggestion": "扩香石", "utteranceIndex": 7, "kind": "product"},
+    ]
     proposal_path.write_text(
         json.dumps(payload, ensure_ascii=False), encoding="utf-8")
 
     preview = apply_proposals(
-        "b1", dry_run=True, lexicon_client=FakeClient())
+        "b1", dry_run=True, lexicon_client=client)
     assert preview["semanticItems"][0]["correctedText"] == "胖东来喜欢占星"
     assert preview["lexiconItems"][0]["correctedText"] == "胖东来喜欢占xing"
-    assert preview["lexiconReplacementCount"] == 1
+    assert preview["lexiconReplacementCount"] == 5
+    assert preview["unknownTerms"]["new"] == ["阔香石"]
+    assert "阔香石" not in client.fetch().pending
 
-    report = apply_proposals("b1", lexicon_client=FakeClient())
+    report = apply_proposals("b1", lexicon_client=client)
     semantic = json.loads(
         (directory / "semantic-source.semantic-corrected.json").read_text(
             encoding="utf-8"))
@@ -399,6 +456,17 @@ def test_apply_runs_semantic_round_then_exact_lexicon_round(tmp_path, monkeypatc
         (directory / "semantic-source.json").read_text(encoding="utf-8"))
     assert semantic["result"]["utterances"][0]["text"] == "胖东来喜欢占星"
     assert final["result"]["utterances"][0]["text"] == "胖东来喜欢占xing"
+    assert [row["text"] for row in final["result"]["utterances"][1:]] == [
+        "上升水瓶讲完就讲天蝎。",
+        "星座课能提升水平。",
+        "什么 APP 愈策。啊，",
+        "哈哈，有 IOS。",
+        "这个 App 预ce未来。",
+        "这是预ce App 销量的方法。",
+        "这次小礼盒会和阔香石一起寄出。",
+    ]
+    assert report["lexicon"]["unknownTermsAdded"] == ["阔香石"]
+    assert "待人工确认的建议：扩香石" in client.fetch().pending_contexts["阔香石"]
     assert report["roundOne"]["report"] == "correction-semantic-report.json"
     assert report["roundTwo"]["report"] == "correction-lexicon-apply-report.json"
 

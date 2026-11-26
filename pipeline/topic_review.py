@@ -12,8 +12,10 @@ from .core.job import job_dir, read_manifest, update_manifest
 from .core.utils import is_punct, ms_to_clock, read_json, write_json
 from .ip_profiles import profile_from_manifest
 from .isolated_agent import IsolatedAgentError, fingerprint, input_bytes, run_task
-from .isolated_topics import AUDIT_JSON, INSTRUCTIONS as PRODUCER_INSTRUCTIONS, enabled, source_rows
-from .topic_agent import (CANDIDATES_JSON, LEGACY_MIN_DURATION_S, MIN_DURATION_S, TopicProposalError, source_fingerprint,
+from .isolated_topics import (AUDIT_JSON, INSTRUCTIONS as PRODUCER_INSTRUCTIONS, enabled,
+                              five_dimension_review, source_rows)
+from .topic_agent import (CANDIDATES_JSON, CLIP_EXCERPT_REVIEW_RULES, LEGACY_MIN_DURATION_S, MIN_DURATION_S,
+                          TopicProposalError, source_fingerprint,
                           validate_topic_payload, _normalize_overlap_reason)
 from .clip_hooks import HookError, highlight_text, hook_rows, normalize_hook
 from .opening_search import INSTRUCTIONS as SEARCH_INSTRUCTIONS, select_hooks
@@ -21,9 +23,25 @@ from .post_review_dedup import finalize as finalize_overlaps, validate_audit as 
 from .topic_rounds import current_round, require_current_round
 
 REPORT_JSON = "topic-review-report.json"
+REVIEW_RULES_VERSION = 3
+# Reports created before excerpt-aware review keep their recorded rule identity.
+LEGACY_RULES_FINGERPRINTS = {
+    "standard": "34d359ac817dc5052365124b0aa76909d156c3973a464e52dec07dc2a5854477",
+    "bodyPayoff": "5e129cd39e3afd0180c7d35f76fcdecebb3c7c9cb8f323fce8c48c0dbf30a51c",
+    "bodyFirst": "b1d52d6554933f37b89e63dcf15ccef1d8e394b405bf6830226dff28e4192073",
+    "fiveDimension": "dc629064e2ead4a5f837622f75cb63f30a84baac27a46a0f314ffd8a9e3b5f11",
+}
+VERSION_TWO_RULES_FINGERPRINTS = {
+    "standard": "714863164874fde60718136629443722643d37142dda6e11e12f749a527acd5d",
+    "bodyPayoff": "644ce1a6929ea451a6bf1a4ab82fc0b09947c8b4d156b30f585c983985fd9077",
+    "bodyFirst": "c92ab8b5c9b12812e951ff39731b7778f544910c73dfe1660c8b5991f6a40bbe",
+    "fiveDimension": "720a2c5445cb36ef38f3ac8b00e3910031705e563b163d0a20735902655e65e8",
+}
 INTERACTIONS = ("comments", "saves", "shares", "follows")
+CORE_DIMENSIONS = ("audience", "opening", "sustained", "payoff", "accountFit")
 DIMENSIONS = ("audience", "opening", "sustained", "payoff", *INTERACTIONS, "accountFit", "commercialValue")
 LEVELS = {"strong", "medium", "weak", "unknown"}
+PASS_LEVELS = {"strong", "medium"}
 OPENING_INSTRUCTIONS = """你只审核观众最初会听到的真实开头，不能看到后文，也不能猜后文能兑现什么。
 场景是已拍摄的直播切片，只能使用原开头或片内<=5秒原话高光，不允许改稿或补录。
 相关目标观众在第一两句话中感到有关、好奇、有反差、情绪或用途之一，即可有继续理由；
@@ -48,7 +66,7 @@ INSTRUCTIONS = """你是没有参加选题的独立审核者。材料只有实�
 不要为修开头把完整正文缩成不足40秒；只有正文确实不完整、跑题或省略关键条件才建议调边界。
 先仅依据opening判断谁会停下、为何继续；后文精彩不能反过来证明开头有效。再检查body能否独立讲清
 一个意思，以及context是否显示被省略的关键条件、否定或转折。完整故事、独立分点和相邻分点组合
-都可能完整，不要求讲完原论述所有分点；承诺三个原因只讲一个则须修复。判断内容侧传播潜力，
+都可能完整，保留整套方法的介绍和其中一部分时，按当前分点的理解与观看价值判断。判断内容侧传播潜力，
 不预测播放量，不把争议自动当成有价值，也不要求同时具备评论/收藏/转发。不要核验观点客观真伪。
 openingAssessment 是另一个只看开头的会话已经作出的判断，必须原样保留在opening维度，不能用后文抬高。
 分别判断评论(表态/经历)、收藏(将来使用)、转发(帮助他人/表达自己)、关注(期待持续供给)，不能合成分享总分，
@@ -63,7 +81,8 @@ openingAssessment 是另一个只看开头的会话已经作出的判断，必�
 "repairable":true/false,"repairInstruction":"若现有原文中调整边界或高光能修复，写明确动作"}。
 每个非unknown维度至少给一处body原文证据；unknown必须解释缺什么，不猜测。不得给总分。
 没有足够上下文判断原意或关键指代时needsHuman=true。无法仅靠现有连续原话修复就repairable=false。
-不要修改、重写或补造原话。"""
+不要修改、重写或补造原话。
+""" + CLIP_EXCERPT_REVIEW_RULES
 RULES_FP = fingerprint({"instructions": INSTRUCTIONS, "openingInstructions": OPENING_INSTRUCTIONS,
                         "openingSearch": SEARCH_INSTRUCTIONS, "gate": "source-only-story-first-v3"})
 BODY_PAYOFF_INSTRUCTIONS = """
@@ -71,7 +90,8 @@ BODY_PAYOFF_INSTRUCTIONS = """
 再在 evidence 中引用使这句话成立的正文原话。核对细节是否直接支持该收获，不能用旁边的故事、标题或后续预告补足。
 具体观察、有辨识度且讲清的观点、故事、亲身经历、解释或办法均可成立。与观点有关的案例、实际行动、结果、
 对照、适用对象或理由都能支撑展开。只要一个较小观点已经讲清，就按这个观点评价，不强求教程或大结论。
-若主要内容只提出问题、预告后续、重复笼统断言，或具体细节和主张的关系没有讲清，指出缺了什么再判断收获等级。
+若主要内容只有空泛承诺、重复笼统断言，或具体细节和主张的关系没有讲清，指出缺了什么再判断收获等级。
+课程预告、部分步骤或具体选择信息按已经讲出的内容评估，完整学习可由课程承接。
 标题是否忠实另作判断，标题的问题不能当作正文收获不足的证据。仅因这项取证要求，不建议改写或重切正文。
 """
 BODY_PAYOFF_RULES_FP = fingerprint({"baseRules": RULES_FP, "bodyPayoffInstructions": BODY_PAYOFF_INSTRUCTIONS})
@@ -80,19 +100,91 @@ BODY_FIRST_INSTRUCTIONS = """你是直播切片的独立正文审核员，判断
 正文能独立讲清一个意思且没有因截取改变原意，并有明确收获，就保留。具体观察、讲清的观点、故事、
 亲身经历、解释或办法都可以成立。案例、实际行动、结果、对照、适用对象或理由均可支撑收获。
 较小但已经讲清的观点也算，不强求教程或大结论。只有提问、预告、泛泛断言，或细节与观点没有可辨认的关联，
-且没有独立讲清的较小内容时，收获不足。节奏慢、口语重复、直播互动或入口弱，不能单独决定去留。
+且没有独立讲清的较小内容时，收获不足。具体课程选择信息也可形成收获，课程承接和销售引导可以保留。
+节奏慢、口语重复、直播互动或入口弱，不能单独决定去留。
 只有断点、指代或跳转妨碍理解或改变原意，才判不完整或不忠实。不要核查事实、改稿、补录或重切正文。
 只输出JSON：{"complete":true或false,"faithful":true或false,"hasPayoff":true或false,
 "takeaway":"一句话说明观众能带走什么；若没有，写明实际说了什么",
-"reason":"说明判定依据或缺失的关键内容","evidence":[{"index":正文U编号,"quote":"正文连续原话"}]}。"""
+"reason":"说明判定依据或缺失的关键内容","evidence":[{"index":正文U编号,"quote":"正文连续原话"}]}。
+""" + CLIP_EXCERPT_REVIEW_RULES
 BODY_FIRST_RULES_FP = fingerprint({"baseRules": RULES_FP, "bodyFirstInstructions": BODY_FIRST_INSTRUCTIONS,
                                     "packaging": "locked-body-v1"})
+FIVE_DIMENSION_INSTRUCTIONS = """你是直播/课程短视频切片的独立正文审核员。你的任务是逐条判断锁定正文是否值得进入待选池，按内容证据审核，不凑数、不设通过或淘汰比例。你没有参加选题，不采纳选题者自评，也不参与本轮最终验收。
+
+【输入与证据范围】
+输入应包含：候选标识、带全局U编号的锁定正文、必要前后文、拟发布账号及其定位。正文是已经拍摄的连续原话，不能改稿、补录、补造过渡或修改边界。前后文只用于核对指代、条件、转折和原意，不能为正文补出观看收获。标题、封面、讲者名望、选题者评价和预期销量不能替正文证明价值。
+目标观众默认是未关注作者、未决定买课、但与此话题有关的短视频用户。不要默认他们已信任讲者、想听完整课程介绍、愿意等到付费后获得价值。也不要要求内容吸引所有陌生人或面向大众。
+
+【锁定的放行条件，不得改动】
+complete=true、faithful=true，且 audience、opening、sustained、payoff、accountFit 五项全部达到 medium 或 strong，decision 才是 pass；其他情况 decision=reject。unknown 不能放行。五项不相互补偿，不打总分。weak 是正常且必要的判断，须指出具体不足；不能因为找得到一句相关原文就抬为 medium。
+
+【完整与忠实】
+按当前片段已经承担的具体意思或分点判断完整性。现场/课程切片可以先介绍四步只讲其中一步，也可以保留课程预告、购买引导和后续学习承接。不因整套方法没讲完、没有教程、没有宏大结论、尾部开始新话题而机械判不完整。
+当前分点理解所需的关键指代、背景、条件、否定、转折或必要解释被截断，确实造成不明、误解或改变原意时，才判相应不完整或不忠实。指出缺失怎样影响当前意思，不能只说“缺后文”。尾部新话题只有在其截断妨碍当前片段理解或歪曲当前意思时才构成问题。不要把内容平淡或收获不足写成不完整。
+有足够材料支持当前意思且无截取歪曲迹象时可判 true，不要求核验学科观点、经历或宣传事实的客观真伪。若确实缺少核对关键原意所必需的上下文，应在 reason 明示缺失及不确定之处，不能编造其内容，也不能把该不确定性包装成已发现歪曲；未能确认满足放行条件则不放行。
+
+【五项评级】
+通用含义：strong=正文证据直接、有力地支撑该维度，对相关陌生观众的价值关系清楚；medium=正文证据明确且足够，该维度的最低观看理由确实成立；weak=可见材料不足以成立，须说清从证据到结论缺了哪一环；unknown=缺少必要输入，须说明具体缺什么。strong 不要求固定数量的案例、技巧或证据。medium 不是“沾边即可”，weak 不是播放量预测。
+
+audience 受众：说明具体谁在什么情境下为什么关心这段已讲出的内容。medium 要有正文支持的具体处境、兴趣、疑问或选择任务与实际内容的联系；strong 是这种联系直接而鲜明。仅把“成长人群/想变好的人/课程潜在用户”当受众，或从广告性质推断人人想了解价格，不够。具体专业受众、小众兴趣和情绪处境都允许；人群规模不是门槛。不要用“已信任老师、已想报名”填补缺口。
+
+opening 正文入口潜力：只判断正文是否存在使上述相关陌生观众产生关联、好奇、情绪或期待的可引用原话。medium 要说清那段原话让谁期待继续听到什么，以及为什么与他们有关；strong 是关系和继续理由直接显露。仅有“下面很重要”“课程会教你”“我有很多经验”、普通转场或有疑问句式，不自动成立。专业对象未介绍、代词出现、结论尚未揭晓不单独构成 weak；只有问题或张力本身无法辨认才构成缺陷。本项不是实际前五秒评级，不要求此时选高光、证明它恰好不超过五秒或用原五秒决定正文去留。
+
+sustained 持续观看：说明正文如何继续回答、发展或兑现上述兴趣。medium 要有与观众关心点相关的实际新增内容，例如解释让人更明白、对照使差异可判断、故事的行动/后果推进、具体观察深化一个小观点、经验中的反应或情绪变化；strong 是推进清楚且有力。必须说出“从什么推进到什么，新增了什么，为什么观众仍有理由继续”。按时间、章节、权益或履历罗列只是形式，不能凭“先A再B最后C”判 medium。重复宣称好、有经验、会教你，即使顺序清楚也不自动形成推进。允许口语重复、节奏慢或直播互动；只在这些导致缺少足够的实质推进时判 weak，不要求每句话都有新知识。
+
+payoff 观看收获：用一句话说清正文看完已经交付什么，再引原话验证。medium 可以是较小但讲清的观点、具体观察、经历、故事、情绪理解、部分步骤或课程选择信息；不强求教程、操作建议或大结论。strong 是收获的意义与支撑直接而有力。不得把“知道讲者有经验/课程多少钱/有多少权益/品牌有某功能”自动当作足够收获：要进一步说明这些已讲出的信息具体帮助谁澄清什么、判断什么、体验到什么，以及正文怎样支持这种用途。不能把一句评价换成更漂亮的总结，不能把“以后会教你”写成已学会。
+课程广告可通过：正文确实给出具体的购买判断信息、与需求有关的差异、可理解的依据、问题解释或体验，使未决定购买的人已获得一项具体价值；并且其他四项也达标。价格、权益、履历、功能可以是这种价值的组成部分，但名词具体或数字精确本身不够。若一段价格/权益信息已足以让特定处境的人判断预算、适用性或选择差异，不得因它是广告而拒绝；不能额外要求展示完整课程、竞争产品、学术证据或实际销量。
+若内容只剩笼统承诺、权威自述、促销催促，或列出细节却没让其对目标观众的意义成立，payoff=weak，明确缺失的价值连接。讲者声称的资历可以被如实描述为声称；不因审核不核真伪就把声称当成已展示的能力证明。
+
+accountFit 账号匹配：依据给定账号定位，说明正文的具体主题、表达或受众怎样匹配。medium 要有明确足够的对应；strong 是对应直接有力。不能仅凭素材来自该讲者、属于商业广告、账号可卖课或“都是成长内容”判达标。账号匹配不替代观看价值，卖的是本账号产品也不自动匹配。缺少账号定位且无法从输入确定时为 unknown，说明缺失；不能猜账号画像。
+
+【必须做的反证与每条必答】
+先提出最有力的淘汰理由，再核对正文能否反驳它。若通过理由仅是复述内容，或者撤掉“相信讲者/已经想买”后便不成立，应回到相应维度降级。也要检查淘汰理由是否只是“广告/没讲完整套/不是教程/原开头弱”等被明确允许的事项；不能据这些理由淘汰。
+每条在顶层 reason 中用清楚的文字回答以下问题，沿用现有字段，不增加顶层字段：
+1. 受众与情境：具体谁，在什么处境或兴趣下关心什么？
+2. 已交付价值：正文已经交付了什么，观众能具体带走什么？若没有，直说实际只说了什么以及缺口。
+3. 正文推进：从什么推进到什么，新增内容如何维持观看？若只有罗列或重复，直说。
+4. 最强淘汰理由及反证：最有力的反对理由是什么，正文的哪项实质内容能反驳，还是不能反驳？不能用“有相关内容/有细节/有顺序”空泛回应。
+同时明确 complete/faithful 的根据、未达标维度与判定。维度 reason 要解释该维度的证据为何足够或不足；同一原话可以支撑多个维度，但须分别解释，不能用同一句空泛理由替代独立判断。不得从别条素材、未来课程或未提供画面借证。
+
+【开头后置流程】
+只在正文通过后，由另一独立会话处理实际原五秒。原五秒弱，可在正文内找不超过五秒的连续原话高光，前置后接回锁定正文；找不到就保留原开头，正文仍进入待选。不得反过来用原五秒弱、找不到高光淘汰已通过正文，也不得为修开头缩切正文。本次只给正文五维结论，不写标题、不选高光。
+
+【输出格式】
+只返回一个 JSON 对象，保留旧 schema。complete、faithful 为布尔值；decision 只取 pass 或 reject；dimensions 恰为以下五项；各 level 只取 strong、medium、weak、unknown。
+{
+  "complete": true,
+  "faithful": true,
+  "takeaway": "一句话写实际已交付收获；无足够收获时如实说明实际内容",
+  "reason": "受众与情境：……；已交付价值：……；正文推进：……；最强淘汰理由及反证：……；完整与忠实：……；判定：……",
+  "evidence": [{"index": 123, "quote": "正文连续原话"}],
+  "dimensions": {
+    "audience": {"level": "medium", "reason": "本维度具体根据与证据到结论的联系", "evidence": [{"index": 123, "quote": "正文连续原话"}]},
+    "opening": {"level": "medium", "reason": "正文入口潜力的具体根据", "evidence": [{"index": 123, "quote": "正文连续原话"}]},
+    "sustained": {"level": "medium", "reason": "具体新增与推进为何足够", "evidence": [{"index": 123, "quote": "正文连续原话"}]},
+    "payoff": {"level": "medium", "reason": "实际收获及直接支持关系", "evidence": [{"index": 123, "quote": "正文连续原话"}]},
+    "accountFit": {"level": "medium", "reason": "正文证据与给定账号定位的对应", "evidence": [{"index": 123, "quote": "正文连续原话"}]}
+  },
+  "decision": "pass"
+}
+上例只说明结构，不预设评级或判定。顶层 evidence 必须有正文证据；每个非 unknown 维度至少引用一处正文连续原话，弱项也引用能显示不足的实际内容并解释缺口。index 必须对应输入的全局U编号，quote 必须是对应正文原话中的连续引语，不能拼接、改字或编造。unknown 的 evidence 可为空，但必须解释缺失。完整性与原意核对可在 reason 中点明前后文编号及影响，不能拿前后文充当维度收获证据。最终复核 decision 与 complete/faithful、五项 level 严格一致。
+"""
+FIVE_DIMENSION_RULES_FP = fingerprint({"baseRules": BODY_FIRST_RULES_FP,
+                                        "instructions": FIVE_DIMENSION_INSTRUCTIONS})
 
 
-def _rules_fingerprint(policy: dict) -> str:
-    if policy.get("bodyFirstReview") is True:
-        return BODY_FIRST_RULES_FP
-    return BODY_PAYOFF_RULES_FP if policy.get("bodyPayoffEvidence") is True else RULES_FP
+def _rules_fingerprint(policy: dict, *, version: int = REVIEW_RULES_VERSION) -> str:
+    versions = {1: LEGACY_RULES_FINGERPRINTS, 2: VERSION_TWO_RULES_FINGERPRINTS, REVIEW_RULES_VERSION: {
+        "standard": RULES_FP, "bodyPayoff": BODY_PAYOFF_RULES_FP,
+        "bodyFirst": BODY_FIRST_RULES_FP, "fiveDimension": FIVE_DIMENSION_RULES_FP}}
+    if type(version) is not int or version not in versions:
+        raise IsolatedAgentError("不支持的选题审核规则版本")
+    fingerprints = versions[version]
+    if five_dimension_review(policy):
+        return fingerprints["fiveDimension"]
+    if policy.get("bodyFirstReview") is True or policy.get("wholeSource") is True:
+        return fingerprints["bodyFirst"]
+    return fingerprints["bodyPayoff"] if policy.get("bodyPayoffEvidence") is True else fingerprints["standard"]
 
 
 def _evidence(items, rows: dict, *, required=True):
@@ -107,25 +199,48 @@ def _evidence(items, rows: dict, *, required=True):
             raise IsolatedAgentError("审核证据不是提供的原文连续引语")
 
 
-def _body_verdict(result: dict, body: list) -> str:
-    fields = ("complete", "faithful", "hasPayoff")
+def _body_verdict(result: dict, body: list, *, five_dimensions: bool) -> str:
+    fields = ("complete", "faithful") if five_dimensions else ("complete", "faithful", "hasPayoff")
     if any(type(result.get(key)) is not bool for key in fields):
-        raise IsolatedAgentError("正文审核缺少完整、忠实或收获结论")
+        raise IsolatedAgentError("正文审核缺少必填的布尔结论")
     if any(not isinstance(result.get(key), str) or not result[key].strip() for key in ("takeaway", "reason")):
         raise IsolatedAgentError("正文审核缺少收获或理由")
-    _evidence(result.get("evidence"), {row["index"]: row for row in body})
-    return "pass" if all(result[key] for key in fields) else "reject"
+    rows = {row["index"]: row for row in body}
+    _evidence(result.get("evidence"), rows)
+    passed = all(result[key] for key in fields)
+    if five_dimensions:
+        dimensions = result.get("dimensions")
+        if not isinstance(dimensions, dict):
+            raise IsolatedAgentError("正文审核缺少五项评级")
+        _validate_dimensions(dimensions, CORE_DIMENSIONS, rows)
+        passed = passed and all(dimensions[key]["level"] in PASS_LEVELS for key in CORE_DIMENSIONS)
+    return "pass" if passed else "reject"
 
 
-def _body_presentation(result: dict, opening: dict) -> dict:
+def _body_presentation(result: dict, opening: dict, *, five_dimensions: bool) -> dict:
     dimensions = {key: {"level": "unknown", "reason": "本轮仅审核正文是否可独立保留", "evidence": []}
                   for key in DIMENSIONS}
+    if five_dimensions:
+        dimensions.update({key: result["dimensions"][key] for key in CORE_DIMENSIONS})
+    else:
+        dimensions["payoff"] = {"level": "medium" if result["hasPayoff"] else "weak",
+                                "reason": result["takeaway"], "evidence": result["evidence"]}
     dimensions["opening"] = opening
-    dimensions["payoff"] = {"level": "medium" if result["hasPayoff"] else "weak",
-                            "reason": result["takeaway"], "evidence": result["evidence"]}
     return {"complete": result["complete"], "faithful": result["faithful"],
             "needsHuman": False, "repairable": False, "summary": result["reason"],
             "completenessReason": result["reason"], "evidence": result["evidence"], "dimensions": dimensions}
+
+
+def _validate_dimensions(dimensions: dict, names: tuple, body: dict) -> None:
+    if not isinstance(dimensions, dict):
+        raise IsolatedAgentError("正文审核缺少各项评级")
+    for name in names:
+        item = dimensions.get(name)
+        if (not isinstance(item, dict) or not isinstance(item.get("level"), str)
+                or item["level"] not in LEVELS or not isinstance(item.get("reason"), str)
+                or not item["reason"].strip()):
+            raise IsolatedAgentError(f"审核维度 {name} 不完整")
+        _evidence(item.get("evidence"), body, required=item["level"] != "unknown")
 
 
 def validate_result(result: dict, material: dict, *, binary=False) -> str:
@@ -140,22 +255,16 @@ def validate_result(result: dict, material: dict, *, binary=False) -> str:
     available = {**body, **{row["index"]: row for row in material["context"]}}
     _evidence(result.get("evidence"), available)
     dimensions = result.get("dimensions") or {}
-    for name in DIMENSIONS:
-        item = dimensions.get(name) or {}
-        if item.get("level") not in LEVELS or not str(item.get("reason") or "").strip():
-            raise IsolatedAgentError(f"审核维度 {name} 不完整")
-        _evidence(item.get("evidence"), body, required=item["level"] != "unknown")
+    _validate_dimensions(dimensions, DIMENSIONS, body)
     if binary and (result["needsHuman"] or any(
-            dimensions[name]["level"] == "unknown"
-            for name in ("audience", "opening", "sustained", "payoff", "accountFit"))):
+            dimensions[name]["level"] == "unknown" for name in CORE_DIMENSIONS)):
         return "repair" if result["repairable"] and result.get("repairInstruction") else "reject"
     if result["needsHuman"]:
         return "needs_human"
-    core = ("audience", "opening", "sustained", "payoff", "accountFit")
-    if any(dimensions[name]["level"] == "unknown" for name in core):
+    if any(dimensions[name]["level"] == "unknown" for name in CORE_DIMENSIONS):
         return "needs_human"
     passed = (result["complete"] and result["faithful"]
-              and all(dimensions[name]["level"] in {"strong", "medium"} for name in core))
+              and all(dimensions[name]["level"] in PASS_LEVELS for name in CORE_DIMENSIONS))
     if passed:
         return "pass"
     if result["repairable"]:
@@ -234,6 +343,12 @@ def _inputs(batch_id: str):
     audit = read_json(directory / AUDIT_JSON)
     require_current_round(manifest, payload, audit)
     candidates = payload.get("candidates") or []
+    if (manifest["isolatedTopics"].get("wholeSource") is True
+            and (audit.get("wholeSource") is not True or len(candidates) != 1
+                 or candidates[0].get("startUtteranceIndex") != 0
+                 or candidates[0].get("endUtteranceIndex") != len(rows) - 1
+                 or candidates[0].get("hook") is not None)):
+        raise IsolatedAgentError("整条口播审核必须使用唯一的全段候选")
     if (payload.get("sourceFingerprint") != source_fingerprint(rows)
             or audit.get("sourceFingerprint") != payload["sourceFingerprint"]
             or audit.get("candidatesFingerprint") != fingerprint(candidates)
@@ -244,9 +359,11 @@ def _inputs(batch_id: str):
 
 def load_report(batch_id: str) -> dict:
     manifest, directory, rows, candidates, audit = _inputs(batch_id)
-    rules_fp = _rules_fingerprint(manifest["isolatedTopics"])
-    body_first = rules_fp == BODY_FIRST_RULES_FP
     report = read_json(directory / REPORT_JSON)
+    policy = manifest["isolatedTopics"]
+    rules_fp = _rules_fingerprint(policy, version=report.get("reviewRulesVersion", 1))
+    five_dimensions = five_dimension_review(policy)
+    body_first = policy.get("wholeSource") is True or policy.get("bodyFirstReview") is True
     require_current_round(manifest, report)
     if (report.get("sourceFingerprint") != source_fingerprint(rows)
             or report.get("candidatesFingerprint") != fingerprint(candidates)
@@ -296,10 +413,21 @@ def load_report(batch_id: str) -> dict:
                     "startUtteranceIndex", "endUtteranceIndex", "account")):
                 raise IsolatedAgentError("正文优先审核不得改变正文范围或账号")
             body_review = item.get("bodyReview") or {}
-            verdict = _body_verdict(body_review, material["body"])
-            if result != _body_presentation(body_review, item["openingAssessment"]):
+            verdict = _body_verdict(body_review, material["body"], five_dimensions=five_dimensions)
+            if result != _body_presentation(body_review, item["openingAssessment"],
+                                            five_dimensions=five_dimensions):
                 raise IsolatedAgentError("展示结论与正文审核不一致")
-            if verdict == "pass" and not item.get("deduplication"):
+            if "titleFailure" in item:
+                failure = item["titleFailure"]
+                if (verdict != "pass" or item.get("deduplication") or not isinstance(failure, dict)
+                        or not isinstance(failure.get("reason"), str) or not failure["reason"].strip()
+                        or not isinstance(failure.get("sessionIds"), list)
+                        or len(failure["sessionIds"]) != 2
+                        or failure["sessionIds"][0] == failure["sessionIds"][1]
+                        or any(session not in ids for session in failure["sessionIds"])):
+                    raise IsolatedAgentError("标题待处理缺少可核验的失败收据")
+                verdict = "needs_human"
+            elif verdict == "pass" and not item.get("deduplication"):
                 title = effective.get("titleAudit") or {}
                 if (not effective.get("publishTitle") or title.get("title") != effective["publishTitle"]
                         or not effective.get("shortTitle") or title.get("shortTitle") != effective["shortTitle"]
@@ -329,13 +457,49 @@ def locked_highlight(candidate: dict, utterances: list) -> str:
     return highlight_text(hook, utterances)
 
 
+def controller_selection(batch_id: str, report: dict) -> dict | None:
+    path = job_dir(batch_id) / "topic-controller-selection.json"
+    if not path.exists():
+        return None
+    decision = read_json(path)
+    # Keep the independent review as evidence. This decision only admits a
+    # previously published, single rejected candidate to the teacher's queue.
+    items = report["items"]
+    if (decision.get("batchId") != batch_id
+            or decision.get("reportFingerprint") != fingerprint(report)
+            or decision.get("status") != "待选"
+            or not isinstance(decision.get("recordId"), str) or not decision["recordId"]
+            or len(items) != 1 or items[0]["decision"] != "reject"
+            or decision.get("topicIndex") != items[0]["topicIndex"]
+            or report["approvedCandidates"]):
+        raise IsolatedAgentError("总控待选决定与原审核不一致")
+    return decision
+
+
+def production_candidates(batch_id: str, report: dict) -> list:
+    if controller_selection(batch_id, report):
+        return [report["items"][0]["effectiveCandidate"]]
+    return report["approvedCandidates"]
+
+
+def eligible_topic_indexes(batch_id: str | None, report: dict) -> set[int]:
+    indexes = {item["topicIndex"] for item in report["items"] if item["decision"] == "pass"}
+    decision = controller_selection(batch_id, report) if batch_id else None
+    if decision:
+        indexes.add(decision["topicIndex"])
+    return indexes
+
+
 def require_plan_review(batch_id: str) -> None:
     from .review_presentation import ROW_FIELDS, presentation
     from .isolated_topics import human_review_required
     expected_status = "待选" if human_review_required(read_manifest(batch_id)) else "选中"
     report = load_report(batch_id)
+    controller_admitted = controller_selection(batch_id, report)
+    if controller_admitted:
+        expected_status = "待选"
     directory = job_dir(batch_id)
-    approved = {item["topicIndex"]: item for item in report["approvedCandidates"]}
+    approved = {item["topicIndex"]: item for item in production_candidates(batch_id, report)}
     decisions = {item["topicIndex"]: item for item in report["items"]}
     plan = read_json(directory / "semantic-plan.json")
     rows = read_json(directory / "feishu-rows.json")["rows"]
@@ -354,7 +518,9 @@ def require_plan_review(batch_id: str) -> None:
         expected_body = "\n".join(
             f"[{ms_to_clock(u['start_time'], with_ms=False)}] {u['text']}"
             for u in utterances[candidate["startUtteranceIndex"]:candidate["endUtteranceIndex"] + 1])
-        if (row.get("status") != expected_status or row.get("content") != expected_body
+        already_selected = (controller_admitted and row.get("status") == "选中"
+                            and row.get("recordId") == controller_admitted["recordId"])
+        if ((row.get("status") != expected_status and not already_selected) or row.get("content") != expected_body
                 or row.get("highlightContent") != locked_highlight(candidate, utterances)):
             raise IsolatedAgentError("飞书待推送内容或开头与审核版本不一致")
         display = presentation(decisions[row["index"]], report, utterances)
@@ -367,14 +533,16 @@ def run(batch_id: str, *, execute=run_task, prepare_candidate=None, binary=False
         raise IsolatedAgentError("审核并发只允许1或2")
     manifest, directory, utterances, candidates, audit = _inputs(batch_id)
     policy = manifest.get("isolatedTopics") or {}
-    body_first = policy.get("bodyFirstReview") is True
+    whole_source = policy.get("wholeSource") is True
+    body_first = whole_source or policy.get("bodyFirstReview") is True
+    five_dimensions = five_dimension_review(policy)
     binary = body_first or binary or policy.get("binaryDecisions", False)
     body_payoff_evidence = policy.get("bodyPayoffEvidence") is True
     # Older generation audits predate the duration snapshot and used 40 seconds.
     min_duration_s = audit.get("minDurationSeconds", LEGACY_MIN_DURATION_S)
     full_instructions = INSTRUCTIONS.replace(f"{LEGACY_MIN_DURATION_S:g}秒", f"{min_duration_s:g}秒")
     full_instructions += BODY_PAYOFF_INSTRUCTIONS if body_payoff_evidence else ""
-    search_enabled = policy.get("openingSearch", False)
+    search_enabled = not whole_source and policy.get("openingSearch", False)
     budget = int(policy.get("requestBytes", 24000))
     if execute is run_task:
         def execute(folder, task_id, prompt, material):
@@ -477,7 +645,7 @@ def run(batch_id: str, *, execute=run_task, prepare_candidate=None, binary=False
             sessions += ids
             evaluations.append({"hook": hook, "assessment": receipt["result"], "sessionIds": ids})
             level = receipt["result"]["level"]
-            if rank[level] > rank[best_opening["level"]] and (not body_first or level in {"medium", "strong"}):
+            if rank[level] > rank[best_opening["level"]] and (not body_first or level in PASS_LEVELS):
                 best, best_opening, best_receipt = variant, receipt["result"], receipt
         search_audit.update(originalHook=candidate.get("hook"), selectedHook=best.get("hook"),
                             evaluations=evaluations, bodyPreserved=True)
@@ -488,38 +656,66 @@ def run(batch_id: str, *, execute=run_task, prepare_candidate=None, binary=False
 
     def evaluate_body(candidate):
         index = candidate["topicIndex"]
+        if five_dimensions:
+            candidate = {**candidate, "hook": None}
         material = blind_material(candidate, utterances)
         body_input = {key: material[key] for key in ("body", "context")}
+        instructions = BODY_FIRST_INSTRUCTIONS
+        if five_dimensions:
+            body_input["account"] = material["account"]
+            body_input["accountPositioning"] = {
+                account: {"accountName": account,
+                          "fixedTopicTags": profile["fixedTagsByAccount"].get(account, [])}
+                for account in material["account"]}
+            instructions = FIVE_DIMENSION_INSTRUCTIONS
+        if whole_source:
+            instructions += "\n这是一条完整月运口播；保留各分点、结论及原有片尾，检查整体语义是否自洽。"
         task = f"body-{index:04d}"
-        receipt = call(task, BODY_FIRST_INSTRUCTIONS, body_input)
+        receipt = call(task, instructions, body_input)
         sessions = [receipt["sessionId"]]
         try:
-            decision = _body_verdict(receipt["result"], body_input["body"])
+            decision = _body_verdict(receipt["result"], body_input["body"], five_dimensions=five_dimensions)
         except IsolatedAgentError as error:
-            receipt = call(task + "-schema2", BODY_FIRST_INSTRUCTIONS + "\n只纠正输出格式或引用错误。",
+            receipt = call(task + "-schema2", instructions + "\n只纠正输出格式或引用错误。",
                            {**body_input, "validationError": str(error)})
             sessions.append(receipt["sessionId"])
-            decision = _body_verdict(receipt["result"], body_input["body"])
+            decision = _body_verdict(receipt["result"], body_input["body"], five_dimensions=five_dimensions)
         body_review = receipt["result"]
-        opening = {"level": "unknown", "reason": "正文未通过，未评估开头",
+        opening = {"level": "unknown", "reason": "尚未评估开头",
                    "perceivedTopic": "未评估", "expectedValue": "未评估", "evidence": []}
         return {"topicIndex": index, "decision": decision, "sessionIds": sessions,
                 "effectiveCandidate": copy.deepcopy(candidate), "bodyReview": body_review,
-                "review": _body_presentation(body_review, opening), "openingAssessment": opening,
+                "review": _body_presentation(body_review, opening, five_dimensions=five_dimensions),
+                "openingAssessment": opening,
                 "repairHistory": [], "openingSearches": []}
+
+    def prepare_title(item, *, reserved_titles=()):
+        from .title_agent import TitleReviewOutputError, prepare_review_title
+
+        try:
+            effective, sessions = prepare_review_title(batch_id, item["effectiveCandidate"], utterances,
+                item["bodyReview"]["takeaway"], call, reserved_titles=reserved_titles,
+                publish_lexicon=publish_lexicon)
+        except TitleReviewOutputError as error:
+            item["sessionIds"].extend(error.session_ids)
+            item.update(decision="needs_human", titleFailure={"reason": str(error),
+                                                            "sessionIds": error.session_ids})
+            return None
+        item["sessionIds"].extend(sessions)
+        item["effectiveCandidate"] = effective
+        return effective
 
     def package_body(item):
         if item["decision"] != "pass":
             return item
-        candidate = item["effectiveCandidate"]
+        effective = prepare_title(item)
+        if effective is None:
+            return item
         takeaway = item["bodyReview"]["takeaway"]
-        effective, sessions = prepare_review_title(batch_id, candidate, utterances, takeaway, call,
-                                                   publish_lexicon=publish_lexicon)
-        item["sessionIds"].extend(sessions)
         receipt, sessions = judge_opening(effective, task_id=f"open-{item['topicIndex']:04d}")
         item["sessionIds"].extend(sessions)
         opening = receipt["result"]
-        item["initialReview"] = _body_presentation(item["bodyReview"], opening)
+        item["initialReview"] = _body_presentation(item["bodyReview"], opening, five_dimensions=five_dimensions)
         if search_enabled and opening["level"] in {"weak", "unknown"}:
             current_hook = effective.get("hook")
             effective, _, opening, sessions, search = search_opening(
@@ -530,7 +726,7 @@ def run(batch_id: str, *, execute=run_task, prepare_candidate=None, binary=False
                 item["repairHistory"].append({"kind": "opening_selection", "instruction": "改用片内原话开头",
                                               "beforeRange": search["bodyRange"], "afterRange": search["bodyRange"]})
         item.update(effectiveCandidate=effective, openingAssessment=opening,
-                    review=_body_presentation(item["bodyReview"], opening))
+                    review=_body_presentation(item["bodyReview"], opening, five_dimensions=five_dimensions))
         return item
 
     def evaluate(candidate):
@@ -659,7 +855,7 @@ def run(batch_id: str, *, execute=run_task, prepare_candidate=None, binary=False
     dedup_audit = finalize_overlaps(decisions, candidates, utterances, call, budget=budget)
     if body_first:
         from . import config
-        from .title_agent import load_publish_lexicon, prepare_review_title
+        from .title_agent import load_publish_lexicon
         publish_lexicon = None
         if (config.CORRECTION_LEXICON_BASE_TOKEN and config.CORRECTION_LEXICON_TABLE_ID
                 and any(item["decision"] == "pass" for item in decisions)):
@@ -671,11 +867,9 @@ def run(batch_id: str, *, execute=run_task, prepare_candidate=None, binary=False
                 continue
             candidate = item["effectiveCandidate"]
             if candidate["publishTitle"] in used_titles:
-                candidate, sessions = prepare_review_title(batch_id, candidate, utterances,
-                    item["bodyReview"]["takeaway"], call, reserved_titles=sorted(used_titles),
-                    publish_lexicon=publish_lexicon)
-                item["effectiveCandidate"] = candidate
-                item["sessionIds"].extend(sessions)
+                candidate = prepare_title(item, reserved_titles=sorted(used_titles))
+                if candidate is None:
+                    continue
             used_titles.add(candidate["publishTitle"])
     approved = [item["effectiveCandidate"] for item in decisions if item["decision"] == "pass"]
     # Keep original stable D indices while checking duplicate boundaries across the approved set.
@@ -684,9 +878,10 @@ def run(batch_id: str, *, execute=run_task, prepare_candidate=None, binary=False
             "sourceFingerprint": source_fingerprint(utterances),
             "proposals": [{**c, "topicIndex": i} for i, c in enumerate(approved, 1)]},
             utterances, batch_id=batch_id, fingerprint=source_fingerprint(utterances),
-            profile=profile, min_duration_s=min_duration_s)
+            profile=profile, min_duration_s=min_duration_s, whole_source=whole_source)
         approved = [{**original, **c, "topicIndex": original["topicIndex"]} for c, original in zip(validated, approved)]
-    report = {"version": 2, "binaryDecisions": binary, "batchId": batch_id, "reviewedAt": int(time.time() * 1000),
+    report = {"version": 2, "reviewRulesVersion": REVIEW_RULES_VERSION,
+        "binaryDecisions": binary, "batchId": batch_id, "reviewedAt": int(time.time() * 1000),
         "sourceFingerprint": source_fingerprint(utterances),
         "topicRoundKey": active_round["key"],
         "candidatesFingerprint": fingerprint(candidates), "generationAuditFingerprint": fingerprint(audit),

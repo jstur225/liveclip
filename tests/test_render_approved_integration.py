@@ -1,3 +1,4 @@
+from concurrent.futures import ThreadPoolExecutor
 import json
 import shutil
 import subprocess
@@ -5,8 +6,8 @@ import subprocess
 import pytest
 
 from pipeline.config import FFMPEG_BIN, FFPROBE_BIN, NODE_EXE, ROOT
-from pipeline.render import _probe_rendered_output, render_clip
-from pipeline.subtitle_reader import compile_approved_plan
+from pipeline.render import _probe_rendered_output, apply_render_policy, render_clip
+from pipeline.subtitle_reader import SubtitleReadbackError, compile_approved_plan
 
 
 def _words(text, start, end):
@@ -184,6 +185,82 @@ def test_newcut_renders_approved_text_and_removes_deleted_media(tmp_path):
         "-of", "default=noprint_wrappers=1:nokey=1", str(videos[0]),
     ], text=True).strip())
     assert 2.0 <= duration < 3.0
+
+
+@pytest.mark.skipif(not FFMPEG_BIN.exists() or not FFPROBE_BIN.exists(),
+                    reason="项目 ffmpeg 未安装")
+def test_whole_source_render_keeps_head_tail_and_internal_pauses(tmp_path):
+    if not shutil.which(str(NODE_EXE)) and not __import__("pathlib").Path(NODE_EXE).exists():
+        pytest.skip("Node.js 未安装")
+    video = tmp_path / "whole-source.mp4"
+    subprocess.run([
+        str(FFMPEG_BIN), "-y", "-loglevel", "error",
+        "-f", "lavfi", "-i", "color=c=black:s=320x240:r=25:d=4.2",
+        "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=44100:duration=4.2",
+        "-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac",
+        "-shortest", str(video),
+    ], check=True)
+    rows = [{
+        "start_time": start, "end_time": end, "text": text,
+        "words": _words(text, start, end),
+    } for start, end, text in [(500, 900, "第一句"), (2850, 3450, "第二句")]]
+    base_plan = [{
+        "index": 1, "title": "整片测试", "titleLines": ["整片测试"],
+        "startUtteranceIndex": 0, "endUtteranceIndex": 1, "hook": None,
+    }]
+    approved_row = {
+        "index": 1, "recordId": "rec-whole-source", "title": "D1｜整片测试",
+        "shortTitle": "整片测试", "videoDescription": "整片测试\n#测试",
+        "account": ["商学院商业号"], "status": "选中",
+        "highlightContent": "运用视频本身前5秒",
+        "content": "[00:00:00] 第一句\n[00:00:02] 第二句",
+    }
+    with pytest.raises(SubtitleReadbackError, match="完整口播须保留"):
+        compile_approved_plan(
+            "integration", [{**approved_row, "content": "[00:00:00] 第一句"}],
+            base_plan, rows, whole_source_duration_ms=4200)
+    approved, report = compile_approved_plan(
+        "integration", [approved_row], base_plan, rows, whole_source_duration_ms=4200)
+    approved[0]["titleHighlightPhrase"] = "整片"
+    plan = apply_render_policy(approved, speech_activity={
+        "noSpeechRanges": [{"startMs": 1000, "endMs": 2800, "durationMs": 1800}],
+        "speechSegments": [{"startMs": 500, "endMs": 900}, {"startMs": 2850, "endMs": 3450}],
+    })
+    assert report["items"][0]["expectedDurationMs"] == 4200
+    assert plan[0]["cleanup"]["noSpeechDetection"]["removeAudioAndVideo"] is False
+    transcript = tmp_path / "semantic-source.json"
+    transcript.write_text(json.dumps({"result": {"utterances": rows}}), encoding="utf-8")
+    plan_path = tmp_path / "plan.json"
+    plan_path.write_text(json.dumps(plan), encoding="utf-8")
+    output = tmp_path / "out"
+    other_plan = tmp_path / "other-plan.json"
+    other_title = "原片十二月运程"
+    other_plan.write_text(json.dumps([{
+        **plan[0], "title": other_title, "titleLines": [other_title],
+        "titleHighlightPhrase": "运程",
+    }]), encoding="utf-8")
+    other_output = tmp_path / "other-out"
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        renders = [
+            pool.submit(render_clip, str(video), str(transcript), str(path), str(target))
+            for path, target in ((plan_path, output), (other_plan, other_output))
+        ]
+        for result in renders:
+            result.result()
+    resolved = json.loads((output / "edit-plans.json").read_text(encoding="utf-8"))[0]
+    other = json.loads((other_output / "edit-plans.json").read_text(encoding="utf-8"))[0]
+    assert other["titleLayout"]["lines"][0]["measureFile"] != resolved["titleLayout"]["lines"][0]["measureFile"]
+    assert resolved["cleanup"]["totalRemovedMs"] == 0
+    assert resolved["hook"] is None
+    assert resolved["editPlan"]["outputDurationMs"] == 4200
+    segment, = resolved["editPlan"]["timeline"]
+    assert (segment["sourceStartMs"], segment["sourceEndMs"]) == (0, 4200)
+    rendered, = output.glob("*.mp4")
+    duration = float(subprocess.check_output([
+        str(FFPROBE_BIN), "-v", "error", "-show_entries", "format=duration",
+        "-of", "default=noprint_wrappers=1:nokey=1", str(rendered),
+    ], text=True).strip())
+    assert duration == pytest.approx(4.2, abs=0.05)
 
 
 @pytest.mark.skipif(not FFMPEG_BIN.exists() or not FFPROBE_BIN.exists(),

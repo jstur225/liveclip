@@ -2,6 +2,7 @@
 import hashlib
 from .core.job import job_dir, read_manifest
 from .render_tasks import verify, sync_progress
+from .selection_status import is_selected_status
 
 
 def prepare(batch_id, record_id, request_id, *, subtitles_approved=False, dry_run=False):
@@ -15,8 +16,8 @@ def _target(rows, record_id):
     if len(matches) != 1:
         raise ValueError("单条制作 record-id 缺失或重复")
     row = matches[0]
-    if row.get("status") != "选中":
-        raise ValueError("单条制作必须在飞书保持选中，不能代替人工选择")
+    if not is_selected_status(row.get("status")):
+        raise ValueError("单条制作必须在飞书保持选中或老师通过，不能代替人工选择")
     if sum(int(r.get("index") or 0) == int(row["index"]) for r in rows) != 1:
         raise ValueError("单条制作 D序号不唯一")
     if len(row.get("account") or []) != 1:

@@ -1,0 +1,14 @@
+{
+  "policyVersion": "teacher-sticker-left-first-proportional-v13",
+  "referenceShortEdge": 1080,
+  "middleTopRatio": 0.5208333333333334,
+  "safeTopRatio": 0.4,
+  "safeBottomRatio": 0.69,
+  "defaultHorizontalMarginRatio": 0.05,
+  "edgeSafeAssetSha256": ["8c656b732d76fa5441248ee3a1662f11425e7ccd467d0ded88f4f56b6e45d6ed"],
+  "widthRatios": {"business": 0.35185185185185186, "astrology": 0.3611111111111111, "honglian": 0.39814814814814814, "feiyi": 0.39814814814814814},
+  "placementOrder": ["left-middle", "right-middle"],
+  "minimumFaceGapRatio": 0.03,
+  "subtitleSafetyLineHeight": 110,
+  "subtitleMarginRatios": {"standard": 0.25, "lowered": 0.22}
+}

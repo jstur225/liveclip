@@ -11,12 +11,21 @@ import time
 import uuid
 
 from .core.utils import read_json, write_json
+from .core.execution_lock import execution_lock, ExecutionLocked
+from .isolated_worker import PROVIDER_FAILURE_REASONS
 
 MAX_INPUT_BYTES = 24000
+PROVIDER_RETRY_DELAY_SECONDS = {"timeout": 2, "overloaded": 15, "server_error": 5}
 
 
 class IsolatedAgentError(RuntimeError):
     pass
+
+
+class _ProviderFailure(IsolatedAgentError):
+    def __init__(self, message: str, retry_delay: int | None):
+        super().__init__(message)
+        self.retry_delay = retry_delay
 
 
 def fingerprint(value) -> str:
@@ -66,7 +75,15 @@ def _execute_task(directory: Path, task_id: str, instructions: str, material: di
                 capture_output=True, text=True, encoding="utf-8", cwd=scratch,
                 timeout=int(os.environ.get("LIVECLIP_AGENT_TIMEOUT_SECONDS", "300")),
                 env={**os.environ, "PYTHONIOENCODING": "utf-8"}, check=False)
-        except (OSError, subprocess.TimeoutExpired) as ex:
+        except subprocess.TimeoutExpired:
+            # subprocess.run kills and waits for the timed-out worker before
+            # returning here, so the task lock can safely cover one fresh retry.
+            record_failure("TimeoutExpired", {"providerFailureReason": "timeout",
+                                               "providerRetryable": True})
+            raise _ProviderFailure(
+                f"{task_id} 独立进程超时（TimeoutExpired），未推进状态",
+                PROVIDER_RETRY_DELAY_SECONDS["timeout"]) from None
+        except OSError as ex:
             record_failure(type(ex).__name__)
             raise IsolatedAgentError(f"{task_id} 独立进程失败：{type(ex).__name__}，未推进状态") from None
     if process.returncode:
@@ -79,7 +96,18 @@ def _execute_task(directory: Path, task_id: str, instructions: str, material: di
             if kind in {"JSONDecodeError", "ValueError", "RuntimeError", "TimeoutError"}:
                 error_type = f" ({kind})"
         except (ValueError, TypeError, AttributeError):
-            pass
+            kind = None
+        if kind == "ProviderTaskError":
+            reason = diagnostic.get("providerFailureReason")
+            if not isinstance(reason, str) or reason not in PROVIDER_FAILURE_REASONS:
+                reason = "unknown"
+            retryable = diagnostic.get("providerRetryable")
+            record_failure(kind, {"providerFailureReason": reason,
+                                  "providerRetryable": retryable if isinstance(retryable, bool) else None})
+            retry_delay = PROVIDER_RETRY_DELAY_SECONDS.get(reason) if retryable is not False else None
+            raise _ProviderFailure(
+                f"{task_id} Hermes 模型请求失败（{reason}），子进程退出码 {process.returncode}；未推进状态",
+                retry_delay)
         record_failure(error_type.strip(" ()") or "WorkerFailed", {
             key: diagnostic[key] for key in ("responseCharacters", "jsonErrorPosition")
             if isinstance(diagnostic, dict) and isinstance(diagnostic.get(key), int)})
@@ -105,15 +133,18 @@ def run_task(directory: Path, task_id: str, instructions: str, material: dict,
     folder.mkdir(parents=True, exist_ok=True)
     lock = folder / f"{task_id}.lock"
     # A second executor must not create another paid request for the same task.
-    stale_after = int(os.environ.get("LIVECLIP_AGENT_TIMEOUT_SECONDS", "300")) + 60
-    if lock.exists() and time.time() - lock.stat().st_mtime > stale_after:
-        lock.unlink(missing_ok=True)
+    # Keep the same lock across both worker attempts and the provider backoff.
     try:
-        descriptor = os.open(lock, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
-    except FileExistsError:
-        raise IsolatedAgentError(f"{task_id} 已有独立进程执行，不能重复提交") from None
-    try:
-        os.close(descriptor)
-        return _execute_task(directory, task_id, instructions, material, max_input_bytes=max_input_bytes)
-    finally:
-        lock.unlink(missing_ok=True)
+        with execution_lock(folder / f"{task_id}.guard", legacy=lock):
+            try:
+                return _execute_task(directory, task_id, instructions, material, max_input_bytes=max_input_bytes)
+            except _ProviderFailure as error:
+                if error.retry_delay is None:
+                    raise
+                time.sleep(error.retry_delay)
+            try:
+                return _execute_task(directory, task_id, instructions, material, max_input_bytes=max_input_bytes)
+            except IsolatedAgentError as error:
+                raise IsolatedAgentError(f"{error}；已用新会话重试 1 次") from None
+    except ExecutionLocked as error:
+        raise IsolatedAgentError(str(error)) from None

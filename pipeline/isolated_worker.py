@@ -11,6 +11,21 @@ import time
 import faulthandler
 
 
+PROVIDER_FAILURE_REASONS = frozenset({
+    "timeout", "overloaded", "server_error", "rate_limit", "upstream_rate_limit",
+    "auth", "auth_permanent", "billing", "ssl_cert_verification", "context_overflow",
+    "payload_too_large", "model_not_found", "provider_policy_blocked", "content_policy_blocked",
+    "format_error", "unknown",
+})
+
+
+class ProviderTaskError(RuntimeError):
+    def __init__(self, reason, retryable):
+        super().__init__("Hermes provider task failed")
+        self.reason = reason if isinstance(reason, str) and reason in PROVIDER_FAILURE_REASONS else "unknown"
+        self.retryable = retryable if isinstance(retryable, bool) else None
+
+
 def parse_result(text: str) -> dict:
     text = text.strip()
     if text.startswith("```json") and text.endswith("```"):
@@ -48,6 +63,21 @@ def execute(request: dict) -> dict:
     if not model:
         raise ValueError("Hermes model is not configured")
     runtime = resolve_runtime_provider(target_model=model)
+    material = dict(request["material"])
+    images = material.pop("reviewImages", None)
+    subject = material.get("reviewSubject")
+    user_message = json.dumps(material, ensure_ascii=False)
+    if images is not None:
+        from agent.image_routing import decide_image_input_mode
+        from hermes_cli.config import load_config
+        if (not isinstance(images, list) or not images
+                or any(not isinstance(image, str) or not image.startswith("data:image/jpeg;base64,")
+                       for image in images)):
+            raise ValueError("invalid review image attachment")
+        if decide_image_input_mode(runtime.get("provider") or "", model, load_config()) != "native":
+            raise ValueError("the isolated review model must support native vision")
+        user_message = [{"type": "text", "text": user_message}, *(
+            {"type": "image_url", "image_url": {"url": image}} for image in images)]
     output_tokens = int(os.environ.get("LIVECLIP_AGENT_MAX_OUTPUT_TOKENS", "6000"))
     if not 1000 <= output_tokens <= 16000:
         raise ValueError("output token budget must be between 1000 and 16000")
@@ -84,20 +114,26 @@ def execute(request: dict) -> dict:
             raise RuntimeError("Hermes runtime injected tools or prefill; isolation refused")
         stage("run_conversation")
         result = agent.run_conversation(
-            user_message=json.dumps(request["material"], ensure_ascii=False),
+            user_message=user_message,
             conversation_history=None)
         stage("parse_model_result")
         if result.get("failed"):
-            stage("provider_failed_" + str(result.get("failure_reason") or "unknown"))
-            raise RuntimeError("Hermes provider task failed; see safe diagnostic metadata")
+            error = ProviderTaskError(result.get("failure_reason"), result.get("failure_retryable"))
+            stage("provider_failed_" + error.reason)
+            raise error
+        if images is not None and not getattr(agent, "_vision_supported", True):
+            raise ValueError("provider stripped visual-review images")
         if agent.session_id != request["sessionId"]:
             raise RuntimeError("unexpected session reuse")
-    return {
+    receipt = {
         "sessionId": agent.session_id, "inputFingerprint": request["inputFingerprint"],
         "executionPolicy": "fresh-hermes-no-tools-v1", "pid": os.getpid(),
         "model": model, "provider": runtime.get("provider"),
         "result": parse_result(result.get("final_response", "")),
     }
+    if subject is not None:
+        receipt["reviewSubject"] = subject
+    return receipt
 
 
 def main() -> int:
@@ -116,6 +152,8 @@ def main() -> int:
         return 0
     except Exception as ex:
         diagnostic = {"errorType": type(ex).__name__}
+        if isinstance(ex, ProviderTaskError):
+            diagnostic.update(providerFailureReason=ex.reason, providerRetryable=ex.retryable)
         for attr, name in (("response_characters", "responseCharacters"),
                            ("json_error_position", "jsonErrorPosition")):
             if isinstance(getattr(ex, attr, None), int):

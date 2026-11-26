@@ -214,6 +214,8 @@ def test_next_maps_stages_to_only_supported_actions(isolated_jobs):
     second = workflow.next_action(batch_id)
     assert second["action"] == "agent_task"
     assert second["taskFile"].endswith("correction-task.md")
+    assert second["applyCommand"]["background"] is True
+    assert second["applyCommand"]["resume"] is False
 
     job_state.update_manifest(batch_id, stage="corrected")
     lexical_audit = workflow.next_action(batch_id)
@@ -222,6 +224,9 @@ def test_next_maps_stages_to_only_supported_actions(isolated_jobs):
     assert lexical_audit["taskFile"].endswith("correction-audit-task.md")
     assert lexical_audit["prepareCommand"]["argv"][2] == (
         "pipeline.correction_audit_agent")
+    assert lexical_audit["applyCommand"]["background"] is True
+    write_json(directory / "correction-audit-apply-checkpoint.json", {})
+    assert workflow.next_action(batch_id)["applyCommand"]["resume"] is True
 
     write_json(directory / "correction-audit-report.json", {"appliedCount": 0})
     topics = workflow.next_action(batch_id)
@@ -347,11 +352,12 @@ def test_verified_source_replacement_preserves_asr_provenance(tmp_path):
         workflow._validate_transcription_duration(manifest, tmp_path)
 
 
+@pytest.mark.parametrize('selected_status', ['选中', '老师通过'])
 def test_selection_freeze_preserves_pending_and_deduplicates_message(isolated_jobs,
-                                                                          monkeypatch):
+                                                                          monkeypatch, selected_status):
     batch_id, directory = _job(isolated_jobs, "awaiting_selection", "waiting_topic_review")
     write_json(directory / "feishu-rows.json", {"batchId": batch_id, "rows": [
-        {"index": 1, "status": "选中"},
+        {"index": 1, "status": selected_status},
         {"index": 2, "status": "待选"},
         {"index": 3, "status": "弃选"},
     ]})
@@ -361,6 +367,7 @@ def test_selection_freeze_preserves_pending_and_deduplicates_message(isolated_jo
     assert job_state.read_manifest(batch_id)["orchestration"]["selectedIndexes"] == [1]
     rows = read_json(directory / "feishu-rows.json")["rows"]
     assert rows[0]["productionProgress"] == "待真人剪辑审字幕"
+    assert rows[0]['status'] == selected_status
     assert [row["status"] for row in rows[1:]] == ["待选", "弃选"]
     assert all("productionProgress" not in row for row in rows[1:])
 
@@ -416,6 +423,7 @@ def test_stop_continue_preserves_resume_state(isolated_jobs):
 def test_cloud_progress_mapping_covers_every_production_state():
     assert workflow.CLOUD_PROGRESS_BY_STATE == {
         "waiting_topic_review": "待老师选题",
+        "rendering_review_drafts": "待老师选题",
         "waiting_subtitle_edit": "待真人剪辑审字幕",
         "validating_subtitles": "终稿校验中",
         "laying_out_titles": "标题排版中",
@@ -426,10 +434,51 @@ def test_cloud_progress_mapping_covers_every_production_state():
         "planning_covers": "封面生成中",
         "selecting_covers": "封面生成中",
         "generating_covers": "封面生成中",
+        "layout_review_required": "需人工处理",
         "writing_back": "结果回写中",
         "completed": "已完成",
         "needs_codex": "需人工处理",
     }
+
+
+def test_review_draft_sidecar_never_precedes_teacher_selection(isolated_jobs, monkeypatch):
+    from pipeline import review_draft, review_draft_sticker, subtitle_recheck
+    batch_id, directory = _job(isolated_jobs, "awaiting_selection", "waiting_topic_review")
+    job_state.update_manifest(batch_id, isolated_topics={"version": 1, "enabled": True, "humanTopicReview": True,
+        "reviewDraft": dict(review_draft.POLICY)}, artifacts={"topics": 2})
+    monkeypatch.setattr(subtitle_recheck, "enabled", lambda *a: False)
+    def forbidden(*a):
+        pytest.fail("main route must not inspect or wait for review drafts")
+    monkeypatch.setattr(review_draft, "artifact_is_current", forbidden)
+    monkeypatch.setattr(review_draft_sticker, "ready", forbidden)
+    action = workflow.next_action(batch_id)
+    assert action["action"] == "wait_human" and action["waitingFor"] == "teacher"
+    assert "草稿" not in action["replyText"]
+    assert job_state.read_manifest(batch_id)["stage"] == "awaiting_selection"
+    assert not (directory / "subtitle-approved-plan.json").exists()
+
+
+def test_selection_does_not_wait_for_unfinished_sidecar_even_in_legacy_state(isolated_jobs, monkeypatch):
+    from pipeline import review_draft, subtitle_recheck
+    batch_id, _ = _job(isolated_jobs, "awaiting_selection", "rendering_review_drafts")
+    job_state.update_manifest(batch_id, isolated_topics={"version": 1, "enabled": True, "humanTopicReview": True,
+        "reviewDraft": dict(review_draft.POLICY)})
+    monkeypatch.setattr(subtitle_recheck, "enabled", lambda *a: False)
+    monkeypatch.setattr(workflow, "_local_freeze", lambda *a: [1])
+    monkeypatch.setattr(review_draft, "artifact_is_current", lambda *a: pytest.fail("draft must not gate selection"))
+    workflow.signal(batch_id, "selection_done", "selection-without-draft")
+    manifest = job_state.read_manifest(batch_id)
+    assert manifest["orchestration"]["selectedIndexes"] == [1]
+    assert manifest["orchestration"]["state"] == "waiting_subtitle_edit"
+
+
+def test_new_ingest_does_not_enable_experimental_review_drafts(isolated_jobs, monkeypatch):
+    monkeypatch.setenv("LIVECLIP_ISOLATED_TOPICS_ENABLED", "true")
+    source = isolated_jobs.parent / "new-source.mp4"
+    source.write_bytes(b"material")
+    action = workflow.ingest(str(source), json.dumps({"messageId": "sidecar-opt-in", "materialType": "直播素材"}))
+    manifest = job_state.read_manifest(action["batchId"])
+    assert "reviewDraft" not in manifest["isolatedTopics"]
 
 
 def test_layout_ready_detects_no_speech_before_hermes_render(
@@ -744,6 +793,15 @@ def test_new_batch_routes_rendered_stage_to_provider_neutral_cover_tasks(
         "provider": "xingzuo-cover", "contractVersion": 1, "enabled": True,
     })
     monkeypatch.setattr(config, "AUTO_COVER_PIPELINE_ENABLED", True)
+    monkeypatch.setattr(workflow, "feishu_configured", lambda: True)
+    rows = [
+        {"index": 1, "recordId": "r1", "status": "选中", "account": ["商学院商业号"], "cover": []},
+        {"index": 2, "recordId": "r2", "status": "选中", "account": ["商学院商业号"],
+         "cover": [{"file_token": "keep"}]},
+        {"index": 3, "recordId": "r3", "status": "选中", "account": ["商学院商业号"], "cover": []},
+    ]
+    write_json(directory / "subtitle-approved-plan.json", rows[:2])
+    monkeypatch.setattr(feishu, "fetch_remote_rows", lambda _batch: rows)
 
     planning = workflow.next_action(batch_id)
 
@@ -752,6 +810,7 @@ def test_new_batch_routes_rendered_stage_to_provider_neutral_cover_tasks(
     assert planning["taskKind"] == "cover_planning"
     assert planning["skill"] == {"name": "xingzuo-cover", "contractVersion": 1}
     assert planning["prepareCommand"]["argv"][2] == "pipeline.xingzuo_cover"
+    assert job_state.read_manifest(batch_id)["orchestration"]["coverRecordIds"] == ["r1"]
     assert "Hermes" not in json.dumps(planning, ensure_ascii=False)
 
     write_json(directory / "cover-production-task.json", {
@@ -767,6 +826,42 @@ def test_new_batch_routes_rendered_stage_to_provider_neutral_cover_tasks(
     assert production["skill"]["name"] == "xingzuo-cover"
     assert production["runnerCommand"]["argv"][-1].endswith(
         "cover-production-state.json")
+
+
+@pytest.mark.parametrize("stage", ["rendered", "cover_generated"])
+def test_third_layout_failure_pauses_workflow_even_with_a_previous_report(isolated_jobs, monkeypatch, stage):
+    batch_id, directory = _job(isolated_jobs, stage, "generating_covers")
+    monkeypatch.setattr(config, "AUTO_COVER_PIPELINE_ENABLED", True)
+    monkeypatch.setattr(workflow, "feishu_configured", lambda: True)
+
+    def forbidden(*_args, **_kwargs):
+        pytest.fail("a layout failure must stop before any Feishu access")
+
+    monkeypatch.setattr(feishu, "fetch_remote_rows", forbidden)
+    monkeypatch.setattr(feishu, "upload_image_to_feishu", forbidden)
+    item = {"index": 1, "recordId": "r1", "status": "layout_review_required",
+            "attempts": [{"outputPath": "covers/D1/attempt-3.png", "visualQa": {
+                "layoutReview": {"passed": False, "reason": "三张卡不符合田字压角"},
+            }}]}
+    if stage == "cover_generated":
+        item.update(status="completed", finalDecision="accepted_after_max_attempts",
+                    attempts=[{}, {}, *item["attempts"]])
+        write_json(directory / "cover-production-complete.json", {"items": [{"index": 1}]})
+    write_json(directory / "cover-production-state.json", {"items": [item]})
+
+    action = workflow.next_action(batch_id)
+
+    assert action["action"] == "wait_human"
+    assert action["step"] == "layout_review_required"
+    assert action["waitingFor"] == "controller"
+    assert action["blockedCovers"] == [{"index": 1, "recordId": "r1",
+                                       "imagePath": "covers/D1/attempt-3.png",
+                                       "reason": "三张卡不符合田字压角"}]
+    manifest = job_state.read_manifest(batch_id)
+    assert manifest["stage"] == stage
+    assert manifest["orchestration"]["state"] == "layout_review_required"
+    if stage == "cover_generated":
+        assert workflow.writeback(batch_id)["action"] == "wait_human"
 
 
 def test_live_lock_refuses_second_runner_and_stale_lock_recovers(isolated_jobs):
@@ -891,8 +986,9 @@ def test_codex_recovers_active_retest_from_stale_completed_resume_state(
     assert resolved["resolvedState"] == "validating_subtitles"
 
 
-def test_result_writeback_is_idempotent_and_completes_only_selected(isolated_jobs,
-                                                                     monkeypatch):
+@pytest.mark.parametrize("manual_cover_at", [None, "before_writeback", "during_upload"])
+def test_result_writeback_preserves_existing_covers_and_is_idempotent(
+        isolated_jobs, monkeypatch, manual_cover_at):
     batch_id, directory = _job(isolated_jobs, "cover_generated", "writing_back")
     cover = directory / "covers" / "D1" / "title+IMG_0001.JPG"
     cover.parent.mkdir(parents=True)
@@ -909,26 +1005,35 @@ def test_result_writeback_is_idempotent_and_completes_only_selected(isolated_job
     ]})
     rows = [{"index": 1, "recordId": "r1", "status": "选中", "cover": []}]
     uploads = []
+    attachments = []
     progress = []
+    manual = [{"file_token": "manual"}]
+    if manual_cover_at == "before_writeback":
+        rows[0]["cover"] = manual
 
-    def upload(record_id, path):
-        uploads.append((record_id, path))
-        rows[0]["cover"] = [{"file_token": "file-1"}]
+    def upload(path, *, batch_id):
+        uploads.append(path)
+        if manual_cover_at == "during_upload":
+            rows[0]["cover"] = manual
         return "file-1"
+
+    def attach(record_id, token, *, batch_id):
+        attachments.append(record_id)
+        rows[0]["cover"] = [{"file_token": token}]
 
     monkeypatch.setattr(workflow, "feishu_configured", lambda: True)
     monkeypatch.setattr(config, "AUTO_COVER_PIPELINE_ENABLED", True)
     monkeypatch.setattr(feishu, "fetch_remote_rows", lambda _batch: rows)
-    monkeypatch.setattr(feishu, "upload_cover_for_record", upload)
-    monkeypatch.setattr(feishu, "update_record_cover",
-                        lambda _record, _token: None)
+    monkeypatch.setattr(feishu, "upload_image_to_feishu", upload)
+    monkeypatch.setattr(feishu, "update_record_cover", attach)
     monkeypatch.setattr(feishu, "update_production_progress",
                         lambda *args: progress.append(args))
     first = workflow.writeback(batch_id)
     second = workflow.writeback(batch_id)
     assert first["action"] == second["action"] == "complete"
-    assert len(uploads) == 1
-    assert uploads[0][1].endswith("title+IMG_0001.JPG")
+    assert len(uploads) == (0 if manual_cover_at == "before_writeback" else 1)
+    assert attachments == ([] if manual_cover_at else ["r1"])
+    assert rows[0]["cover"] == (manual if manual_cover_at else [{"file_token": "file-1"}])
     assert progress[-1][1] == "已完成"
     assert job_state.read_manifest(batch_id)["stage"] == "completed"
 

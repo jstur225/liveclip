@@ -9,6 +9,7 @@ from PIL import Image
 import pipeline.config as config
 import pipeline.core.job as job_state
 import pipeline.xingzuo_cover as cover
+from pipeline import cover_layout_review as layout_review
 from pipeline.correction_lexicon import build_snapshot
 from pipeline.core.utils import read_json, write_json
 
@@ -21,7 +22,11 @@ def _fake_skill(tmp_path: Path) -> Path:
     skill = tmp_path / "skill"
     files = {
         "SKILL.md": "---\nname: xingzuo-cover\n---\n# rules\n",
-        "references/style-templates.md": "# layouts\n",
+        "references/style-templates.md": (
+            "## 1. 大字压顶\n\n顶部单行，人物居中偏下。\n"
+            "\n## 7. 贴纸拼贴\n\n卡片 4–6 张，与手臂穿插。\n"
+            "\n## 9. 田字压角\n\n四字 2×2 排列在左上，无信息卡。\n"
+            "\n## 11. 四角大字\n\n上下两条大字带夹住人物，无信息卡。\n"),
         "references/liveclip-contract.md": "# contract\n",
         "references/iphone-source-profile.json": "{}\n",
         "scripts/export_provenance_jpeg.py": "# exporter\n",
@@ -162,13 +167,61 @@ def test_layout_rotation_refuses_a_live_concurrent_lock(tmp_path, monkeypatch):
         }])
 
 
+def _review_receipt(directory, kind, index, subject, *, passed):
+    input_fp = layout_review.fingerprint([kind, index, subject])
+    task_id = f"cover-{kind}-d{index}-{input_fp[:20]}"
+    evidence = {"taskId": task_id, "sessionId": f"isolated-{task_id}", "inputFingerprint": input_fp,
+                "subject": subject, "passed": passed, "reason": "实际几何审核结论"}
+    write_json(directory / "isolated-tasks" / f"{task_id}.json", {
+        "sessionId": evidence["sessionId"], "inputFingerprint": input_fp,
+        "executionPolicy": "fresh-hermes-no-tools-v1", "reviewSubject": subject,
+        "result": {"passed": passed, "reason": evidence["reason"]},
+    })
+    return evidence
+
+
+def test_three_card_prompt_cannot_be_used_as_corner_or_collage(tmp_path):
+    reference = _fake_skill(tmp_path) / "references" / "style-templates.md"
+    draft = "主标题白羊座十二月放在顶部，副标题稳健收官在其下，三张信息卡置于左侧。" * 5
+    item = {"index": 1, "mainTitle": "白羊座十二月", "subtitle": "稳健收官",
+            "informationCards": [{"text": f"第{number}张"} for number in range(3)]}
+    for layout in ("田字压角", "贴纸拼贴"):
+        item["layoutSpec"] = layout_review.layout_spec(reference, layout)
+        with pytest.raises(layout_review.CoverLayoutError, match="当前 3 张"):
+            layout_review.compose_prompt(item, draft)
+    item.update(layoutSpec=layout_review.layout_spec(reference, "田字压角"),
+                informationCards=[], cornerText="重整秩序")
+    corrected = "角部主题词重整秩序，主标题白羊座十二月居中在下方，副标题稳健收官。" * 5
+    final_prompt = layout_review.compose_prompt(item, corrected)
+    assert "四字 2×2 排列在左上" in final_prompt
+    assert "0 张信息卡" in final_prompt
+    assert layout_review.compose_prompt(item, final_prompt) == final_prompt
+
+
+def test_manual_batch_uses_shared_rotation_and_records_fixed_title_skip(tmp_path, monkeypatch):
+    monkeypatch.setattr(config, "XINGZUO_COVER_SKILL_DIR", _fake_skill(tmp_path))
+    state_dir = tmp_path / "rotation"
+    monkeypatch.setattr(config, "XINGZUO_COVER_STATE_DIR", state_dir)
+    write_json(state_dir / "layout-rotation.json", {"nextSequence": cover.LAYOUTS.index("四角大字")})
+    draft = tmp_path / "cover-draft.json"
+    title = "白羊座十二月"
+    write_json(draft, {"items": [{"index": 1, "recordId": "rec-1", "videoTitle": title,
+                                 "fixedMainTitle": title}]})
+    preview = cover.prepare_manual(draft)
+    reservation = preview["items"][0]["layoutReservation"]
+    assert reservation["layout"] == "大字压顶"
+    assert reservation["skipped"][0]["layout"] == "四角大字"
+    assert "固定主标题" in reservation["skipped"][0]["reason"]
+    assert cover.prepare_manual(draft) == preview
+
+
 @pytest.mark.parametrize("layout,scoped", [("大字压顶", False), ("四角大字", False), ("大字压顶", True)])
 def test_planning_apply_and_technical_finalize_contract(tmp_path, monkeypatch, layout, scoped):
     batch_id, directory = _rendered_job(tmp_path, monkeypatch)
     if scoped:
         manifest = job_state.read_manifest(batch_id)
         orchestration = manifest["orchestration"]
-        orchestration["retest"] = {"active": True, "coverRecordIds": ["rec-1"]}
+        orchestration["coverRecordIds"] = ["rec-1"]
         job_state.update_manifest(batch_id, orchestration=orchestration)
         approved_path = directory / "subtitle-approved-plan.json"
         approved = read_json(approved_path)
@@ -184,6 +237,7 @@ def test_planning_apply_and_technical_finalize_contract(tmp_path, monkeypatch, l
     monkeypatch.setattr(cover, "load_publish_lexicon", lambda: lexicon)
     monkeypatch.setattr(cover, "record_job_policy_report",
                         lambda *_args, **_kwargs: {})
+    monkeypatch.setattr(layout_review, "review_prompt", lambda *_args: {"passed": True})
 
     if layout == "四角大字":
         state_dir = config.XINGZUO_COVER_STATE_DIR
@@ -208,9 +262,8 @@ def test_planning_apply_and_technical_finalize_contract(tmp_path, monkeypatch, l
         "mainTitleSourceQuote": "格局觉醒" if layout == "四角大字" else "水瓶座10月",
         "subtitle": "格局觉醒",
         "subtitleSourceQuote": "格局觉醒",
-        "informationCards": [] if layout == "四角大字" else [{
-            "text": "认知破局", "sourceQuote": "认知破局",
-        }],
+        "informationCards": [] if layout == "四角大字" else [
+            {"text": text, "sourceQuote": text} for text in ("认知破局", "格局觉醒", "理解格局")],
         "scene": "亮紫疗愈星空",
         "visualMetaphor": "人物身后的半透明星图轮盘",
         "photoAssetId": "TEACHER-01",
@@ -237,6 +290,7 @@ def test_planning_apply_and_technical_finalize_contract(tmp_path, monkeypatch, l
     assert state["resumeSentinel"] == "must-survive-repeated-apply"
     item = production["items"][0]
     assert item["layout"] == layout
+    assert item["layoutSpec"]["geometry"] in item["prompt"]
     assert item["informationCards"] == proposals["items"][0]["informationCards"]
     progress = state["items"][0]
     assert Path(item["sourcePhoto"]) == source_photo
@@ -257,13 +311,13 @@ def test_planning_apply_and_technical_finalize_contract(tmp_path, monkeypatch, l
             "source_asset_id": "TEACHER-01",
         },
     })
-    write_json(qa_path, {
+    qa = {
         "recordId": "rec-1",
         "decision": "accepted_after_max_attempts",
         "masterSha256": _sha256(master),
         "warnings": ["第三次仍有轻微手部告警"],
         "reviewerRole": "pipeline-ai",
-    })
+    }
     progress.update({
         "status": "completed",
         "finalDecision": "accepted_after_max_attempts",
@@ -280,6 +334,24 @@ def test_planning_apply_and_technical_finalize_contract(tmp_path, monkeypatch, l
                           "reason": "第三次仅有轻微视觉问题"}},
         ],
     })
+    for attempt in progress["attempts"]:
+        attempt["planningReview"] = _review_receipt(
+            directory, "plan", 1, attempt["promptSha256"], passed=True)
+        attempt["visualQa"]["layoutReview"] = _review_receipt(
+            directory, "visual", 1, attempt["outputSha256"], passed=False)
+    qa["layoutReview"] = progress["attempts"][-1]["visualQa"]["layoutReview"]
+    write_json(qa_path, qa)
+    write_json(directory / cover.PRODUCTION_STATE_JSON, state)
+
+    with pytest.raises(cover.XingzuoCoverError, match="第3次版式审核未通过"):
+        cover.finalize(batch_id)
+    assert not (directory / cover.PRODUCTION_COMPLETE_JSON).exists()
+    assert job_state.read_manifest(batch_id)["stage"] == "rendered"
+
+    last = progress["attempts"][-1]
+    qa["layoutReview"] = last["visualQa"]["layoutReview"] = _review_receipt(
+        directory, "visual", 1, last["outputSha256"], passed=True)
+    write_json(qa_path, qa)
     write_json(directory / cover.PRODUCTION_STATE_JSON, state)
 
     report = cover.finalize(batch_id)

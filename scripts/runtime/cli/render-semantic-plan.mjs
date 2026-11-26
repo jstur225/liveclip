@@ -1,11 +1,12 @@
 #!/usr/bin/env node
 import { execFile } from "node:child_process";
 import { createHash } from "node:crypto";
-import { mkdir, readFile, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { basename, dirname, extname, isAbsolute, join, relative, resolve } from "node:path";
 import { tmpdir } from "node:os";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
+import { verifyBriefOcclusionFile } from "../packages/newcut-core/src/sticker-brief-occlusion.mjs";
 import {
   allTimedWords,
   applyBoundaryPadding,
@@ -16,6 +17,12 @@ import {
   groupCaptions,
   mapApprovedSubtitlesToOutput,
   mapWordsToOutput,
+  matchesApprovedDraftStickerStyle,
+  TEACHER_STICKER_VISUAL_POLICY,
+  STICKER_LAYOUT_POLICY,
+  validateStickerLeftFirst,
+  validateTeacherStickerVisualPolicy,
+  validateStickerVisibleFit,
   readSourceUtterances,
   resolveUtteranceRange,
   spokenUtterances,
@@ -121,9 +128,30 @@ export function deliveryCanvasForVideo(video) {
     || Number(video.width) <= 0 || Number(video.height) <= 0) {
     throw new Error("无法根据无效视频尺寸确定交付画布");
   }
+  const shortSide = Number(video.reviewDraftShortSide || 1080);
+  if (![720, 1080].includes(shortSide)) throw new Error("交付短边仅支持720/1080");
+  const longSide = shortSide * 16 / 9;
   return Number(video.height) > Number(video.width)
-    ? { width: 1080, height: 1920 }
-    : { width: 1920, height: 1080 };
+    ? { width: shortSide, height: longSide }
+    : { width: longSide, height: shortSide };
+}
+
+export function validateReviewDraftPlan(plan, mode) {
+  if (mode !== undefined && mode !== "720p") throw new Error("审核草稿仅支持720p");
+  for (const clip of plan) {
+    if (mode === "720p") {
+      if (clip.reviewDraft?.humanSubtitlesApproved !== false
+          || !Array.isArray(clip.draftSubtitles) || !clip.draftSubtitles.length
+          || clip.approvedSubtitles) {
+        throw new Error("草稿必须明确未人工审字幕，使用独立draftSubtitles");
+      }
+      if (clip.reviewDraft.stickerRequired && !clip.teacherSticker) throw new Error("审核草稿缺少介绍贴片");
+      // Reuse timing validation without writing a human-approved artifact.
+      validateSemanticPlan([{ ...clip, approvedSubtitles: clip.draftSubtitles }]);
+    } else if (clip.reviewDraft || clip.draftSubtitles) {
+      throw new Error("AI字幕草稿必须通过显式--review-draft 720p入口");
+    }
+  }
 }
 
 /** 历史批次兼容：解析旧 editedContent。正式计划使用 approvedSubtitles。 */
@@ -447,20 +475,22 @@ function assFilter(assPath) {
 async function resolveTeacherSticker(clip, video) {
   const value = clip.teacherSticker;
   if (!value) return null;
+  await verifyBriefOcclusionFile(value, PROJECT_ROOT);
   if (value.placementMode !== "per-clip-static" || Number(value.positionChanges) !== 0) {
     throw new Error(`切片 ${clip.index} 的老师介绍贴片必须全程固定且零位置变化`);
   }
   if (!String(value.evidenceFingerprint || "").match(/^[a-fA-F0-9]{64}$/)) {
     throw new Error(`切片 ${clip.index} 的老师介绍贴片缺少本视频独立审核证据指纹`);
   }
-  if (!["standard", "raised", "high"].includes(value.subtitleBand)
+  const allowedSubtitleBands = Object.keys(STICKER_LAYOUT_POLICY.subtitleMarginRatios);
+  if (!allowedSubtitleBands.includes(value.subtitleBand)
     || value.subtitleFaceClearance !== "clear") {
     throw new Error(`切片 ${clip.index} 的字幕没有完成逐视频独立定点`);
   }
   if (!["left", "center", "right"].includes(value.subjectPosition)) {
     throw new Error(`切片 ${clip.index} 的老师介绍贴片缺少有效人物位置判断`);
   }
-  if (!["left-middle", "right-middle", "left-lower", "right-lower"]
+  if (!["left-middle", "right-middle", "left-nearchin", "right-nearchin"]
     .includes(value.placementZone)) {
     throw new Error(`切片 ${clip.index} 的老师介绍贴片缺少逐视频固定候选位`);
   }
@@ -469,14 +499,7 @@ async function resolveTeacherSticker(clip, video) {
     || value.verticalPlacement !== zoneVertical) {
     throw new Error(`切片 ${clip.index} 的逐视频固定候选位与实际贴片位置不一致`);
   }
-  const allowedAnchors = value.subjectPosition === "left"
-    ? ["right-middle"]
-    : value.subjectPosition === "right"
-      ? ["left-middle"]
-      : ["left-middle", "right-middle"];
-  if (!allowedAnchors.includes(value.anchor)) {
-    throw new Error(`切片 ${clip.index} 的老师介绍贴片没有固定在本视频人物空侧`);
-  }
+  validateStickerLeftFirst(value);
   const assetPath = resolve(PROJECT_ROOT, String(value.assetPath || ""));
   const relativeLegacyAsset = relative(TEACHER_STICKER_DIR, assetPath);
   const relativeMaterialAsset = relative(TEACHER_MATERIAL_DIR, assetPath)
@@ -499,6 +522,10 @@ async function resolveTeacherSticker(clip, video) {
   if (sha256.toLowerCase() !== String(value.assetSha256 || "").toLowerCase()) {
     throw new Error(`切片 ${clip.index} 的老师介绍贴片内容已变化，请重新规划布局`);
   }
+  if (value.visualPolicyVersion && (value.nativeWidth !== bytes.readUInt32BE(16)
+    || value.nativeHeight !== bytes.readUInt32BE(20))) {
+    throw new Error(`切片 ${clip.index} 的贴片原尺寸基准与实际素材不符`);
+  }
   const { width: canvasWidth, height: canvasHeight } = deliveryCanvasForVideo(video);
   const fields = Object.fromEntries(
     ["x", "y", "width", "height", "canvasWidth", "canvasHeight"]
@@ -515,11 +542,44 @@ async function resolveTeacherSticker(clip, video) {
   const subtitleHeight = Math.round(Math.min(canvasWidth, canvasHeight) * 110 / 1080);
   const subtitleBottom = canvasHeight - Number(value.subtitleMarginV);
   const subtitleTop = subtitleBottom - subtitleHeight;
-  if (Math.max(fields.y, subtitleTop)
+  const visibleFit = validateStickerVisibleFit(value);
+  if (visibleFit) {
+    const proof = value.visibleFitReview;
+    for (const prefix of ["preview", "subtitleInk", "subtitleAss"]) {
+      const evidence = await readFile(resolve(PROJECT_ROOT, proof[`${prefix}Path`]));
+      if (createHash("sha256").update(evidence).digest("hex") !== proof[`${prefix}Sha256`]) {
+        throw new Error("贴片可见边缘实际预检文件指纹已变");
+      }
+    }
+    const fingerprint = createHash("sha256").update(JSON.stringify(clip.approvedSubtitles.map(x => x.text))).digest("hex");
+    if (fingerprint !== proof.approvedTextFingerprint) throw new Error("贴片ASS预检与人工终稿字幕不一致");
+  }
+  if (value.visualPolicyVersion !== TEACHER_STICKER_VISUAL_POLICY) {
+    throw new Error("贴片布局规则已过期，请重新prepare并审核");
+  }
+  {
+    validateTeacherStickerVisualPolicy(value);
+  }
+  if (value.subtitleBand === "lowered") {
+    const proof = value.subtitleAdjustment;
+    const preview = await readFile(resolve(PROJECT_ROOT, proof.previewPath));
+    if (createHash("sha256").update(preview).digest("hex") !== proof.previewSha256) {
+      throw new Error(`切片 ${clip.index} 的字幕下移静态预览指纹已变`);
+    }
+  }
+  if (clip.reviewDraft && (value.subtitleBand !== "standard"
+    || Number(value.subtitleMarginV) !== Math.round(canvasHeight * 0.25))
+    && value.subtitleBand !== "lowered") {
+    throw new Error(`切片 ${clip.index} 的审核草稿字幕优先保持原位置，下移须有静态预览证据`);
+  }
+  if (clip.reviewDraft?.stickerRequired && !matchesApprovedDraftStickerStyle(value)) {
+    throw new Error(`切片 ${clip.index} 的贴片不符合当前素材布局，请重新预检`);
+  }
+  if (!visibleFit && Math.max(fields.y, subtitleTop)
     < Math.min(fields.y + fields.height, subtitleBottom)) {
     throw new Error(`切片 ${clip.index} 的贴片与字幕纵向安全带相交`);
   }
-  if (subtitleTop < fields.y + fields.height) {
+  if (!visibleFit && subtitleTop < fields.y + fields.height) {
     throw new Error(`切片 ${clip.index} 的字幕安全带必须完整位于贴片下方`);
   }
   return { ...value, ...fields, resolvedPath: assetPath };
@@ -596,16 +656,23 @@ async function resolveMeasuredTitleLayout(clip, video, measureDir, indexLabel) {
     Math.round(360 * video.width / 1080),
   );
   const tolerancePx = Math.max(6, Math.round(video.width * 0.01));
+  const reviewedSizes = clip.subtitles?.titleLineFontSizes;
+  if (reviewedSizes !== undefined && (!clip.titleSizeReview || !Array.isArray(reviewedSizes)
+    || reviewedSizes.length !== titleLines.length
+    || reviewedSizes.some(size => !Number.isInteger(size) || size < 1 || size > maxFontSize))) {
+    throw new Error("已确认的逐行标题字号参数无效");
+  }
   const measuredLines = [];
   for (let lineIndex = 0; lineIndex < titleLines.length; lineIndex += 1) {
     const lineText = titleLines[lineIndex];
     const measurePath = join(
       measureDir, `title-measure-${indexLabel}-${lineIndex + 1}.ass`);
-    let fontSize = probeFontSize;
+    let fontSize = reviewedSizes?.[lineIndex] ?? probeFontSize;
     let measured = await measureRenderedTitleLine(
       clip, video, lineText, fontSize, measurePath);
     // 每一行独立做最多四轮比例校准，不能用最长行的字号反推另一行。
     for (let iteration = 0; iteration < 4; iteration += 1) {
+      if (reviewedSizes) break;
       if (Math.abs(measured.width - targetWidth) <= 2) break;
       const next = Math.max(1, Math.min(
         maxFontSize,
@@ -644,7 +711,7 @@ async function resolveMeasuredTitleLayout(clip, video, measureDir, indexLabel) {
     y += line.measuredHeight + lineGap;
   }
   return {
-    policy: "semantic-lines-independent-libass-80",
+    policy: reviewedSizes ? "user-approved-title-size-preview-v1" : "semantic-lines-independent-libass-80",
     lines: measuredLines,
     lineGap,
     blockTop,
@@ -718,7 +785,7 @@ function validateLayoutAudit(clip, captions, titleLayout) {
   if (titleLayout.lines.some(line => Math.abs(
     Number(line.measuredWidth) - Number(line.targetWidth)
   ) > Number(titleLayout.tolerancePx))) {
-    throw new Error(`切片 ${clip.index} 至少一行标题未达到80%宽度`);
+    throw new Error(`切片 ${clip.index} 至少一行标题未达到已配置的目标宽度`);
   }
   const highlightPhrase = String(clip.titleHighlightPhrase || "");
   const highlightLines = titleLayout.lines.filter(
@@ -763,9 +830,16 @@ function videoSafeTitleBottom(clip, titleLayout) {
   );
 }
 
-function buildFilterGraph(editPlan, clip, video, assPath, teacherSticker = null) {
+export function buildFilterGraph(editPlan, clip, video, assPath, teacherSticker = null) {
   const filters = [];
   const concatInputs = [];
+  const deliveryCanvas = deliveryCanvasForVideo(video);
+  const draftInputs = new Map();
+  {
+    const indexes = editPlan.timeline.map((segment, index) => segment.kind === "transition" ? null : index)
+      .filter(index => index !== null);
+    indexes.forEach((index, inputIndex) => draftInputs.set(index, inputIndex));
+  }
   const hookSegments = editPlan.timeline.filter(segment => segment.kind === "hook");
   const bodySegments = editPlan.timeline.filter(segment => segment.kind === "body");
   const hookLast = hookSegments.at(-1);
@@ -776,6 +850,7 @@ function buildFilterGraph(editPlan, clip, video, assPath, teacherSticker = null)
     0,
     Number(clip.cleanup?.seamSmoothing?.audioFadeMs ?? 20) / 1000,
   );
+  let plannedStartMs = 0;
 
   editPlan.timeline.forEach((segment, index) => {
     const videoLabel = `v${index}`;
@@ -783,18 +858,19 @@ function buildFilterGraph(editPlan, clip, video, assPath, teacherSticker = null)
     if (segment.kind === "transition") {
       const duration = (segment.durationMs / 1000).toFixed(3);
       filters.push(
-        `color=c=black:s=${video.width}x${video.height}:r=${video.fps.toFixed(3)}:d=${duration},format=yuv420p,setsar=1[${videoLabel}]`,
+        `color=c=black:s=${deliveryCanvas.width}x${deliveryCanvas.height}:r=${video.fps.toFixed(3)}:d=${duration},format=yuv420p,setsar=1,settb=AVTB,setpts=PTS+${(plannedStartMs / 1000).toFixed(6)}/TB[${videoLabel}]`,
       );
       filters.push(
         `anullsrc=r=${video.sampleRate}:cl=${video.channelLayout},atrim=duration=${duration},aformat=sample_fmts=fltp:sample_rates=${video.sampleRate}:channel_layouts=${video.channelLayout}[${audioLabel}]`,
       );
     } else {
-      const start = sourceSeconds(segment.sourceStartMs, clip.startMs);
-      const end = sourceSeconds(segment.sourceEndMs, clip.startMs);
+      const start = "0.000";
+      const end = (segment.durationMs / 1000).toFixed(3);
       const duration = segment.durationMs / 1000;
       // 注意：不能在单段上加 fps 滤镜——源是 VFR 时，CFR 化的段塞进 concat
       // 会把输出时长放大（实测 149s 计划 → 730s 成片）；统一放到 concat 之后转 CFR。
       const videoEffects = [
+        `scale=${deliveryCanvas.width}:${deliveryCanvas.height}`,
         `trim=start=${start}:end=${end}`,
         "setpts=PTS-STARTPTS",
         "format=yuv420p",
@@ -824,22 +900,28 @@ function buildFilterGraph(editPlan, clip, video, assPath, teacherSticker = null)
           );
         }
       }
-      filters.push(`[0:v]${videoEffects.join(",")}[${videoLabel}]`);
-      filters.push(`[0:a]${audioEffects.join(",")}[${audioLabel}]`);
+      videoEffects.push('settb=AVTB',`setpts=PTS+${(plannedStartMs / 1000).toFixed(6)}/TB`);
+      filters.push(`[${draftInputs.get(index)}:v]${videoEffects.join(",")}[${videoLabel}]`);
+      filters.push(`[${draftInputs.get(index)}:a]${audioEffects.join(",")}[${audioLabel}]`);
     }
     concatInputs.push(`[${videoLabel}][${audioLabel}]`);
+    plannedStartMs += segment.durationMs;
   });
 
-  filters.push(`${concatInputs.join("")}concat=n=${editPlan.timeline.length}:v=1:a=1[vcat][aout]`);
+  // Joint A/V concat pads every cut to the longer stream. Assemble video at
+  // exact planned timestamps, and concatenate sample-trimmed audio separately.
+  filters.push(editPlan.timeline.map((_,i)=>`[v${i}]`).join('')
+    + `interleave=nb_inputs=${editPlan.timeline.length}:duration=longest[vcat]`);
+  filters.push(editPlan.timeline.map((_,i)=>`[a${i}]`).join('')
+    + `concat=n=${editPlan.timeline.length}:v=0:a=1[aout]`);
   // concat 之后：scale 到 1080p 降低内存占用（4K 源每帧 12MB，1080p 仅 3MB），再转 CFR
-  const deliveryCanvas = deliveryCanvasForVideo(video);
   const scaleFilter = `scale=${deliveryCanvas.width}:${deliveryCanvas.height}`;
-  filters.push(`[vcat]${scaleFilter},fps=${video.fps.toFixed(3)}[vscaled]`);
+  filters.push(`[vcat]${clip.reviewDraft ? "" : scaleFilter + ","}fps=${video.fps.toFixed(3)}[vscaled]`);
   let videoLabel = "vscaled";
   if (teacherSticker) {
     const stickerDuration = Math.ceil(editPlan.outputDurationMs / 1000) + 1;
     filters.push(
-      `[1:v]scale=${teacherSticker.width}:${teacherSticker.height},format=rgba,`
+      `[${draftInputs.size}:v]scale=${teacherSticker.width}:${teacherSticker.height},format=rgba,`
       + `tpad=stop_mode=clone:stop_duration=${stickerDuration},`
       + `fps=${video.fps.toFixed(3)}[teachersticker]`,
     );
@@ -857,6 +939,15 @@ function buildFilterGraph(editPlan, clip, video, assPath, teacherSticker = null)
   return filters.join(";");
 }
 
+export function buildDraftInputArguments(editPlan, clip, videoPath, inputSeekSeconds) {
+  // Independent seeked inputs keep a late hook from forcing concat to retain
+  // all earlier body frames. Each input starts at its own segment, near PTS 0.
+  return editPlan.timeline.filter(segment => segment.kind !== "transition").flatMap(segment => [
+    "-ss", String(inputSeekSeconds + Number(sourceSeconds(segment.sourceStartMs, clip.startMs))),
+    "-t", String(segment.durationMs / 1000), "-threads", "2", "-i", videoPath,
+  ]);
+}
+
 async function render(videoPath, outputPath, clip, editPlan, video, assPath,
                       teacherSticker = null, inputSeekSeconds = clip.start) {
   const filterGraph = buildFilterGraph(
@@ -868,10 +959,7 @@ async function render(videoPath, outputPath, clip, editPlan, video, assPath,
     editPlan.timeline.reduce((sum, seg) => sum + (seg.durationMs || 0), 0) / 1000;
   const renderTimeoutMs = Math.max(30 * 60 * 1000, Math.round(clipSeconds * 20 + 600) * 1000);
   try {
-  const inputArgs = [
-    "-ss", String(inputSeekSeconds),
-    "-i", videoPath,
-  ];
+  const inputArgs = buildDraftInputArguments(editPlan, clip, videoPath, inputSeekSeconds);
   if (teacherSticker) {
     // PNG 只需解码一帧；overlay 会复用最后一帧直到主视频结束。
     // 使用 -loop 1 会在主视频为晚段高光预解码时不断灌入 PNG 帧，最终让
@@ -880,13 +968,16 @@ async function render(videoPath, outputPath, clip, editPlan, video, assPath,
   }
   await execFileAsync(process.env.FFMPEG_BIN || "ffmpeg", [
     "-y", "-loglevel", "warning",
+    "-filter_complex_threads", "1",
     ...inputArgs,
     "-filter_complex", filterGraph,
     "-map", "[vout]",
     "-map", "[aout]",
     "-c:v", "libx264",
+    "-threads", "2",
+    ...(clip.reviewDraft ? ["-preset", "veryfast"] : []),
     "-profile:v", "high",
-    "-b:v", "2800k",
+    "-b:v", clip.reviewDraft ? "1200k" : "2800k",
     "-pix_fmt", "yuv420p",
     "-c:a", "aac",
     "-b:a", "128k",
@@ -899,7 +990,7 @@ async function render(videoPath, outputPath, clip, editPlan, video, assPath,
   }
 }
 
-async function main() {
+async function renderPlan(temporaryAssDir) {
   const options = parseArgs(process.argv.slice(2));
   const videoPath = resolve(options.video);
   // 默认输出到 out/<videoName>/（去掉 -v2/-v3 等版本后缀）
@@ -909,6 +1000,17 @@ async function main() {
   const subtitleDir = join(outputDir, "subtitles");
   const payload = JSON.parse(await readFile(resolve(options.transcript), "utf-8"));
   const plan = validateSemanticPlan(JSON.parse(await readFile(resolve(options.plan), "utf-8")));
+  validateReviewDraftPlan(plan, options["review-draft"]);
+  const formalPreview = options["formal-preview"] === "true";
+  if (formalPreview && (options["review-draft"]
+    || plan.some(clip => clip.strictHumanBoundaries !== true
+      || !Array.isArray(clip.approvedSubtitles) || !clip.approvedSubtitles.length))) {
+    throw new Error("--formal-preview 需要当前人工终稿批准计划，不能用草稿或未批准字幕");
+  }
+  const planOnly = options["plan-only"] === "true" || formalPreview;
+  if (options["plan-only"] === "true" && options["review-draft"] !== "720p") {
+    throw new Error("--plan-only 仅用于720P草稿静态预检，不能代替正式制作");
+  }
   const utterances = readSourceUtterances(payload);
   const spoken = spokenUtterances(utterances);
   const words = allTimedWords(utterances);
@@ -927,6 +1029,25 @@ async function main() {
   }));
   const semanticClips = resolveSemanticSelections(plan, utterances);
   const clips = semanticClips.flatMap(clip => {
+    if (clip.wholeSourceRange) {
+      const { startMs, endMs } = clip.wholeSourceRange;
+      if (concatSegments.length || endMs !== Math.round(video.duration * 1000)
+        || clip.startUtteranceIndex !== 0 || clip.endUtteranceIndex !== utterances.length - 1
+        || clip.start < 0 || Math.round(clip.end * 1000) > endMs) {
+        throw new Error(`切片 ${clip.index} 的完整口播时间轴与原片不一致`);
+      }
+      return [{
+        ...clip,
+        semanticStart: clip.start,
+        semanticEnd: clip.end,
+        start: 0,
+        end: endMs / 1000,
+        startMs,
+        endMs,
+        duration: endMs / 1000,
+        boundaryPadding: { beforeMs: 0, afterMs: 0 },
+      }];
+    }
     if (clip.strictHumanBoundaries) {
       return [{
         ...clip,
@@ -964,14 +1085,15 @@ async function main() {
     });
     validateEditTimeline(editPlan);
 
-    const hasApprovedSubtitles = Array.isArray(clip.approvedSubtitles);
+    const subtitleRows = options["review-draft"] === "720p" ? clip.draftSubtitles : clip.approvedSubtitles;
+    const hasApprovedSubtitles = Array.isArray(subtitleRows);
     const mappedWords = hasApprovedSubtitles
       ? mapApprovedSubtitlesToOutput(
-        clip.approvedSubtitles, utterances, editPlan.timeline, clip.subtitleCorrections || [],
+        subtitleRows, utterances, editPlan.timeline, clip.subtitleCorrections || [],
       )
       : mapWordsToOutput(utterances, editPlan.timeline, clip.subtitleCorrections || []);
     const subtitleIntegrityAudit = hasApprovedSubtitles
-      ? validateApprovedSubtitleCompleteness(clip.approvedSubtitles, mappedWords)
+      ? validateApprovedSubtitleCompleteness(subtitleRows, mappedWords)
       : { status: "not-applicable", checkedUtterances: 0, rows: [] };
     let captions = groupCaptions(mappedWords, clip.subtitles || {});
 
@@ -1003,14 +1125,13 @@ async function main() {
     const clipMedia = resolveClipMedia(clip, videoPath, video, concatSegments);
     if (!clipMedia.video) clipMedia.video = await probeVideo(clipMedia.path);
     const clipVideo = clipMedia.video;
+    if (options["review-draft"] === "720p") clipVideo.reviewDraftShortSide = 720;
     // ASS is applied after the scale filter, so its PlayRes and every ASS
     // coordinate must use the post-scale delivery canvas, never source media.
     const deliveryCanvas = deliveryCanvasForVideo(clipVideo);
     const indexLabel = String(clip.index).padStart(2, "0");
-    const measureDir = join(tmpdir(), "newcut-ass");
-    await mkdir(measureDir, { recursive: true });
     const titleLayout = await resolveMeasuredTitleLayout(
-      clip, deliveryCanvas, measureDir, indexLabel);
+      clip, deliveryCanvas, temporaryAssDir, indexLabel);
     const layoutAudit = validateLayoutAudit(clip, captions, titleLayout);
     const ass = captionsToAss(captions, deliveryCanvas, {
       ...(clip.subtitles || {}),
@@ -1029,17 +1150,18 @@ async function main() {
     // 输出目录含中文时，把 .ass 落到系统临时目录的 ASCII 路径再烧录。
     let assPath = join(subtitleDir, `${indexLabel}.ass`);
     if (/[^\x00-\x7f]/.test(assPath)) {
-      assPath = join(tmpdir(), "newcut-ass", `${indexLabel}.ass`);
-      await mkdir(join(tmpdir(), "newcut-ass"), { recursive: true });
+      assPath = join(temporaryAssDir, `${indexLabel}.ass`);
     }
     // 优先用飞书标题作为文件名（完全匹配表格）
     const outputName = `${indexLabel}_${displayName(clip.feishuTitle || clip.title)}`;
     const videoFile = join(outputDir, `${outputName}.mp4`);
     await writeFile(assPath, ass, "utf-8");
     const teacherSticker = await resolveTeacherSticker(clip, clipVideo);
-    await render(
-      clipMedia.path, videoFile, clip, editPlan, clipVideo,
-      captions.length ? assPath : null, teacherSticker, clipMedia.inputSeekSeconds);
+    if (!planOnly) {
+      await render(
+        clipMedia.path, videoFile, clip, editPlan, clipVideo,
+        captions.length ? assPath : null, teacherSticker, clipMedia.inputSeekSeconds);
+    }
 
     resolvedPlans.push({
       ...clip,
@@ -1058,13 +1180,23 @@ async function main() {
         ? { ...teacherSticker, resolvedPath: undefined }
         : null,
       subtitleFile: assPath,
-      videoFile,
+      videoFile: planOnly ? null : videoFile,
+      previewOnly: planOnly,
     });
   }
 
   await writeFile(join(outputDir, "edit-plans.json"), JSON.stringify(resolvedPlans, null, 2), "utf-8");
   await writeFile(join(outputDir, "resolved-clips.json"), JSON.stringify(clips, null, 2), "utf-8");
   console.log(`完成：${outputDir}`);
+}
+
+async function main() {
+  const temporaryAssDir = await mkdtemp(join(tmpdir(), "newcut-ass-"));
+  try {
+    await renderPlan(temporaryAssDir);
+  } finally {
+    await rm(temporaryAssDir, { recursive: true, force: true });
+  }
 }
 
 if (resolve(process.argv[1] || "") === fileURLToPath(import.meta.url)) {

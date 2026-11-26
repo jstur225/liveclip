@@ -169,6 +169,40 @@ def run(batch, **kwargs):
                        execute=kwargs.pop("execute", compare), lexicon_client=Lexicon(), **kwargs)
 
 
+def test_formal_recheck_consumes_accepted_draft_discovery_without_recognition_or_comparison(batch, monkeypatch):
+    from pipeline import review_draft_handoff
+    class NoInference(Recognizer):
+        def __call__(self, *args):
+            raise AssertionError('accepted draft must not repeat audio recognition')
+    def saved(directory,row,*args):
+        return {'index':row['index'],'status':'complete','issues':[], 'windows':[],
+                'draftDiscoveryFingerprint':'verified-discovery'}
+    monkeypatch.setattr(review_draft_handoff,'formal_item',saved)
+    def no_comparison(*args):
+        raise AssertionError('accepted draft must not repeat difference discovery')
+    result=run(batch,recognizer=NoInference(),execute=no_comparison)
+    assert result['status']=='complete'
+    assert all(x['draftDiscoveryFingerprint']=='verified-discovery' for x in result['items'])
+
+
+def test_mother_refinement_also_consumes_accepted_draft_without_another_pass(batch, monkeypatch):
+    from pipeline import review_draft_handoff, subtitle_adjudication
+    batch_id,directory,_=batch
+    job.update_manifest(batch_id,isolated_topics={subtitle_adjudication.POLICY_KEY:True})
+    monkeypatch.setattr(subtitle_adjudication,'refinement_fingerprint',lambda *args:'mother-fixture')
+    monkeypatch.setattr(recheck.CorrectionLexiconClient,'from_config',lambda:Lexicon())
+    for rid in ('rec1','rec2'):
+        write_json(directory/'review-draft-recheck'/'handoff'/f'{rid}.json',{})
+    monkeypatch.setattr(review_draft_handoff,'formal_item',lambda directory,row,*args:{
+        'index':row['index'],'status':'complete','issues':[], 'windows':[], 'draftDiscoveryFingerprint':'verified-discovery'})
+    def forbidden(*args,**kwargs):
+        raise AssertionError('accepted draft must not repeat mother topic refinement')
+    monkeypatch.setattr(subtitle_adjudication,'refine_topic',forbidden)
+    result=run(batch,execute=forbidden)
+    assert result['status']=='complete'
+    assert all(x['draftDiscoveryFingerprint']=='verified-discovery' for x in result['items'])
+
+
 def test_recognition_is_independent_cached_and_preserves_the_current_draft(batch):
     recognizer = Recognizer()
     first = run(batch, recognizer=recognizer)
@@ -192,6 +226,54 @@ def test_complete_report_resumes_without_loading_asr_or_fetching_lexicon(batch, 
         pytest.fail("completed recognition must resume from the verified report")
     monkeypatch.setattr(recheck, "ParaformerRecognizer", forbidden)
     assert recheck.run(batch[0])["status"] == "complete"
+
+
+@pytest.mark.parametrize("adjudicated", [False, True])
+def test_remaining_punctuation_doubt_is_published_at_the_source_time(batch, monkeypatch, adjudicated):
+    from pipeline import subtitle_adjudication
+
+    batch_id, directory, rows = batch
+    source_path = directory / "semantic-source.json"
+    source = read_json(source_path)
+    original = source["result"]["utterances"][1]["text"]
+    flagged = "上。本月的乙木，"
+    source["result"]["utterances"][1]["text"] = flagged
+    write_json(source_path, source)
+    rows[0]["content"] = rows[0]["content"].replace(f"[00:00:15] {original}", f"[00:00:15] {flagged}")
+    rows[1]["content"] = rows[1]["content"].replace(f"[00:00:15] {original}", "[00:00:15] 上，本月的乙木，")
+    for row in rows[:2]:
+        row["highlightContent"] = ""
+    write_json(directory / "feishu-rows.json", {"batchId": batch_id, "rows": rows})
+
+    if adjudicated:
+        job.update_manifest(batch_id, isolated_topics={subtitle_adjudication.POLICY_KEY: True})
+        monkeypatch.setattr(subtitle_adjudication, "refinement_fingerprint", lambda _: "fixture")
+        monkeypatch.setattr(subtitle_adjudication, "refine_topic", lambda _, __, ___, row, **kwargs: {
+            "afterContent": row["content"], "afterHighlightContent": "", "corrections": [],
+            "targeted": [], "issues": [], "correctedLines": []})
+
+    def no_issues(_, task, __, material):
+        return {"sessionId": task, "result": {
+            "reviewedIndexes": [row["index"] for row in material["original"]], "issues": []}}
+
+    report = run(batch, execute=no_issues)
+    assert report["status"] == "complete"
+    first, second = report["items"]
+    issue, = first["issues"]
+    assert (issue["utteranceIndex"], issue["startMs"], issue["originalQuote"]) == (1, 15000, flagged)
+    assert second["issues"] == []
+    saved = read_json(directory / "feishu-rows.json")["rows"]
+    assert saved[0]["content"] == rows[0]["content"]
+    assert "[00:00:15] 原稿“上。本月的乙木，”" in saved[0][recheck.ROW_KEY]
+    assert "疑似句中错断" in saved[0][recheck.ROW_KEY]
+    assert "二次识别“" not in saved[0][recheck.ROW_KEY]
+    assert saved[1][recheck.ROW_KEY] == "无待核听项"
+    assert recheck.artifact_is_current(batch_id)
+    assert run(batch, execute=no_issues)["items"][0]["issues"] == [issue]
+    remote, _ = mock_remote(batch, monkeypatch)
+    recheck.publish(batch_id, copy.deepcopy(remote))
+    assert recheck.publication_is_current(batch_id)
+    assert remote[0][recheck.ROW_KEY] == saved[0][recheck.ROW_KEY]
 
 
 def test_completed_empty_issues_and_failed_recognition_are_distinct(batch):

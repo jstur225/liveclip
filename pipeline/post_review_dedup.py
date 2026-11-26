@@ -134,5 +134,6 @@ def validate_audit(report, utterances):
                 raise IsolatedAgentError("去重淘汰原因与原文范围或独立判断不一致")
         elif any(c["result"]["keepNew"] is False for c in item.get("postRepairOverlapChecks") or []):
             raise IsolatedAgentError("去重判断淘汰却被放行")
-        if item["decision"] == "pass":
+        # Deduplication compares the retained bodies before title packaging.
+        if item["decision"] == "pass" or item.get("titleFailure"):
             kept[item["topicIndex"]] = candidate

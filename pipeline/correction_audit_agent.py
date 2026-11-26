@@ -12,30 +12,36 @@ from __future__ import annotations
 
 import argparse
 import copy
-import shutil
 import sys
 import time
+from contextlib import nullcontext
 from pathlib import Path
 
 from .config import ensure_utf8_stdout
-from .correction_lexicon import CorrectionLexiconClient, LexiconError
+from .correction_lexicon import (
+    CorrectionLexiconClient, LexiconError, PendingTermWrite, lexicon_apply_lock,
+)
 from .correct_agent import (
+    LEXICON_APPLY_REPORT_JSON,
     ProposalError,
     _lexicon_hint,
     _task_items,
     _transcript_rows,
     apply_text,
-    build_unknown_term_contexts,
+    backup_correction_file,
+    candidate_plan,
+    check_rules_binding,
+    correction_apply_source,
     ensure_terms_preserved,
     lexicon_round_violations,
     protected_lexicon_terms,
     source_fingerprint,
     validate_proposal,
-    validate_unknown_terms,
 )
 from .core.asr_surface import analyze_asr_surface
 from .core.job import job_dir, read_manifest, update_manifest
 from .core.utils import ms_to_clock, read_json, write_json
+from .lexicon_candidates import CANDIDATE_INSTRUCTIONS
 from .transcribe import write_review_md
 
 
@@ -44,6 +50,7 @@ TASK_MD = "correction-audit-task.md"
 PROPOSALS_JSON = "correction-audit-proposals.json"
 REPORT_JSON = "correction-audit-report.json"
 LEXICON_SNAPSHOT = "correction-audit-lexicon.json"
+APPLY_CHECKPOINT = "correction-audit-apply-checkpoint.json"
 SOURCE_BACKUP = "semantic-source.corrected-before-lexical-audit.json"
 TRANSCRIPT_BACKUP = "transcript.corrected-before-lexical-audit.json"
 
@@ -103,6 +110,8 @@ def prepare_task(batch_id: str, window_size: int = 60, context: int = 2,
         raise SystemExit(
             f"字词漏错复核要求 stage=corrected，当前为 {manifest.get('stage')}")
     directory = job_dir(batch_id)
+    if (directory / APPLY_CHECKPOINT).exists() and not (directory / REPORT_JSON).exists():
+        raise SystemExit("已有正式字词复核断点，请先接续原提案")
     source = read_json(directory / "semantic-source.json")
     utterances = source["result"]["utterances"]
     fingerprint = source_fingerprint(utterances)
@@ -119,16 +128,18 @@ def prepare_task(batch_id: str, window_size: int = 60, context: int = 2,
             "请按两轮契约重新执行 correct_agent")
     semantic_utterances = read_json(
         semantic_source_path)["result"]["utterances"]
+    lexicon_report = directory / LEXICON_APPLY_REPORT_JSON
+    use_scoped = lexicon_report.exists() and read_json(lexicon_report).get("useScopedRules", False)
     lexicon_violations = lexicon_round_violations(
-        semantic_utterances, utterances, lexicon)
+        semantic_utterances, utterances, lexicon, use_scoped=use_scoped)
     if lexicon_violations:
         raise SystemExit(
             "字词复核已停止：当前字幕不等于第一轮中间稿经过词表精确替换的结果，"
             "请先回到 correct_agent 的第二轮处理")
 
     protected_terms = sorted(
-        protected_lexicon_terms(lexicon, include_targets=True))
-    items = _task_items(utterances, context, lexicon)
+        protected_lexicon_terms(lexicon, include_targets=True, include_pending=False))
+    items = _task_items(utterances, context, lexicon, include_pending=False)
     windows = _window_payload(items, window_size)
     task = {
         "version": 1,
@@ -136,6 +147,7 @@ def prepare_task(batch_id: str, window_size: int = 60, context: int = 2,
         "batchId": batch_id,
         "sourceFingerprint": fingerprint,
         "lexiconFingerprint": lexicon.fingerprint,
+        "lexiconRulesFingerprint": lexicon.rules_fingerprint,
         "utteranceCount": len(utterances),
         "generatedAt": time.strftime("%Y-%m-%d %H:%M:%S"),
         "instructions": {
@@ -148,12 +160,11 @@ def prepare_task(batch_id: str, window_size: int = 60, context: int = 2,
                 "lexicalReviewComplete 改为 true；缺一窗口 dry-run 必定失败"),
             "lexiconGate": (
                 "飞书词表已经由上一阶段程序精确应用；本轮不得解释、重做或改写"
-                "任何识别词与纠正词，命中片段必须原样保护"),
-            "unknownPolicy": (
-                "无法高置信度纠正但明显可疑的原词写入 unknownTerms，保持原文"),
+                "任何生效规则命中或目标词"),
+            "unknownPolicy": CANDIDATE_INSTRUCTIONS,
         },
         "protectedLexicon": {
-            "fingerprint": lexicon.fingerprint,
+            "fingerprint": lexicon.rules_fingerprint,
             "terms": protected_terms,
             "replacementTargetsExposedAsMappings": False,
         },
@@ -167,6 +178,7 @@ def prepare_task(batch_id: str, window_size: int = 60, context: int = 2,
         "batchId": batch_id,
         "sourceFingerprint": fingerprint,
         "lexiconFingerprint": lexicon.fingerprint,
+        "lexiconRulesFingerprint": lexicon.rules_fingerprint,
         "reviewedWindows": [{
             "windowId": window["windowId"],
             "lexicalReviewComplete": False,
@@ -184,9 +196,9 @@ def prepare_task(batch_id: str, window_size: int = 60, context: int = 2,
         f"- 指纹：`{fingerprint}`",
         "- 这是纠错后的独立第二遍，只找字词语义漏错；不要重复做纯标点清理。",
         "- 词表精确替换已经独立完成；本轮禁止解释或再次应用词表。",
-        "- 所有词表识别词和纠正词均为保护词，提案不得修改其出现次数。",
+        "- 生效规则中的识别词和纠正词是保护词，提案不得修改其出现次数。",
         "- 必须完整复核所有窗口，并在 proposalFile 中逐项把 lexicalReviewComplete 改为 true。",
-        "- 只提交 high 置信度修改；不确定但明显可疑的原词写入 unknownTerms。",
+        f"- 只提交 high 置信度修改。{CANDIDATE_INSTRUCTIONS}",
         "",
         "## 强制检查清单",
         "",
@@ -227,6 +239,14 @@ def prepare_task(batch_id: str, window_size: int = 60, context: int = 2,
 def apply_proposals(batch_id: str, proposals_path: str | None = None,
                     dry_run: bool = False,
                     lexicon_client: CorrectionLexiconClient | None = None) -> dict:
+    try:
+        with nullcontext() if dry_run else lexicon_apply_lock(job_dir(batch_id).parent):
+            return _apply_proposals(batch_id, proposals_path, dry_run, lexicon_client)
+    except LexiconError as ex:
+        raise SystemExit(f"应用字词复核失败：{ex}") from None
+
+
+def _apply_proposals(batch_id, proposals_path, dry_run, lexicon_client):
     manifest = read_manifest(batch_id)
     if manifest.get("stage") not in {"corrected", "sanitized"}:
         raise SystemExit(
@@ -234,35 +254,33 @@ def apply_proposals(batch_id: str, proposals_path: str | None = None,
     directory = job_dir(batch_id)
     source_path = directory / "semantic-source.json"
     transcript_path = directory / "transcript.json"
-    source = read_json(source_path)
-    utterances = source["result"]["utterances"]
-    fingerprint = source_fingerprint(utterances)
     proposal_file = Path(proposals_path) if proposals_path else directory / PROPOSALS_JSON
     payload = read_json(proposal_file)
     task = read_json(directory / TASK_JSON)
     if payload.get("batchId") != batch_id:
         raise SystemExit("字词复核提案 batchId 不匹配")
-    if payload.get("sourceFingerprint") != fingerprint:
-        raise SystemExit("字词复核提案指纹与当前字幕不匹配，请重新 prepare")
-
     client = lexicon_client or CorrectionLexiconClient.from_config()
-    try:
-        lexicon = client.fetch()
-    except LexiconError as ex:
-        raise SystemExit(f"应用字词复核前读取飞书唯一词表失败：{ex}") from None
-    if payload.get("lexiconFingerprint") != lexicon.fingerprint:
-        raise SystemExit("飞书纠错词表在字词复核 prepare 后发生变化，请重新 prepare")
+    checkpoint = PendingTermWrite(directory / APPLY_CHECKPOINT, payload)
+    fingerprint = payload.get("sourceFingerprint")
+    source = correction_apply_source(source_path, directory / SOURCE_BACKUP,
+                                     fingerprint, checkpoint)
+    utterances = source["result"]["utterances"]
+    live_lexicon = client.fetch()
+    lexicon = checkpoint.baseline(live_lexicon)
+    if not checkpoint.matches(lexicon):
+        raise SystemExit("飞书生效纠错规则在字词复核 prepare 后发生变化，请重新 prepare")
 
     try:
+        check_rules_binding(payload, task)
         reviewed_windows = validate_reviewed_windows(
             payload.get("reviewedWindows"), task.get("windows") or [])
-        unknown_terms = validate_unknown_terms(
-            payload.get("unknownTerms", []), utterances, lexicon)
-    except ProposalError as ex:
+        candidates, unknown_terms, unknown_contexts = candidate_plan(
+            payload.get("unknownTerms", []), utterances, lexicon, manifest, directory,
+            checkpoint)
+    except ValueError as ex:
         raise SystemExit(f"字词复核覆盖校验失败，未写入任何修改：{ex}") from None
-    unknown_contexts = build_unknown_term_contexts(unknown_terms["new"], utterances)
     audit_protected_terms = protected_lexicon_terms(
-        lexicon, include_targets=True)
+        lexicon, include_targets=True, include_pending=not checkpoint.rules_only)
 
     raw_proposals = payload.get("proposals")
     if not isinstance(raw_proposals, list):
@@ -281,7 +299,8 @@ def apply_proposals(batch_id: str, proposals_path: str | None = None,
                 raise ProposalError("第二遍只允许字词语义纠错，不接受纯标点提案")
             ensure_terms_preserved(
                 item, audit_protected_terms, label="词表源词或目标词")
-            ensure_terms_preserved(item, unknown_terms["new"], label="本轮未知词")
+            if not checkpoint.rules_only and checkpoint.plan is not None:
+                ensure_terms_preserved(item, unknown_terms["new"], label="本轮未知词")
             seen.add(item["utteranceIndex"])
             validated.append(item)
         except ProposalError as ex:
@@ -303,10 +322,12 @@ def apply_proposals(batch_id: str, proposals_path: str | None = None,
         "dryRun": dry_run,
         "sourceFingerprintBefore": fingerprint,
         "lexiconFingerprint": lexicon.fingerprint,
+        "lexiconRulesFingerprint": lexicon.rules_fingerprint,
         "reviewedWindows": reviewed_windows,
         "proposalCount": len(raw_proposals),
         "appliedCount": len(validated),
         "unknownTerms": unknown_terms,
+        "lexiconCandidates": candidates,
         "unknownTermContexts": unknown_contexts,
         "items": validated,
         "surfaceQualityAfter": surface_quality,
@@ -314,16 +335,12 @@ def apply_proposals(batch_id: str, proposals_path: str | None = None,
     if dry_run:
         return preview
 
-    try:
-        unknown_sync = client.add_unknown_terms(
-            unknown_terms["new"], contexts=unknown_contexts, snapshot=lexicon)
-    except LexiconError as ex:
-        raise SystemExit(f"写入飞书未知词失败，本地字幕尚未修改：{ex}") from None
+    unknown_sync = checkpoint.sync(
+        client, live_lexicon, unknown_terms["new"], contexts=unknown_contexts,
+        result_fingerprint=source_fingerprint(preview_utterances))
 
-    if not (directory / SOURCE_BACKUP).exists():
-        shutil.copy2(source_path, directory / SOURCE_BACKUP)
-    if transcript_path.exists() and not (directory / TRANSCRIPT_BACKUP).exists():
-        shutil.copy2(transcript_path, directory / TRANSCRIPT_BACKUP)
+    backup_correction_file(source_path, directory / SOURCE_BACKUP)
+    backup_correction_file(transcript_path, directory / TRANSCRIPT_BACKUP)
     audit_items = []
     for item in validated:
         item = dict(item)
@@ -348,9 +365,9 @@ def apply_proposals(batch_id: str, proposals_path: str | None = None,
             "source": "feishu_base_unique_source",
             "unknownTermsAdded": unknown_sync["added"],
             "unknownTermsSkippedExisting": unknown_sync["skippedExisting"],
+            "unknownTermsReusedOnResume": unknown_sync["reused"],
         },
     }
-    write_json(directory / REPORT_JSON, report)
     duration_ms = max((row["end_time"] for row in utterances), default=0)
     write_review_md(
         utterances,
@@ -369,6 +386,8 @@ def apply_proposals(batch_id: str, proposals_path: str | None = None,
         "correctionAuditCorrections": len(audit_items),
         "correctionAuditWindows": len(reviewed_windows),
     })
+    write_json(directory / REPORT_JSON, report)
+    checkpoint.path.unlink()
     return report
 
 

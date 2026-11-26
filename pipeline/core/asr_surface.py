@@ -22,6 +22,8 @@ _ALLOWED_SHORT_SENTENCES = {
     "啊", "嗯", "好", "好的", "对", "对的", "对吧", "是", "是的",
     "没错", "可以", "行", "好吧",
 }
+_ANONYMOUS_THANKS = {"谢谢xx", "感谢xx"}
+_TRANSITION_AFTER_THANKS_RE = re.compile(rf"^\s*(?:好的|好)\s*(?:[{_SENTENCE_PUNCT}]|$)")
 
 
 class AsrSurfaceQualityError(ValueError):
@@ -75,6 +77,27 @@ def _word_content(words: Iterable[dict]) -> str:
     )
 
 
+def suspicious_internal_stop_fragments(text: str) -> list[str]:
+    parts = _INTERNAL_STOP_RE.split(text)
+    if len(parts) == 1:
+        return []
+    if text.endswith(("。", "；")):
+        if len(parts) == 2:
+            return []
+        parts = parts[:-1]
+    # 句内句号旁的短片可能是错断，也可能是自然停顿。留给字幕复核。
+    fragments = [_content_text(part) for part in parts]
+    return [
+        fragment for index, fragment in enumerate(fragments)
+        if 0 < len(fragment) <= 4
+        and fragment not in _ALLOWED_SHORT_SENTENCES
+        # 昵称缩写为 xx 后，独立致谢仍可在“好／好的”另起话题前结束。
+        and not (fragment in _ANONYMOUS_THANKS
+                 and index + 1 < len(parts)
+                 and _TRANSITION_AFTER_THANKS_RE.match(parts[index + 1]))
+    ]
+
+
 def analyze_asr_surface(utterances: list[dict]) -> dict:
     leading_punctuation = []
     repeated_punctuation = []
@@ -97,22 +120,7 @@ def analyze_asr_surface(utterances: list[dict]) -> dict:
         words = row.get("words") or []
         if content and _word_content(words) != content:
             text_word_mismatches.append(index)
-        fragments = [
-            _content_text(part)
-            for part in _INTERNAL_STOP_RE.split(text)
-        ]
-        # 句内句号旁出现 1~4 字的非独立短片，通常是标点模型把一句话
-        # 错切成“我们还是。比较…”或“公开。课”。这类语义标点不能
-        # 自动猜，应在纠错阶段逐句复核，进入选题前必须清零。
-        if text.endswith(("。", "；")):
-            internal_fragments = fragments[:-1] if len(fragments) > 2 else []
-        else:
-            internal_fragments = fragments if len(fragments) > 1 else []
-        suspicious_fragments = [
-            fragment for fragment in internal_fragments
-            if 0 < len(fragment) <= 4
-            and fragment not in _ALLOWED_SHORT_SENTENCES
-        ]
+        suspicious_fragments = suspicious_internal_stop_fragments(text)
         if suspicious_fragments:
             suspicious_internal_stops.append({
                 "utteranceIndex": index,
@@ -146,8 +154,7 @@ def analyze_asr_surface(utterances: list[dict]) -> dict:
         "punctuationReviewRequired": bool(suspicious_internal_stops),
         "exactAdjacentRepeats": exact_adjacent_repeats,
         "repeatReviewRequired": bool(exact_adjacent_repeats),
-        "readyForTopicSelection": (
-            hard_error_count == 0 and not suspicious_internal_stops),
+        "readyForTopicSelection": hard_error_count == 0,
     }
 
 
@@ -216,7 +223,7 @@ def normalize_utterance_surface(
 
 
 def require_clean_asr_surface(utterances: list[dict]) -> dict:
-    """下游硬门禁：异常字幕不得进入选题。"""
+    """拦截字幕结构错误，并返回待复核的语义断句疑点。"""
     report = analyze_asr_surface(utterances)
     if not report["readyForTopicSelection"]:
         raise AsrSurfaceQualityError(
@@ -224,6 +231,5 @@ def require_clean_asr_surface(utterances: list[dict]) -> dict:
             f"行首标点 {len(report['leadingPunctuation'])}，"
             f"连续异常标点 {len(report['repeatedPunctuation'])}，"
             f"纯标点句段 {len(report['punctuationOnly'])}，"
-            f"文字/时间轴不一致 {len(report['textWordMismatches'])}，"
-            f"疑似句中错断 {len(report['suspiciousInternalStops'])}")
+            f"文字/时间轴不一致 {len(report['textWordMismatches'])}")
     return report

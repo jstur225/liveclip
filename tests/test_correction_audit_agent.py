@@ -54,10 +54,13 @@ def test_post_lexicon_audit_requires_all_windows_and_protects_terms(tmp_path, mo
 
     class FakeClient:
         def fetch(self):
-            return snapshot
+            return self.snapshot
 
         def add_unknown_terms(self, terms, **_):
-            return {"added": terms, "skippedExisting": []}
+            pytest.fail("单批疑点不应写入飞书")
+
+    client = FakeClient()
+    client.snapshot = snapshot
 
     monkeypatch.setattr(
         audit_module, "read_manifest",
@@ -69,7 +72,13 @@ def test_post_lexicon_audit_requires_all_windows_and_protects_terms(tmp_path, mo
         lambda *_: {"readyForTopicSelection": True})
 
     task = audit_module.prepare_task(
-        "b1", window_size=1, lexicon_client=FakeClient())
+        "b1", window_size=1, lexicon_client=client)
+    client.snapshot = build_snapshot([
+        (row.record_id, row.recognized, row.corrected, row.context)
+        for row in snapshot.entries
+    ] + [("r3", "9月份", "", "新待确认上下文")])
+    assert client.snapshot.fingerprint != snapshot.fingerprint
+    assert client.snapshot.rules_fingerprint == snapshot.rules_fingerprint
     payload_path = directory / audit_module.PROPOSALS_JSON
     payload = json.loads(payload_path.read_text(encoding="utf-8"))
     assert len(task["windows"]) == 2
@@ -83,12 +92,12 @@ def test_post_lexicon_audit_requires_all_windows_and_protects_terms(tmp_path, mo
     payload_path.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
     with pytest.raises(SystemExit, match="尚未完成字词语义复核"):
         audit_module.apply_proposals(
-            "b1", dry_run=True, lexicon_client=FakeClient())
+            "b1", dry_run=True, lexicon_client=client)
 
     payload["reviewedWindows"][1]["lexicalReviewComplete"] = True
     payload_path.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
     preview = audit_module.apply_proposals(
-        "b1", dry_run=True, lexicon_client=FakeClient())
+        "b1", dry_run=True, lexicon_client=client)
     assert preview["appliedCount"] == 0
 
     payload["proposals"] = [
@@ -97,4 +106,29 @@ def test_post_lexicon_audit_requires_all_windows_and_protects_terms(tmp_path, mo
     payload_path.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
     with pytest.raises(SystemExit, match="词表源词或目标词"):
         audit_module.apply_proposals(
-            "b1", dry_run=True, lexicon_client=FakeClient())
+            "b1", dry_run=True, lexicon_client=client)
+
+    payload["proposals"] = [proposal(0, rows[0]["text"], "大白羊们，9月份的运势来了。")]
+    payload["unknownTerms"] = [rows[0]["text"], "这段转录里没有的句子", {"kind": []}]
+    payload_path.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
+    write_json = audit_module.write_json
+
+    def interrupted(path, value):
+        if path.name == "transcript.json":
+            raise OSError("interrupted local write")
+        write_json(path, value)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(audit_module, "write_json", interrupted)
+        with pytest.raises(OSError, match="interrupted local write"):
+            audit_module.apply_proposals("b1", lexicon_client=client)
+
+    assert (directory / audit_module.APPLY_CHECKPOINT).exists()
+    assert not (directory / audit_module.REPORT_JSON).exists()
+    report = audit_module.apply_proposals("b1", lexicon_client=client)
+    assert report["appliedCount"] == 1
+    assert [item["reason"] for item in report["lexiconCandidates"]] == [
+        "batch_only", "invalid_source_span", "invalid_source_span",
+    ]
+    assert "9月份的运势" in (directory / "transcript.json").read_text(encoding="utf-8")
+    assert not (directory / audit_module.APPLY_CHECKPOINT).exists()

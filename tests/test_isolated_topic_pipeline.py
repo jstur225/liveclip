@@ -1,5 +1,7 @@
+import copy
 import json
 import sys
+from urllib.parse import parse_qs, urlsplit
 
 import pytest
 
@@ -58,6 +60,13 @@ def judgment(material, **overrides):
     return result
 
 
+def five_dimension_judgment(material):
+    result = judgment(material)
+    return {"complete": result["complete"], "faithful": result["faithful"],
+            "takeaway": "明确执行责任", "reason": result["summary"], "evidence": result["evidence"],
+            "dimensions": {key: result["dimensions"][key] for key in review.CORE_DIMENSIONS}}
+
+
 @pytest.mark.parametrize("summary, expected", [
     ("要。正文完整回答职业选择问题；受众较垂直。", "正文完整回答职业选择问题"),
     ("建议保留。拒客故事完整，有明确客群筛选建议。", "拒客故事完整，有明确客群筛选建议"),
@@ -78,6 +87,9 @@ def batch(tmp_path, monkeypatch):
     monkeypatch.setattr(config, "FEISHU_TABLE_ID", "tbl_offline_test")
     monkeypatch.setattr(config, "FEISHU_CHEN_ANYI_TABLE_ID", "tbl_offline_test")
     monkeypatch.setattr(config, "FEISHU_BASE_TOKEN", "base_offline_test")
+    monkeypatch.setattr(config, "FEISHU_APP_ID", "")
+    monkeypatch.setattr(config, "CORRECTION_LEXICON_BASE_TOKEN", "")
+    monkeypatch.setattr(config, "feishu_configured", lambda: False)
     monkeypatch.setattr(workflow, "feishu_configured", lambda: False)
     monkeypatch.setattr(workflow, "_validate_transcription_duration", lambda *_: None)
     media = tmp_path / "source.mp4"
@@ -97,6 +109,40 @@ def batch(tmp_path, monkeypatch):
 def generate(batch):
     batch_id, _ = batch
     return producer.run(batch_id, execute=lambda *_: receipt("producer-1", {"proposals": [candidate()]}))
+
+
+def test_suspected_punctuation_break_does_not_stop_isolated_topic_generation(batch):
+    from pipeline.correct_agent import apply_text
+
+    batch_id, directory = batch
+    rows = source()
+    text = "上。本月的乙木，"
+    apply_text(rows[1], text)
+    write_json(directory / "semantic-source.json", {"result": {"utterances": rows}})
+
+    assert generate(batch)["candidateCount"] == 1
+    assert jobs.read_manifest(batch_id)["stage"] == "topic_candidates"
+    task = read_json(directory / topics.TASK_JSON)
+    assert task["surfaceQuality"]["suspiciousInternalStops"] == [
+        {"utteranceIndex": 1, "text": text, "shortFragments": ["上"]}]
+
+
+def test_whole_source_rejects_split_and_keeps_body_over_six_minutes(batch):
+    batch_id, directory = batch
+    manifest = jobs.read_manifest(batch_id)
+    jobs.update_manifest(batch_id, isolated_topics={**manifest["isolatedTopics"], "wholeSource": True})
+    rows = source(count=25)
+    write_json(directory / "semantic-source.json", {"result": {"utterances": rows}})
+    attempts = iter([[candidate(), candidate(2, 4, 7)], [candidate(end=len(rows) - 1)]])
+
+    def execute(_, name, __, material):
+        assert len(material["source"]) == len(rows)
+        return receipt(name, {"proposals": next(attempts)})
+
+    report = producer.run(batch_id, execute=execute)
+    assert report["candidateCount"] == 1
+    assert report["candidates"][0]["durationMs"] > 360_000
+    assert review._inputs(batch_id)[-1]["wholeSource"] is True
 
 
 def test_source_windows_preserve_every_allowed_clip_across_boundaries():
@@ -261,6 +307,7 @@ def test_derived_rerun_decides_from_body_before_titles_and_rechecks_pending_rows
     from pipeline import derived_topic_run as rerun
     from pipeline import subtitle_recheck
     from pipeline.ip_profiles import build_profile_snapshot
+    monkeypatch.setattr(titles, "load_publish_lexicon", lambda: build_snapshot([], fetched_at="test"))
     batch_id, directory = batch
     manifest = jobs.read_manifest(batch_id)
     manifest["ipProfile"] = build_profile_snapshot("chen-anyi")
@@ -285,13 +332,12 @@ def test_derived_rerun_decides_from_body_before_titles_and_rechecks_pending_rows
             result = {"stories": [{"startUtteranceIndex": 0, "endUtteranceIndex": 3,
                 "summary": "团队分工的完整论述", "complete": True, "reason": "对象、展开和收束齐备"}]}
         elif task.startswith("topics-"):
+            assert "hook 一律返回 null" in instructions
             result = {"proposals": [candidate()]}
         elif task.startswith("body-"):
-            assert set(material) == {"body", "context"}
-            result = {"complete": True, "faithful": True, "hasPayoff": True,
-                      "takeaway": "目标受众能独立理解且获得执行办法",
-                      "reason": "目标受众能独立理解且获得执行办法",
-                      "evidence": [{"index": 0, "quote": "团队分工"}]}
+            assert set(material) == {"body", "context", "account", "accountPositioning"}
+            assert material["account"] == ["商学院商业号"]
+            result = five_dimension_judgment(material)
         elif task.startswith("title-"):
             result = {"proposals": [{"topicIndex": 1, "title": "团队分工先明确责任", "shortTitle": "明确分工",
                 "formulaId": 61, "evidence": "团队分工", "reason": "标题呈现原文实际提供的办法"}]}
@@ -316,7 +362,9 @@ def test_derived_rerun_decides_from_body_before_titles_and_rechecks_pending_rows
 @pytest.mark.parametrize("replacement_level", ["weak", "medium"])
 def test_body_first_weak_opening_still_reaches_reviewed_title_and_pending_selection(batch, monkeypatch, replacement_level):
     batch_id, directory = batch
-    generate(batch)
+    proposed = {**candidate(), "hook": {"startUtteranceIndex": 1, "endUtteranceIndex": 1,
+                                       "reason": "旧提案推荐的原话高光"}}
+    producer.run(batch_id, execute=lambda *_: receipt("producer", {"proposals": [proposed]}))
     jobs.update_manifest(batch_id, isolated_topics=dict(producer.POLICY))
     lexicon = build_snapshot([("lex-1", "她", "Ta")])
     monkeypatch.setattr(titles, "load_publish_lexicon", lambda: lexicon)
@@ -327,22 +375,29 @@ def test_body_first_weak_opening_still_reaches_reviewed_title_and_pending_select
     def execute(_, task, prompt, material):
         calls.append(task)
         if task.startswith("body-"):
-            assert set(material) == {"body", "context"}
-            result = {"complete": True, "faithful": True, "hasPayoff": True, "takeaway": "明确执行责任",
-                      "reason": "正文讲清团队分工应明确执行责任", "evidence": [{"index": 0, "quote": "团队分工"}]}
+            assert set(material) == {"body", "context", "account", "accountPositioning"}
+            result = five_dimension_judgment(material)
+            result["dimensions"]["accountFit"]["level"] = "strong"
         elif task.startswith("title-"):
             first = "她认为团队分工需要明确每位成员的执行责任"
             assert len(first) == 20
-            if task.endswith("schema2"):
+            retry = task.endswith("schema2-lexicon")
+            if retry:
                 assert "标题超过20字" in material["validationError"]
+                assert material["publicationLength"] == {
+                    "field": "标题", "actual": 21, "limit": 20,
+                    "replacements": [{"from": "她", "to": "Ta"}],
+                }
             result = {"proposals": [{"topicIndex": 1,
-                "title": "团队分工先明确责任" if task.endswith("schema2") else first, "shortTitle": "明确分工",
+                "title": "团队分工先明确责任" if retry else first, "shortTitle": "明确分工",
                 "formulaId": 61, "evidence": "团队分工", "reason": "标题对应原文的执行责任"}]}
         elif task.startswith("pick-hooks-"):
             assert material["bodyTakeaway"] == "明确执行责任"
             result = {"choices": [material["options"][0]["id"]], "reason": "尝试能引出分工问题的原话"}
         else:
             assert "body" not in material and "title" not in material
+            if task == "open-0001":
+                assert material["openingObservation"]["mode"] == "body_opening"
             result = judgment(material)
             result["level"] = replacement_level if task.startswith("pick-option-") else "weak"
         return receipt("body-first-" + task, result)
@@ -350,11 +405,12 @@ def test_body_first_weak_opening_still_reaches_reviewed_title_and_pending_select
     report = review.run(batch_id, execute=execute)
     item, = report["items"]
     assert item["decision"] == "pass"
+    assert item["bodyReview"]["dimensions"]["opening"]["level"] == "medium"
     assert item["openingAssessment"]["level"] == replacement_level
     assert (item["effectiveCandidate"]["hook"] is not None) == (replacement_level == "medium")
     assert item["effectiveCandidate"]["startUtteranceIndex"] == 0
     assert item["effectiveCandidate"]["endUtteranceIndex"] == 3
-    assert "title-0001-schema2" in calls
+    assert "title-0001-schema2-lexicon" in calls
     assert not any(task.startswith("repair-") for task in calls)
     assert review.load_report(batch_id)["counts"] == {"pass": 1, "reject": 0, "needs_human": 0}
     action = workflow.next_action(batch_id)
@@ -364,6 +420,78 @@ def test_body_first_weak_opening_still_reaches_reviewed_title_and_pending_select
     review.require_plan_review(batch_id)
     row, = read_json(directory / "feishu-rows.json")["rows"]
     assert row["status"] == "待选" and row["title"] == "D1｜团队分工先明确责任"
+    assert "开头潜力中" in row["aiReviewOpinion"] and "实际开头" in row["aiReviewOpinion"]
+
+
+@pytest.mark.parametrize("dimension, level", [
+    ("audience", "weak"), ("opening", "weak"), ("sustained", "weak"),
+    ("payoff", "weak"), ("accountFit", "unknown"),
+])
+def test_five_dimension_gate_skips_title_and_opening_for_failed_body(batch, dimension, level):
+    batch_id, _ = batch
+    generate(batch)
+    jobs.update_manifest(batch_id, isolated_topics=dict(producer.POLICY))
+
+    def execute(_, task, prompt, material):
+        assert task == "body-0001"
+        result = five_dimension_judgment(material)
+        result["dimensions"][dimension].update(level=level, reason="此项原话依据不足")
+        return receipt(task, result)
+
+    report = review.run(batch_id, execute=execute)
+    item, = review.load_report(batch_id)["items"]
+    assert item["decision"] == "reject" and not report["approvedCandidates"]
+    assert "此项原话依据不足" in presentation(item, report, source())["aiReviewOpinion"]
+
+
+def test_review_rule_versions_preserve_historical_reports(batch):
+    batch_id, directory = batch
+    generate(batch)
+
+    def execute(_, task, prompt, material):
+        return receipt("versioned-" + task, judgment(material))
+
+    report = review.run(batch_id, execute=execute)
+    assert review.load_report(batch_id)["reviewRulesVersion"] == review.REVIEW_RULES_VERSION
+
+    # Historical reports predate the version field and retain their old rules.
+    report.pop("reviewRulesVersion")
+    report["rulesFingerprint"] = review.LEGACY_RULES_FINGERPRINTS["standard"]
+    write_json(directory / review.REPORT_JSON, report)
+    assert review.load_report(batch_id)["counts"] == {"pass": 1, "reject": 0, "needs_human": 0}
+
+    # Re-labeling a historical report cannot stand in for a new review.
+    report["reviewRulesVersion"] = review.REVIEW_RULES_VERSION
+    write_json(directory / review.REPORT_JSON, report)
+    with pytest.raises(transport.IsolatedAgentError, match="审核报告过期"):
+        review.load_report(batch_id)
+
+
+def test_five_dimension_v2_report_can_be_read_without_becoming_strict_review(batch):
+    batch_id, directory = batch
+    generate(batch)
+    jobs.update_manifest(batch_id, isolated_topics={**producer.POLICY, "openingSearch": False})
+
+    def execute(_, task, prompt, material):
+        if task.startswith("body-"):
+            result = five_dimension_judgment(material)
+        elif task.startswith("title-"):
+            result = {"proposals": [{"topicIndex": 1, "title": "团队分工先明确责任",
+                "shortTitle": "明确分工", "formulaId": 61, "evidence": "团队分工",
+                "reason": "标题对应原文的执行责任"}]}
+        else:
+            result = judgment(material)
+        return receipt("versioned-five-" + task, result)
+
+    report = review.run(batch_id, execute=execute)
+    report.update(reviewRulesVersion=2,
+                  rulesFingerprint=review.VERSION_TWO_RULES_FINGERPRINTS["fiveDimension"])
+    write_json(directory / review.REPORT_JSON, report)
+    assert review.load_report(batch_id)["counts"]["pass"] == 1
+    report["reviewRulesVersion"] = review.REVIEW_RULES_VERSION
+    write_json(directory / review.REPORT_JSON, report)
+    with pytest.raises(transport.IsolatedAgentError, match="审核报告过期"):
+        review.load_report(batch_id)
 
 
 def test_binary_review_rejects_uncertain_quality_without_human_handoff():
@@ -372,6 +500,50 @@ def test_binary_review_rejects_uncertain_quality_without_human_handoff():
     assert review.validate_result(result, material, binary=True) == "reject"
     result.update(repairable=True, repairInstruction="补入相邻定义后再重新审核")
     assert review.validate_result(result, material, binary=True) == "repair"
+
+
+def test_body_first_invalid_title_only_holds_that_candidate(batch, monkeypatch):
+    batch_id, directory = batch
+    other = {**candidate(index=2, start=4, end=7), "coreViewpoint": "把成交方法落实到执行步骤"}
+    producer.run(batch_id, execute=lambda *_: receipt("producer", {"proposals": [candidate(), other]}))
+    jobs.update_manifest(batch_id, isolated_topics={**producer.POLICY, "fiveDimensionReview": False,
+                                                        "openingSearch": False})
+    lexicon = build_snapshot([("lex-1", "她", "Ta")])
+    monkeypatch.setattr(titles, "load_publish_lexicon", lambda: lexicon)
+    monkeypatch.setattr(config, "CORRECTION_LEXICON_BASE_TOKEN", "base-offline")
+    monkeypatch.setattr(config, "CORRECTION_LEXICON_TABLE_ID", "table-offline")
+
+    def execute(_, task, prompt, material):
+        if task.startswith("body-"):
+            result = {"complete": True, "faithful": True, "hasPayoff": True,
+                      "takeaway": "她讲了明确执行责任的办法", "reason": "正文讲清团队分工应明确执行责任",
+                      "evidence": [{"index": material["body"][0]["index"], "quote": "团队分工"}]}
+        elif task.startswith("title-"):
+            index = material["topicIndex"]
+            assert material["publicationReplacements"] == [{"from": "她", "to": "Ta"}]
+            result = {"proposals": [{"topicIndex": index,
+                "title": "她认为团队分工需要明确每位成员的执行责任" if index == 1 else "分工先明确责任",
+                "shortTitle": "明确分工", "formulaId": 61, "evidence": "团队分工",
+                "reason": "标题对应原文的执行责任"}]}
+        else:
+            assert task == "open-0002"
+            result = judgment(material)
+        return receipt("review-" + task, result)
+
+    report = review.run(batch_id, execute=execute)
+    assert review.load_report(batch_id)["counts"] == {"pass": 1, "reject": 0, "needs_human": 1}
+    first = report["items"][0]
+    assert first["decision"] == "needs_human" and first["bodyReview"]["hasPayoff"]
+    assert first["titleFailure"]["sessionIds"] == ["review-title-0001", "review-title-0001-schema2-lexicon"]
+    action = workflow.next_action(batch_id)
+    assert action["step"] == "review_exceptions" and action["command"]["background"] is True
+    assert feishu.cmd_review_exceptions(batch_id) == 0
+    row, = read_json(directory / "topic-review-display-rows.json")["rows"]
+    assert row["aiReviewVerdict"] == "需人工判断" and "标题返工后" in row["aiReviewOpinion"]
+    assert workflow.next_action(batch_id)["step"] == "titles"
+    titles.apply_proposals(batch_id)
+    review.require_plan_review(batch_id)
+    assert [row["index"] for row in read_json(directory / "feishu-rows.json")["rows"]] == [2]
 
 
 def test_two_review_workers_keep_order_and_unique_sessions(batch):
@@ -399,32 +571,119 @@ def test_derived_schema_retry_preserves_failed_receipt_and_candidate_count(batch
     manifest["derivation"] = {"parentBatchId": "old-source"}
     write_json(directory / "manifest.json", manifest)
     calls = []
+
     def execute(_, task, instructions, material):
         calls.append(task)
-        proposal = candidate(end=2) if task == "topics-0001" else candidate()
+        proposal = {**candidate(), "aiTags": []} if task == "topics-0001" else candidate()
         return receipt("schema-" + task, {"proposals": [proposal]})
+
     result = producer.run(batch_id, execute=execute)
     assert result["candidateCount"] == 1
     assert calls == ["topics-0001", "topics-0001-schema2-v2"]
     assert len(read_json(directory / producer.AUDIT_JSON)["generationSessionIds"]) == 2
 
 
-def test_unrepairable_short_generation_is_audited_without_losing_valid_candidate(batch):
+@pytest.mark.parametrize("derived", [False, True])
+def test_out_of_range_candidate_is_skipped_without_another_session(batch, derived):
     batch_id, directory = batch
-    manifest = jobs.read_manifest(batch_id)
-    manifest["derivation"] = {"parentBatchId": "old-source"}
-    write_json(directory / "manifest.json", manifest)
+    if derived:
+        manifest = jobs.read_manifest(batch_id)
+        manifest["derivation"] = {"parentBatchId": "old-source"}
+        write_json(directory / "manifest.json", manifest)
+    write_json(directory / "semantic-source.json", {"result": {"utterances": source(20)}})
     valid = candidate()
-    invalid = candidate(index=2, start=4, end=6)
+    short = candidate(index=2, start=4, end=6)
+    long = candidate(index=3, end=19)
+
     def execute(_, task, instructions, material):
-        result = ({"proposals": [], "noCandidatesReason": "不能为凑60秒加入无关内容"}
-                  if "-point-" in task else {"proposals": [valid, invalid]})
-        return receipt("short-" + task, result)
+        assert task == "topics-0001"
+        return receipt("duration-" + task, {"proposals": [valid, short, long]})
+
     result = producer.run(batch_id, execute=execute)
     assert result["candidateCount"] == 1
-    rejection = read_json(directory / "generation-rejections.json")["items"][0]
-    assert rejection["candidate"] == invalid and rejection["decision"] == "不要"
-    assert read_json(directory / producer.AUDIT_JSON)["generationRejectionCount"] == 1
+    assert read_json(directory / "topic-proposals.json")["proposals"] == [valid]
+    rejections = read_json(directory / "generation-rejections.json")["items"]
+    assert [item["candidate"] for item in rejections] == [short, long]
+    assert all(item["decision"] == "不要" and item["sessionId"] == "duration-topics-0001"
+               and item["constraint"] == "generation-duration" for item in rejections)
+    assert read_json(directory / producer.AUDIT_JSON)["generationRejectionCount"] == 2
+
+
+def test_filtered_candidate_is_not_sent_with_remaining_schema_repairs(batch):
+    batch_id, directory = batch
+    valid = candidate()
+    short = candidate(index=2, start=4, end=6)
+    bad_fields = {**candidate(index=3, start=4, end=7), "aiTags": []}
+
+    def execute(_, task, instructions, material):
+        if task == "topics-0001":
+            return receipt("generated", {"proposals": [valid, short, bad_fields]})
+        if task == "topics-0001-schema2-v2":
+            assert material["previousResult"]["proposals"] == [valid, bad_fields]
+            assert material["validationErrors"][0]["position"] == 2
+            return receipt("schema-dropped-item", {"proposals": [valid]})
+        assert task == "topics-0001-point-0003"
+        assert material["originalCandidate"] == bad_fields
+        return receipt("point-fixed", {"proposals": [candidate(index=3, start=4, end=7)]})
+
+    assert producer.run(batch_id, execute=execute)["candidateCount"] == 2
+    assert read_json(directory / "topic-proposals.json")["proposals"][0] == valid
+
+
+def test_failed_point_repair_preserves_other_candidates(batch):
+    batch_id, directory = batch
+    good = candidate()
+    bad = {**candidate(index=2, start=4, end=7), "aiTags": []}
+    results = {
+        "topics-0001": {"proposals": [good, bad]},
+        "topics-0001-schema2-v2": {},
+        "topics-0001-point-0002": {"proposals": [bad]},
+    }
+    action = workflow.next_action(batch_id)
+    assert action["step"] == "isolated_topics" and action["command"]["background"] is True
+    result = producer.run(batch_id, execute=lambda _, task, *args: receipt(task, results[task]))
+    assert result["candidateCount"] == 1
+    failure, = read_json(directory / "generation-rejections.json")["items"]
+    assert failure["candidate"] == bad and failure["constraint"] == "generation-schema"
+    action = workflow.next_action(batch_id)
+    assert action["step"] == "topic_review" and action["command"]["background"] is True
+
+
+def test_only_short_candidate_reports_no_topics_without_writing_rows(batch):
+    batch_id, directory = batch
+    assert workflow.next_action(batch_id)["step"] == "isolated_topics"
+
+    def execute(_, task, instructions, material):
+        assert task == "topics-0001"
+        return receipt("only-short", {"proposals": [candidate(end=2)]})
+
+    assert producer.run(batch_id, execute=execute)["candidateCount"] == 0
+    assert workflow.next_action(batch_id)["step"] == "topic_review"
+    review.run(batch_id, execute=execute)
+    action = workflow.next_action(batch_id)
+    assert action["action"] == "wait_human" and action["step"] == "no_topic_candidates"
+    assert not (directory / "feishu-rows.json").exists()
+
+
+def test_derived_run_with_no_eligible_candidates_skips_feishu(batch, monkeypatch):
+    from pipeline import derived_topic_run as rerun
+
+    batch_id, directory = batch
+    manifest = jobs.read_manifest(batch_id)
+    manifest["derivation"] = {"parentBatchId": "old-source", "productionDisabled": True}
+    write_json(directory / "manifest.json", manifest)
+
+    def unexpected_publish(*_):
+        pytest.fail("零候选不应进入飞书写入")
+
+    def execute(_, task, instructions, material, **kwargs):
+        assert task == "topics-0001"
+        return receipt("derived-only-short", {"proposals": [candidate(end=2)]})
+
+    monkeypatch.setattr(rerun, "publish_rows", unexpected_publish)
+    result = rerun.execute_batch(batch_id, publish=True, execute=execute)
+    assert result["candidateCount"] == 0
+    assert result["published"] is False
 
 
 def test_binary_rejection_display_uses_frozen_opening_blocker_not_positive_summary():
@@ -742,6 +1001,19 @@ def test_interrupted_review_does_not_advance_or_create_partial_pass_report(batch
     assert workflow.next_action(batch[0])["step"] == "topic_review"
 
 
+def test_mother_subtitle_failure_is_identified_before_topic_generation(batch, monkeypatch):
+    from pipeline import subtitle_adjudication
+
+    def fail(*args, **kwargs):
+        raise transport.IsolatedAgentError("subtitle-mother-test Hermes 模型请求超时")
+
+    monkeypatch.setattr(subtitle_adjudication, "prepare_job", fail)
+    with pytest.raises(transport.IsolatedAgentError, match="母片字幕裁决失败：subtitle-mother-test"):
+        producer.run(batch[0])
+    assert jobs.read_manifest(batch[0])["stage"] == "corrected"
+    assert not (batch[1] / producer.AUDIT_JSON).exists()
+
+
 def test_reviewed_plan_push_and_freeze_need_no_human_selection(batch, monkeypatch):
     batch_id, directory = batch
     generate(batch)
@@ -853,7 +1125,11 @@ def test_only_new_ingest_snapshots_enabled_policy(tmp_path, monkeypatch):
     media = tmp_path / "ingest.mp4"
     media.write_bytes(b"source")
     result = workflow.ingest(str(media))
-    assert producer.enabled(jobs.read_manifest(result["batchId"]))
+    manifest = jobs.read_manifest(result["batchId"])
+    assert producer.enabled(manifest)
+    assert producer.five_dimension_review(manifest["isolatedTopics"])
+    from pipeline.review_draft import enabled as draft_enabled
+    assert draft_enabled(manifest)
 
 
 def test_review_schema_is_additive_and_idempotent(monkeypatch):
@@ -879,24 +1155,36 @@ def test_review_schema_is_additive_and_idempotent(monkeypatch):
     assert len(writes) == 2
 
 
-def test_nonproduction_reviews_are_visible_and_retry_preserves_human_text(batch, monkeypatch):
+@pytest.mark.parametrize("uncertain", [False, True])
+def test_nonproduction_reviews_are_visible_and_retry_preserves_human_text(batch, monkeypatch, uncertain):
     generate(batch)
 
     def execute(_, task, prompt, material):
         result = judgment(material)
         if "body" in material:
-            result.update({"needsHuman": True, "summary": "这段需要人工确认被省略的前提"})
+            result.update({"needsHuman": uncertain, "summary": "这段需要人工确认被省略的前提"})
+            if not uncertain:
+                result["dimensions"]["payoff"].update(level="weak", reason="没有讲清可带走的收获")
         return receipt("session-" + task, result)
 
     review.run(batch[0], execute=execute)
     monkeypatch.setattr(config, "feishu_configured", lambda: True)
     remote = {}
     write_calls = []
+    timed_out = False
 
     def api(method, path, body=None):
+        nonlocal timed_out
         if method == "GET" and "/fields" in path:
-            return {"items": [*REVIEW_FIELDS, {"field_name": "适用账号", "type": 3}]}
+            return {"items": [*REVIEW_FIELDS, {"field_name": "适用账号", "type": 3},
+                              {"field_name": "状态", "type": 3,
+                               "property": {"options": [{"name": "AI弃选"}]}}]}
         if method == "GET" and "/records" in path:
+            query = parse_qs(urlsplit(path).query)
+            assert query["filter"] == [f'CurrentValue.[批次] = "{batch[0]}"']
+            if remote and not timed_out:
+                timed_out = True
+                raise feishu.FeishuError("请求超时")
             return {"items": [{"record_id": key, "fields": value} for key, value in remote.items()]}
         write_calls.append((method, path, body))
         if path.endswith("batch_create"):
@@ -905,25 +1193,96 @@ def test_nonproduction_reviews_are_visible_and_retry_preserves_human_text(batch,
             return {}
         if path.endswith("batch_update"):
             for record in body["records"]:
-                assert set(record["fields"]) <= set(ROW_FIELDS.values())
+                assert set(record["fields"]) <= set(ROW_FIELDS.values()) | {"状态"}
                 remote[record["record_id"]].update(record["fields"])
             return {}
         raise AssertionError(path)
 
     monkeypatch.setattr(feishu, "_api", api)
+    with pytest.raises(feishu.FeishuError, match="写后回读失败"):
+        feishu.cmd_review_exceptions(batch[0])
+    assert len(remote) == 1
+    assert not (batch[1] / feishu.REVIEW_EXCEPTION_AUDIT).exists()
     assert feishu.cmd_review_exceptions(batch[0]) == 0
-    assert remote["rec1"]["AI审核结论"] == "需人工判断"
-    assert remote["rec1"]["状态"] == "待选"
+    assert remote["rec1"]["AI审核结论"] == ("需人工判断" if uncertain else "淘汰")
+    assert remote["rec1"]["状态"] == ("待选" if uncertain else "AI弃选")
     assert remote["rec1"]["适用账号"] == "商学院商业号"
     assert feishu.fetch_remote_rows(batch[0])[0]["account"] == ["商学院商业号"]
-    assert "前提" in remote["rec1"]["AI审核意见"]
+    assert ("前提" if uncertain else "收获") in remote["rec1"]["AI审核意见"]
     assert "关注动机" in remote["rec1"]["AI审核意见"]
     remote["rec1"]["标题"] = "老师修改的标题"
     remote["rec1"]["内容"] = "老师修改的内容"
+    remote["rec1"]["状态"] = "弃选"
     assert feishu.cmd_review_exceptions(batch[0]) == 0
     assert len(remote) == 1
+    assert sum(path.endswith("batch_create") for _, path, _ in write_calls) == 1
     assert remote["rec1"]["标题"] == "老师修改的标题"
     assert remote["rec1"]["内容"] == "老师修改的内容"
+    assert remote["rec1"]["状态"] == ("弃选" if uncertain else "AI弃选")
+
+
+@pytest.mark.parametrize('status', ['待选', '选中', '弃选'])
+def test_derived_rejection_updates_existing_status_and_is_idempotent(tmp_path, monkeypatch, status):
+    from pipeline import derived_topic_run as rerun
+    row = {'index': 1, 'title': '工作名称', 'shortTitle': '', 'content': '原文',
+           'account': ['商学院商业号'], 'source': 'source', 'uRange': 'U0000 - U0001',
+           'status': 'AI弃选', 'highlightContent': '无高光', 'productionProgress': '未选中·不制作',
+           'progressNote': '正文审核淘汰', 'aiReviewVerdict': '淘汰', 'aiReviewOpinion': '观看收获弱'}
+    remote = {**copy.deepcopy(row), 'recordId': 'rec1', 'status': status}
+    monkeypatch.setattr(rerun, 'job_dir', lambda _: tmp_path)
+    monkeypatch.setattr(rerun, 'read_manifest', lambda _: {})
+    monkeypatch.setattr(feishu, '_target', lambda _: ('base', 'table', {}))
+    schema = [*REVIEW_FIELDS, {'field_name': '适用账号', 'type': 3},
+              {'field_name': '状态', 'type': 3, 'property': {'options': [{'name': 'AI弃选'}]}}]
+    monkeypatch.setattr(feishu, '_selection_fields', lambda *args: iter(schema))
+    monkeypatch.setattr(feishu, 'fetch_remote_rows', lambda _: [copy.deepcopy(remote)])
+    monkeypatch.setattr(feishu, '_record_fields', lambda *args, **kwargs: {})
+    monkeypatch.setattr(feishu, '_table_url', lambda _: 'table-url')
+    writes = []
+    def update(records, batch_id):
+        writes.extend(records)
+        for record in records:
+            fields = record['fields']
+            remote.update(status=fields['状态'], aiReviewVerdict=fields['AI审核结论'],
+                          aiReviewOpinion=fields['AI审核意见'], progressNote=fields[feishu.COL_PROGRESS_NOTE])
+    monkeypatch.setattr(feishu, '_batch_update_for_job', update)
+    rerun.publish_rows('batch', [row], {'items': []})
+    assert remote['status'] == 'AI弃选' and len(writes) == 1
+    rerun.publish_rows('batch', [row], {'items': []})
+    assert len(writes) == 1
+
+
+def test_feishu_batch_filter_is_preserved_across_encoded_pages(monkeypatch):
+    key = "batch__r0002_topic-round"
+    cursor = "page+/="
+    queries = []
+    monkeypatch.setattr(feishu, "_target", lambda _: ("base", "table", {"name": "老师"}))
+
+    def api(method, path):
+        assert method == "GET"
+        query = parse_qs(urlsplit(path).query)
+        queries.append(query)
+        if "page_token" not in query:
+            return {"items": [
+                {"record_id": "r1", "fields": {"批次": [{"text": key}], "序号": 1, "IP老师": "老师"}},
+                {"record_id": "other", "fields": {"批次": "other", "序号": 1, "IP老师": "另一位老师"}},
+            ], "has_more": True, "page_token": cursor}
+        return {"items": [
+            {"record_id": "r2", "fields": {"批次": key, "序号": 2, "IP老师": "老师"}},
+        ], "has_more": False}
+
+    monkeypatch.setattr(feishu, "_api", api)
+    rows = feishu.fetch_remote_rows("batch", record_key=key)
+    assert [row["recordId"] for row in rows] == ["r1", "r2"]
+    expected = {"filter": [f'CurrentValue.[批次] = "{key}"'], "page_size": ["100"]}
+    assert queries == [expected, {**expected, "page_token": [cursor]}]
+
+
+def test_feishu_incomplete_page_cannot_be_treated_as_empty_batch(monkeypatch):
+    monkeypatch.setattr(feishu, "_target", lambda _: ("base", "table", {}))
+    monkeypatch.setattr(feishu, "_api", lambda *args: {"items": [], "has_more": True})
+    with pytest.raises(feishu.FeishuError, match="缺少下一页标记"):
+        feishu.fetch_remote_rows(record_key="batch")
 
 
 def test_freeze_keeps_uncertain_review_visible_instead_of_discarding_it(monkeypatch):
@@ -959,7 +1318,8 @@ def test_running_task_cannot_be_submitted_twice(tmp_path):
         transport.run_task(tmp_path, "review-1", "规则", {"body": "原文"})
 
 
-def test_worker_process_transport_is_fresh_and_resumable(tmp_path, monkeypatch):
+@pytest.fixture
+def offline_hermes(tmp_path, monkeypatch):
     # A small local Hermes-compatible fixture exercises the real subprocess worker,
     # including isolation flags and JSON stdout; it does not call an external model.
     repo = tmp_path / "hermes"
@@ -973,6 +1333,8 @@ def test_worker_process_transport_is_fresh_and_resumable(tmp_path, monkeypatch):
     (repo / "agent" / "delegation_context.py").write_text(
         "from contextlib import nullcontext\ndef delegated_child_context(): return nullcontext()\n", encoding="utf-8")
     (repo / "run_agent.py").write_text('''import json
+import os
+from pathlib import Path
 class AIAgent:
     def __init__(self, **kw):
         assert kw['enabled_toolsets'] == []
@@ -983,10 +1345,24 @@ class AIAgent:
     def run_conversation(self, user_message, conversation_history):
         assert conversation_history is None
         print('framework noise must not corrupt the protocol')
+        failure = os.getenv('LIVECLIP_TEST_PROVIDER_FAILURE')
+        if failure and failure.endswith('_once'):
+            marker = Path(__file__).with_name('first-attempt')
+            if marker.exists():
+                failure = None
+            else:
+                marker.touch()
+        if failure:
+            return {'failed': True, 'failure_reason': failure.removesuffix('_once').removesuffix('_no_retry'),
+                    'failure_retryable': not failure.endswith('_no_retry'),
+                    'error': 'SENSITIVE_PROVIDER_DETAILS'}
         return {'final_response': json.dumps({'received': json.loads(user_message)})}
 ''', encoding="utf-8")
     monkeypatch.setenv("LIVECLIP_HERMES_REPO", str(repo))
     monkeypatch.setenv("LIVECLIP_HERMES_PYTHON", sys.executable)
+
+
+def test_worker_process_transport_is_fresh_and_resumable(tmp_path, offline_hermes):
     first = transport.run_task(tmp_path, "review-1", "规则", {"body": "原文"})
     assert first["result"]["received"] == {"body": "原文"}
     cached = transport.run_task(tmp_path, "review-1", "规则", {"body": "原文"})
@@ -995,3 +1371,102 @@ class AIAgent:
     assert second["sessionId"] != first["sessionId"] and second["pid"] != first["pid"]
     changed = transport.run_task(tmp_path, "review-1", "新规则", {"body": "原文"})
     assert changed["sessionId"] != first["sessionId"]
+
+
+@pytest.mark.parametrize("persistent", [False, True])
+def test_worker_timeout_retries_once_under_same_lock(
+        tmp_path, monkeypatch, offline_hermes, persistent):
+    real_run = transport.subprocess.run
+    sessions, lock_tokens, delays = [], [], []
+    folder = tmp_path / "isolated-tasks"
+
+    def run(*args, **kwargs):
+        request = json.loads(kwargs["input"])
+        sessions.append(request["sessionId"])
+        lock_tokens.append(read_json(folder / "subtitle-mother-test.lock")["token"])
+        if persistent or len(sessions) == 1:
+            raise transport.subprocess.TimeoutExpired(
+                args[0], kwargs["timeout"], output=b"SENSITIVE_PROVIDER_DETAILS")
+        return real_run(*args, **kwargs)
+
+    monkeypatch.setattr(transport.subprocess, "run", run)
+    monkeypatch.setattr(transport.time, "sleep", delays.append)
+    if persistent:
+        with pytest.raises(transport.IsolatedAgentError, match="TimeoutExpired.*已用新会话重试 1 次"):
+            transport.run_task(tmp_path, "subtitle-mother-test", "规则", {"body": "原文"})
+        assert not (folder / "subtitle-mother-test.json").exists()
+    else:
+        receipt = transport.run_task(tmp_path, "subtitle-mother-test", "规则", {"body": "原文"})
+        assert receipt["sessionId"] == sessions[-1]
+        assert transport.run_task(tmp_path, "subtitle-mother-test", "规则", {"body": "原文"}) == receipt
+    assert len(sessions) == len(set(sessions)) == 2
+    assert len(set(lock_tokens)) == 1
+    assert delays == [2]
+    failures = list((folder / "failed").glob("*.json"))
+    assert len(failures) == (2 if persistent else 1)
+    for path in failures:
+        failure = read_json(path)
+        assert failure["errorType"] == "TimeoutExpired"
+        assert failure["providerFailureReason"] == "timeout"
+        assert failure["providerRetryable"] is True
+        assert "SENSITIVE_PROVIDER_DETAILS" not in path.read_text(encoding="utf-8")
+    assert not list(folder.glob("*.lock"))
+
+
+def test_worker_start_error_does_not_retry(tmp_path, monkeypatch, offline_hermes):
+    def run(*args, **kwargs):
+        raise OSError("SENSITIVE_PROCESS_DETAILS")
+
+    monkeypatch.setattr(transport.subprocess, "run", run)
+    monkeypatch.setattr(transport.time, "sleep", lambda _: pytest.fail("unexpected retry"))
+    with pytest.raises(transport.IsolatedAgentError, match="OSError"):
+        transport.run_task(tmp_path, "subtitle-mother-test", "规则", {"body": "原文"})
+    folder = tmp_path / "isolated-tasks"
+    failure, = (folder / "failed").glob("*.json")
+    assert read_json(failure)["errorType"] == "OSError"
+    assert "SENSITIVE_PROCESS_DETAILS" not in failure.read_text(encoding="utf-8")
+    assert not (folder / "subtitle-mother-test.json").exists()
+
+
+@pytest.mark.parametrize(("reason", "delay"), [("timeout", 2), ("overloaded", 15), ("server_error", 5)])
+def test_transient_provider_failure_retries_in_a_fresh_session(tmp_path, monkeypatch, offline_hermes, reason, delay):
+    monkeypatch.setenv("LIVECLIP_TEST_PROVIDER_FAILURE", reason + "_once")
+    delays = []
+    monkeypatch.setattr(transport.time, "sleep", delays.append)
+    folder = tmp_path / "isolated-tasks"
+    result = transport.run_task(tmp_path, "subtitle-mother-test", "规则", {"body": "原文"})
+    failure_path, = (folder / "failed").glob("*.json")
+    failure = read_json(failure_path)
+    assert failure["errorType"] == "ProviderTaskError"
+    assert failure["providerFailureReason"] == reason
+    assert failure["providerRetryable"] is True
+    assert delays == [delay]
+    assert "SENSITIVE_PROVIDER_DETAILS" not in failure_path.read_text(encoding="utf-8")
+    assert failure["sessionId"] != result["sessionId"]
+    assert failure["inputFingerprint"] == result["inputFingerprint"]
+    assert read_json(folder / "subtitle-mother-test.json") == result
+    assert not list(folder.glob("*.lock"))
+
+
+@pytest.mark.parametrize(("failure", "message", "attempts"), [
+    ("timeout", "已用新会话重试 1 次", 2),
+    ("overloaded", "overloaded.*已用新会话重试 1 次", 2),
+    ("overloaded_no_retry", "overloaded.*未推进状态$", 1),
+    ("auth", "auth.*未推进状态$", 1),
+    ("rate_limit", "rate_limit.*未推进状态$", 1),
+    ("unexpected-detail", "unknown.*未推进状态$", 1),
+])
+def test_provider_failure_stops_without_a_success_receipt(
+        tmp_path, monkeypatch, offline_hermes, failure, message, attempts):
+    monkeypatch.setenv("LIVECLIP_TEST_PROVIDER_FAILURE", failure)
+    delays = []
+    monkeypatch.setattr(transport.time, "sleep", delays.append)
+    folder = tmp_path / "isolated-tasks"
+    with pytest.raises(transport.IsolatedAgentError, match=message):
+        transport.run_task(tmp_path, "subtitle-mother-test", "规则", {"body": "原文"})
+    failures = list((folder / "failed").glob("*.json"))
+    assert len(failures) == attempts
+    assert len(delays) == attempts - 1
+    assert len({read_json(path)["sessionId"] for path in failures}) == attempts
+    assert not (folder / "subtitle-mother-test.json").exists()
+    assert not list(folder.glob("*.lock"))

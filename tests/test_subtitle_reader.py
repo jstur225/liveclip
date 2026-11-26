@@ -6,6 +6,22 @@ from pipeline.correction_lexicon import build_snapshot
 
 import pipeline.feishu_sync as feishu_module
 import pipeline.subtitle_reader as subtitle_reader_module
+
+
+def test_same_second_unique_verbatim_statement_keeps_its_source_index():
+    lines = [{'text': '你能看得出来。'}]
+    candidates = [{'text': '你能看得出来？', 'utteranceIndex': 242},
+                  {'text': '你能看得出来。', 'utteranceIndex': 243}]
+    pairs = subtitle_reader_module._match_same_second(lines,candidates,clip_index=2,timestamp='00:08:33')
+    assert pairs[0][1]['utteranceIndex'] == 243
+
+
+def test_same_second_identical_duplicate_still_rejects_ambiguous_deletion():
+    lines = [{'text': '你能看得出来。'}]
+    candidates = [{'text': '你能看得出来。', 'utteranceIndex': 242},
+                  {'text': '你能看得出来。', 'utteranceIndex': 243}]
+    with pytest.raises(subtitle_reader_module.SubtitleReadbackError,match='多个近似匹配'):
+        subtitle_reader_module._match_same_second(lines,candidates,clip_index=2,timestamp='00:08:33')
 from pipeline.core.job import STAGES
 from pipeline.render import (
     RenderGateError,
@@ -67,6 +83,29 @@ def selected_row(content, index=1):
         "status": "选中",
         "highlightContent": "运用视频本身前5秒",
     }
+
+
+def test_teacher_approved_subtitle_compile_and_record_pin_preserve_status():
+    utterances = [utterance(0), utterance(1)]
+    row = {**selected_row('[00:00:00] 第0句原文\n[00:00:02] 第1句原文'), 'status': '老师通过'}
+    plan, report = compile_approved_plan('test-batch', [row], base_plan(end=1), utterances)
+    assert plan[0]['reviewStatus'] == row['status'] == '老师通过'
+    assert report['summary']['selected'] == 1
+    other = {**row, 'recordId': 'unrelated', 'index': 2}
+    for binding in [{'selectedRecordIds': ['rec-1']}, {'selectedIndexes': [1]}]:
+        manifest = {'orchestration': binding}
+        assert pin_retest_rows([row, other], manifest) == [row]
+        with pytest.raises(SubtitleReadbackError):
+            pin_retest_rows([{**row, 'status': '老师弃选'}], manifest)
+
+
+def test_editor_only_approval_is_pending_and_not_a_production_selection():
+    row = selected_row('[00:00:00] 第0句原文')
+    editor = {**row, 'index': 2, 'recordId': 'editor', 'status': '剪辑通过'}
+    with pytest.raises(SubtitleReadbackError, match='仅剪辑通过'):
+        compile_approved_plan('test-batch', [row, editor], base_plan(end=0), [utterance(0)])
+    plan, report = compile_approved_plan('test-batch', [row, editor], base_plan(end=0), [utterance(0)], allow_pending=True)
+    assert len(plan) == 1 and report['summary']['pendingExcluded'] == 1
 
 
 def test_legacy_dummy_timing_rejects_inline_media_deletion():
@@ -729,6 +768,11 @@ def test_compile_rejects_new_timestamp_pending_and_empty_account():
     assert len(approved) == 1
     assert report["summary"]["pendingExcluded"] == 1
 
+    ai_rejected = {"index": 99, "status": "AI弃选", "content": "未通过正文"}
+    approved, _ = compile_approved_plan(
+        "b1", [chosen, ai_rejected], base_plan(end=2), source)
+    assert len(approved) == 1
+
     no_account = selected_row("[00:00:00] 第0句原文")
     no_account["account"] = []
     with pytest.raises(SubtitleReadbackError, match="适用账号"):
@@ -772,6 +816,24 @@ def test_inline_prefix_deletion_becomes_timed_media_removal():
     assert report["items"][0]["textCorrectionCount"] == 0
     spans = item["approvedSubtitles"][0]["sourceSpans"]
     assert spans == [{"startMs": source[0]["start_time"], "endMs": removal["startMs"]}]
+
+
+def test_approved_short_display_alias_preserves_audio_and_real_human_deletions():
+    from pipeline.correction_lexicon import build_snapshot
+    from pipeline.subtitle_reader import analyze_inline_edit
+
+    original = "那一伊伊老师已经说过。"
+    source = utterance(0, text=original, duration_ms=4000)
+    lexicon = build_snapshot([("approved", "一伊伊老师", "伊伊老师")])
+    corrected = "那伊伊老师已经说过。"
+
+    assert analyze_inline_edit(source, corrected, clip_index=24, utterance_index=0)["removals"]
+    verified = analyze_inline_edit(source, corrected, clip_index=24, utterance_index=0,
+                                   display_lexicon=lexicon)
+    assert verified == {"removals": [], "hasTextCorrection": True}
+    edited = analyze_inline_edit(source, "那伊伊老师说过。", clip_index=24, utterance_index=0,
+                                 display_lexicon=lexicon)
+    assert [removed["sourceText"] for removed in edited["removals"]] == ["已经"]
 
 
 def test_display_title_strips_management_sequence_prefixes():

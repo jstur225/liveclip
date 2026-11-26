@@ -1,4 +1,99 @@
+import { STICKER_LAYOUT_POLICY, proportionalStickerPlacement, validateStickerLeftFirst } from "./sticker-layout.mjs";
+import { validateBriefOcclusion } from "./sticker-brief-occlusion.mjs";
 export const NEWCUT_PIPELINE_VERSION = 1;
+export const TEACHER_STICKER_VISUAL_POLICY = STICKER_LAYOUT_POLICY.policyVersion;
+export const REVIEW_DRAFT_VISUAL_POLICY = TEACHER_STICKER_VISUAL_POLICY;
+
+export function validateStickerDisableAuthorization(item) {
+  const receipt = item.teacherStickerDisableAuthorization;
+  const scope = receipt?.scope;
+  if (!scope || receipt.decision !== "approve" || receipt.approvedBy !== "user"
+    || !String(receipt.userReply || "").trim() || !/^[a-f0-9]{64}$/i.test(String(receipt.requestId || ""))
+    || Number(scope.index) !== Number(item.index) || !scope.batchId || !scope.reason
+    || !scope.taskFingerprint || !scope.evidenceFingerprint
+    || (item.recordId !== undefined && scope.recordId !== item.recordId)
+    || (item.teacherStickerDisableEvidenceFingerprint !== undefined
+      && scope.evidenceFingerprint !== item.teacherStickerDisableEvidenceFingerprint)) {
+    throw new Error(`切片 ${item.index} 关闭贴片须先取得本条用户明确授权`);
+  }
+  return true;
+}
+
+export function validateStickerVisibleFit(sticker) {
+  if (!String(sticker.placementZone || "").endsWith("-nearchin")) return false;
+  const proof = sticker.visibleFitReview;
+  if (!proof || sticker.assetId !== "feiyi" || sticker.canvasWidth !== 1080 || sticker.canvasHeight !== 1920
+    || sticker.nativeWidth !== 430 || sticker.nativeHeight !== 252
+    || sticker.width !== 430 || sticker.height !== 252 || sticker.scalePercent !== 100
+    || sticker.y !== 1120 || sticker.x !== (sticker.placementZone === "left-nearchin" ? 12 : 638)
+    || sticker.subtitleBand !== "standard" || sticker.subtitleMarginV !== 480
+    || proof.assetSha256 !== sticker.assetSha256 || proof.assetAlphaThreshold !== 16
+    || JSON.stringify(proof.nativeVisibleBounds) !== "[12,0,412,234]"
+    || proof.subtitleMarginV !== 480 || proof.fontSize !== 85 || proof.maxLines !== 1
+    || proof.maxCharsPerLine !== 13 || proof.outlineSafetyPx !== 5
+    || !/^[a-f0-9]{64}$/i.test(String(proof.approvedTextFingerprint || ""))) {
+    throw new Error("近下巴布局必须绑定原尺寸贴片与原位字幕的真实可见边缘证据");
+  }
+  for (const name of ["preview", "subtitleInk", "subtitleAss"]) {
+    if (!String(proof[`${name}Path`] || "").trim()
+      || !/^[a-f0-9]{64}$/i.test(String(proof[`${name}Sha256`] || ""))) {
+      throw new Error("近下巴布局缺少ASS/PNG实际预检文件指纹");
+    }
+  }
+  const ink = proof.subtitleInkBounds;
+  if (!Array.isArray(ink) || ink.length !== 4 || !ink.every(Number.isInteger)
+    || ink[0] < 0 || ink[1] < 0 || ink[2] > 1080 || ink[3] > 1920
+    || ink[2] <= ink[0] || ink[3] <= ink[1] || sticker.y + 234 > ink[1] - 5) {
+    throw new Error("贴片可见边缘与原位字幕实际字形重叠");
+  }
+  return true;
+}
+
+export function validateTeacherStickerVisualPolicy(sticker) {
+  validateBriefOcclusion(sticker);
+  if (sticker.scalePercent !== undefined && sticker.scalePercent !== 100) {
+    throw new Error("老师介绍贴片必须保持100%原尺寸");
+  }
+  if (sticker.visualPolicyVersion !== undefined) {
+    if (![TEACHER_STICKER_VISUAL_POLICY, REVIEW_DRAFT_VISUAL_POLICY].includes(sticker.visualPolicyVersion)
+      || sticker.scalePercent !== 100 || !Number.isInteger(sticker.faceGapPixels)
+      || sticker.faceGapPixels < Math.ceil(Number(sticker.canvasHeight) * STICKER_LAYOUT_POLICY.minimumFaceGapRatio)) {
+      throw new Error("老师介绍贴片缺少至少3%画高的下巴净空审核或原尺寸校验");
+    }
+    const { nativeWidth, nativeHeight, configuredWidthRatio, canvasWidth, canvasHeight } = sticker;
+    const approvedRatio = STICKER_LAYOUT_POLICY.widthRatios[sticker.assetId];
+    if (![nativeWidth, nativeHeight].every(x => Number.isInteger(x) && x > 0)
+      || configuredWidthRatio !== approvedRatio) throw new Error("贴片原尺寸基准缺失或被缩小");
+    const expected = proportionalStickerPlacement(sticker, canvasWidth, canvasHeight, sticker.placementZone);
+    if (Object.entries(expected).some(([key, value]) => sticker[key] !== value)) {
+      throw new Error("贴片尺寸或位置不符合统一比例布局，请重新预检");
+    }
+    validateStickerLeftFirst(sticker);
+  }
+  const marginRatio = STICKER_LAYOUT_POLICY.subtitleMarginRatios[sticker.subtitleBand];
+  if (marginRatio === undefined) throw new Error("字幕固定带已过期，请重新预检");
+  if (sticker.subtitleMarginV !== undefined && marginRatio !== undefined
+    && sticker.subtitleMarginV !== Math.round(sticker.canvasHeight * marginRatio)) {
+    throw new Error("字幕坐标与审核档位不一致，禁止静默下移");
+  }
+  if (sticker.subtitleBand === "lowered") {
+    const proof = sticker.subtitleAdjustment;
+    if (!proof || proof.originalPositionRejected !== true || String(proof.reason || "").trim().length < 4
+      || !String(proof.previewPath || "").trim() || !/^[a-f0-9]{64}$/i.test(String(proof.previewSha256 || ""))
+      || sticker.subtitleMarginV !== Math.round(sticker.canvasHeight * marginRatio)) {
+      throw new Error("字幕尽量不下移；例外必须提供原位失败原因和静态预览证据");
+    }
+  }
+}
+
+// No record-specific coordinates or old transparent-padding exemptions.
+export function matchesApprovedDraftStickerStyle(sticker) {
+  try {
+    if (sticker.visualPolicyVersion !== REVIEW_DRAFT_VISUAL_POLICY) return false;
+    const expected = proportionalStickerPlacement(sticker, sticker.canvasWidth, sticker.canvasHeight, sticker.placementZone);
+    return Object.entries(expected).every(([key, value]) => sticker[key] === value);
+  } catch { return false; }
+}
 
 export const JOB_STAGES = Object.freeze([
   "transcribe",
@@ -46,6 +141,10 @@ export function validateSemanticPlan(plan) {
   const indexes = new Set();
   for (const item of plan) {
     assertInteger(item.index, "index");
+    if (item.teacherSticker === null && (item.teacherStickerLayoutFingerprint !== undefined
+      || item.reviewDraft?.stickerRequired !== undefined)) {
+      validateStickerDisableAuthorization(item);
+    }
     if (indexes.has(Number(item.index))) throw new Error(`语义计划包含重复 index：${item.index}`);
     indexes.add(Number(item.index));
     const titleIsDisabled = titleDisabled(item.title);
@@ -56,6 +155,14 @@ export function validateSemanticPlan(plan) {
     assertInteger(item.endUtteranceIndex, `切片 ${item.index} endUtteranceIndex`);
     if (Number(item.endUtteranceIndex) < Number(item.startUtteranceIndex)) {
       throw new Error(`切片 ${item.index} 的句段范围倒置`);
+    }
+    if (item.wholeSourceRange !== undefined) {
+      const range = item.wholeSourceRange;
+      if (!range || range.startMs !== 0 || !Number.isInteger(range.endMs) || range.endMs <= 0
+        || item.hook || item.sourceFile || item.cleanup?.enabled !== false
+        || item.cleanup?.removeSourceRangesMs?.length || item.cleanup?.removeUtteranceRanges?.length) {
+        throw new Error(`切片 ${item.index} 的完整口播计划必须保留原片全长和原开头`);
+      }
     }
     if (!Array.isArray(item.titleLines)
       || (titleIsDisabled ? item.titleLines.length !== 0
@@ -135,7 +242,7 @@ export function validateSemanticPlan(plan) {
       throw new Error(`切片 ${item.index} 的老师贴片布局不得移除必选字幕固定带`);
     }
     if (item.subtitles?.positionBand !== undefined) {
-      if (!["standard", "raised", "high"].includes(item.subtitles.positionBand)) {
+      if (!Object.keys(STICKER_LAYOUT_POLICY.subtitleMarginRatios).includes(item.subtitles.positionBand)) {
         throw new Error(`切片 ${item.index} 的字幕固定带无效`);
       }
       assertInteger(item.subtitles.marginV, `切片 ${item.index} subtitles.marginV`);
@@ -157,17 +264,17 @@ export function validateSemanticPlan(plan) {
       if (!["left", "center", "right"].includes(sticker.subjectPosition)) {
         throw new Error(`切片 ${item.index} 的老师介绍贴片缺少有效人物位置判断`);
       }
-      if (!["upper", "middle", "unknown"].includes(sticker.faceBand)) {
+      if (!["upper", "middle", "lower", "unknown"].includes(sticker.faceBand)) {
         throw new Error(`切片 ${item.index} 的老师介绍贴片缺少有效人物面部纵向区域`);
       }
-      if (sticker.faceClearance !== "clear") {
+      if (sticker.faceClearance !== "clear" && !validateBriefOcclusion(sticker)) {
         throw new Error(`切片 ${item.index} 的老师介绍贴片未确认与脸部保留明显空隙`);
       }
-      if (!["standard", "raised", "high"].includes(sticker.subtitleBand)
+      if (!Object.keys(STICKER_LAYOUT_POLICY.subtitleMarginRatios).includes(sticker.subtitleBand)
         || sticker.subtitleFaceClearance !== "clear") {
         throw new Error(`切片 ${item.index} 的字幕没有完成逐视频独立定点`);
       }
-      const zones = ["left-middle", "right-middle", "left-lower", "right-lower"];
+      const zones = [...STICKER_LAYOUT_POLICY.placementOrder, "left-nearchin", "right-nearchin"];
       if (!zones.includes(sticker.placementZone)) {
         throw new Error(`切片 ${item.index} 的老师介绍贴片缺少逐视频固定候选位`);
       }
@@ -176,14 +283,7 @@ export function validateSemanticPlan(plan) {
         || sticker.verticalPlacement !== zoneVertical) {
         throw new Error(`切片 ${item.index} 的逐视频固定候选位与实际贴片位置不一致`);
       }
-      const allowedAnchors = sticker.subjectPosition === "left"
-        ? ["right-middle"]
-        : sticker.subjectPosition === "right"
-          ? ["left-middle"]
-          : ["left-middle", "right-middle"];
-      if (!allowedAnchors.includes(sticker.anchor)) {
-        throw new Error(`切片 ${item.index} 的老师介绍贴片必须固定在本视频人物空侧`);
-      }
+      validateStickerLeftFirst(sticker);
       const stickerAssetPath = String(sticker.assetPath || "");
       const approvedStickerPath = (
         /^assets\/teacher-stickers\/[A-Za-z0-9._-]+\.png$/.test(stickerAssetPath)
@@ -209,11 +309,28 @@ export function validateSemanticPlan(plan) {
       );
       const subtitleBottom = Number(sticker.canvasHeight) - Number(sticker.subtitleMarginV);
       const subtitleTop = subtitleBottom - subtitleHeight;
-      if (Math.max(Number(sticker.y), subtitleTop)
+      const visibleFit = validateStickerVisibleFit(sticker);
+      if (visibleFit && (item.reviewDraft || item.subtitles?.fontSize !== 85
+        || item.subtitles?.maxLines !== 1 || item.subtitles?.maxCharsPerLine !== 13)) {
+        throw new Error("近下巴布局必须保留正式成片的原字幕样式");
+      }
+      if (item.reviewDraft || sticker.visualPolicyVersion !== undefined) {
+        validateTeacherStickerVisualPolicy(sticker);
+      }
+      if (item.reviewDraft && (sticker.subtitleBand !== "standard"
+        || Number(sticker.subtitleMarginV) !== Math.round(Number(sticker.canvasHeight) * 0.25))
+        && sticker.subtitleBand !== "lowered") {
+        throw new Error(`切片 ${item.index} 的审核草稿字幕优先保持原位置，下移须有静态预览证据`);
+      }
+      if (item.reviewDraft?.stickerRequired && !matchesApprovedDraftStickerStyle(sticker)) {
+        throw new Error(`切片 ${item.index} 的贴片不符合当前素材布局，请重新预检`);
+      }
+      if (!visibleFit && Math.max(Number(sticker.y), subtitleTop)
         < Math.min(Number(sticker.y) + Number(sticker.height), subtitleBottom)) {
         throw new Error(`切片 ${item.index} 的贴片与字幕纵向安全带相交`);
       }
-      if (subtitleTop < Number(sticker.y) + Number(sticker.height)) {
+      if (!visibleFit
+        && subtitleTop < Number(sticker.y) + Number(sticker.height)) {
         throw new Error(`切片 ${item.index} 的字幕安全带必须完整位于贴片下方`);
       }
       if (sticker.timeline !== undefined || sticker.keyframes !== undefined) {

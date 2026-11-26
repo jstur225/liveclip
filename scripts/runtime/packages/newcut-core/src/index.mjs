@@ -39,7 +39,14 @@ export {
   JOB_STAGES,
   JOB_STATUSES,
   NEWCUT_PIPELINE_VERSION,
+  TEACHER_STICKER_VISUAL_POLICY,
+  matchesApprovedDraftStickerStyle,
+  validateTeacherStickerVisualPolicy,
+  validateStickerDisableAuthorization,
+  validateStickerVisibleFit,
   createJobManifest,
   titleDisabled,
   validateSemanticPlan,
 } from "./contracts.mjs";
+
+export { STICKER_LAYOUT_POLICY, proportionalStickerPlacement, validateStickerLeftFirst } from "./sticker-layout.mjs";

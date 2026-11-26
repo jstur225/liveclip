@@ -171,7 +171,7 @@ def execute_batch(batch_id: str, *, publish=False, execute=run_task) -> dict:
             "source": source_from_manifest(manifest, utterances[a]["start_time"], utterances[b]["end_time"]),
             "materialType": manifest.get("orchestration", {}).get("origin", {}).get("materialType", ""),
             "highlightContent": locked_highlight(candidate, utterances),
-            "status": ("待选" if human_review_required(manifest) else "选中") if yes else "弃选",
+            "status": ("待选" if human_review_required(manifest) else "选中") if yes else "AI弃选",
             "productionProgress": ("待老师选题" if human_review_required(manifest) else "待真人剪辑审字幕") if yes else "未选中·不制作",
             "progressNote": (f"AI结论：{'要' if yes else '不要'}"
                 + f"；原因：{brief_acceptance_reason(item) if yes else brief_rejection_reason(item)}"
@@ -184,10 +184,10 @@ def execute_batch(batch_id: str, *, publish=False, execute=run_task) -> dict:
                 for key in ("content", "highlightContent"):
                     rows[-1][key] = previous_by_index[item["topicIndex"]][key]
     write_json(directory / "feishu-rows.json", {"batchId": batch_id, "rows": rows})
-    if publish:
+    if publish and rows:
         timed("publish", lambda: publish_rows(batch_id, rows, report))
     subtitle_report = None
-    if recheck_enabled(manifest):
+    if rows and recheck_enabled(manifest):
         from .subtitle_recheck import run as recheck_run, publish as recheck_publish
         before = None
         if publish:
@@ -210,7 +210,7 @@ def execute_batch(batch_id: str, *, publish=False, execute=run_task) -> dict:
         "modelTaskCount": completed_tasks + failed_tasks,
         "completedModelTasks": completed_tasks, "failedWorkerAttempts": failed_tasks,
         "schemaCorrectionTasks": len(list((directory / "isolated-tasks").glob("*schema*.json"))),
-        "reportFile": str(directory / "topic-review-report.json"), "published": publish}
+        "reportFile": str(directory / "topic-review-report.json"), "published": publish and bool(rows)}
     if subtitle_report is not None:
         summary["subtitleRecheckStatus"] = subtitle_report["status"]
         summary["subtitleDoubtCount"] = sum(len(item["issues"]) for item in subtitle_report["items"])
@@ -243,13 +243,19 @@ def publish_rows(batch_id: str, rows: list, report: dict):
         previous = existing.get(row["index"])
         if previous:
             for key in ("title", "shortTitle", "content", "account", "source", "uRange", "status", "highlightContent", "productionProgress"):
+                if key == "status" and row["status"] == "AI弃选":
+                    continue
                 if previous.get(key) != row.get(key):
                     raise IsolatedAgentError(f"D{row['index']} 已有人工字段与锁定方案不同，停止而不覆盖：{key}")
-            if any(previous.get(key) != row[key] for key in ("aiReviewVerdict", "aiReviewOpinion", "progressNote")):
+            if (any(previous.get(key) != row[key] for key in ("aiReviewVerdict", "aiReviewOpinion", "progressNote"))
+                    or (row["status"] == "AI弃选" and previous.get("status") != "AI弃选")):
                 ai_updates.append({"record_id": previous["recordId"], "fields": {
                     "AI审核结论": row["aiReviewVerdict"], "AI审核意见": row["aiReviewOpinion"],
-                    f.COL_PROGRESS_NOTE: row["progressNote"]}})
+                    f.COL_PROGRESS_NOTE: row["progressNote"],
+                    **({f.COL_STATUS: "AI弃选"} if row["status"] == "AI弃选" else {})}})
     missing = [{"fields": expected_fields[row["index"]]} for row in rows if row["index"] not in existing]
+    if any(row["status"] == "AI弃选" for row in rows):
+        f.ensure_ai_rejected_status(base, table, fields)
     for offset in range(0, len(missing), 200):
         response = f._api("POST", f"/bitable/v1/apps/{base}/tables/{table}/records/batch_create",
                           {"records": missing[offset:offset+200]})

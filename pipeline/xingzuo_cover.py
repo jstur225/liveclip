@@ -21,6 +21,7 @@ from pathlib import Path
 from PIL import Image
 
 from . import config
+from . import cover_layout_review as layout_review
 from .core.job import advance_stage, job_dir, read_manifest, update_manifest
 from .core.utils import atomic_write, read_json, write_json
 from .ip_profiles import profile_from_manifest
@@ -47,6 +48,7 @@ PRODUCTION_TASK_JSON = "cover-production-task.json"
 PRODUCTION_TASK_MD = "cover-production-task.md"
 PRODUCTION_STATE_JSON = "cover-production-state.json"
 PRODUCTION_COMPLETE_JSON = "cover-production-complete.json"
+LAYOUT_REVIEW_REQUIRED = "layout_review_required"
 
 LAYOUTS = [
     "大字压顶", "巨字拆分", "科普问答", "清单风", "测评榜单",
@@ -192,10 +194,11 @@ def _rotation_lock(state_dir: Path):
             pass
 
 
-def _layout_allowed(layout: str, title: str) -> tuple[bool, str]:
+def _layout_allowed(layout: str, title: str, fixed_main: str = "") -> tuple[bool, str]:
     if layout == "巨字拆分" and MONTHLY_TOPIC.search(title):
         return False, "星座月运标题禁止巨字拆分"
-    return True, ""
+    reason = layout_review.fixed_title_conflict(layout, fixed_main)
+    return not reason, reason
 
 
 def reserve_layouts(batch_id: str, items: list[dict]) -> dict[int, dict]:
@@ -210,14 +213,18 @@ def reserve_layouts(batch_id: str, items: list[dict]) -> dict[int, dict]:
         sequence = int(state.get("nextSequence", 0))
         for item in sorted(items, key=lambda value: int(value["index"])):
             key = f"{batch_id}:{item['recordId']}"
+            title = str(item.get("title") or "")
+            fixed_main = str(item.get("fixedMainTitle") or "").strip()
             existing = reservations.get(key)
             if existing:
+                if fixed_main and not _layout_allowed(existing["layout"], title, fixed_main)[0]:
+                    raise XingzuoCoverError(f"D{item['index']} 固定主标题与旧版式分配冲突，请重新建立草案")
                 result[int(item["index"])] = copy.deepcopy(existing)
                 continue
             skipped = []
             while True:
                 layout = LAYOUTS[sequence % len(LAYOUTS)]
-                allowed, reason = _layout_allowed(layout, str(item.get("title") or ""))
+                allowed, reason = _layout_allowed(layout, title, fixed_main)
                 current_sequence = sequence
                 sequence += 1
                 if allowed:
@@ -240,6 +247,82 @@ def reserve_layouts(batch_id: str, items: list[dict]) -> dict[int, dict]:
     return result
 
 
+def prepare_manual(draft_path: Path, *, apply: bool = False) -> dict:
+    """Use the same persistent rotation and validation for batches outside a job."""
+    draft_path = draft_path.resolve()
+    directory = draft_path.parent
+    production_path = directory / "task.json"
+    state_path = directory / "state.json"
+    if draft_path in {production_path, state_path}:
+        raise XingzuoCoverError("请将手工草案存为独立文件，例如 cover-draft.json")
+    if apply and (production_path.exists() or state_path.exists()):
+        raise XingzuoCoverError("该目录已有生产文件，必须保留原任务并使用新目录")
+    raw_items = read_json(draft_path)["items"]
+    items = sorted(raw_items, key=lambda item: int(item["index"]))
+    indexes = [int(item["index"]) for item in items]
+    records = [str(item.get("recordId") or "").strip() for item in items]
+    if not items or not all(records) or len(set(records)) != len(items) or len(set(indexes)) != len(items):
+        raise XingzuoCoverError("手工计划必须有条目，且 index 和 recordId 不得重复或缺失")
+    skill = skill_snapshot()
+    batch_id = "manual-" + _fingerprint(os.path.normcase(str(directory)))[:24]
+    reservations = reserve_layouts(batch_id, [
+        {"index": index, "recordId": record, "title": item["videoTitle"],
+         "fixedMainTitle": item.get("fixedMainTitle")}
+        for item, index, record in zip(items, indexes, records)])
+    reference = Path(skill["root"]) / "references" / "style-templates.md"
+    assignments = [{
+        "index": index, "recordId": record, "layoutReservation": reservations[index],
+        "layoutSpec": layout_review.layout_spec(reference, reservations[index]["layout"]),
+    } for index, record in zip(indexes, records)]
+    _check_adjacency(assignments)
+    if not apply:
+        return {"batchId": batch_id, "items": assignments}
+    production_items = []
+    for ordinal, (draft, assignment) in enumerate(zip(items, assignments), 1):
+        layout = assignment["layoutReservation"]["layout"]
+        if draft.get("layout") != layout:
+            raise XingzuoCoverError(f"D{draft['index']} 手工草案须使用已分配版式 {layout}")
+        item = {**draft, **assignment, **_production_paths(draft, ordinal)}
+        cards = draft.get("informationCards")
+        if not isinstance(cards, list) or any(
+                not isinstance(card, dict) or not str(card.get("text") or "").strip() for card in cards):
+            raise XingzuoCoverError(f"D{draft['index']} 必须填写 informationCards，零张时用空数组")
+        item["prompt"] = layout_review.compose_prompt(item, str(draft.get("prompt") or ""))
+        production_items.append(item)
+    _review_plans(directory, production_items)
+    production = {"schemaVersion": 1, "batchId": batch_id, "provider": PROVIDER,
+                  "contractVersion": CONTRACT_VERSION, "layoutReviewVersion": layout_review.VERSION,
+                  "mode": "standalone-manual", "skill": skill, "items": production_items}
+    state = {"schemaVersion": 1, "productionFingerprint": _fingerprint(production),
+             "items": [{"index": item["index"], "status": "pending", "attempts": []}
+                       for item in production_items]}
+    write_json(production_path, production)
+    write_json(state_path, state)
+    return {"batchId": batch_id, "task": str(production_path), "state": str(state_path)}
+
+
+def _check_adjacency(items: list[dict]) -> None:
+    layouts = [item["layoutSpec"]["name"] for item in sorted(items, key=lambda item: int(item["index"]))]
+    if any(left == right for left, right in zip(layouts, layouts[1:])):
+        raise XingzuoCoverError("相邻条目重复使用同一正式版式，需重新安排批次顺序")
+
+
+def _review_plans(directory: Path, items: list[dict]) -> None:
+    for item in items:
+        result = layout_review.review_prompt(directory, item, item["prompt"])
+        if not result["passed"]:
+            raise XingzuoCoverError(f"D{item['index']} 版式方案独立审核退回：{result['reason']}")
+
+
+def _production_paths(item: dict, ordinal: int) -> dict:
+    folder = Path("covers") / f"D{item['index']}"
+    upload_name = f"{_safe_title(item['videoTitle'])}+IMG_{ordinal:04d}.JPG"
+    return {"outputDir": folder.as_posix(), "masterPath": (folder / "master.png").as_posix(),
+            "uploadPath": (folder / upload_name).as_posix(),
+            "provenancePath": (folder / f"{upload_name}.provenance.json").as_posix(),
+            "visualQaPath": (folder / "visual-qa.json").as_posix()}
+
+
 def _approved_items(batch_id: str, manifest: dict) -> tuple[Path, list[dict]]:
     directory = job_dir(batch_id)
     path = directory / "subtitle-approved-plan.json"
@@ -248,7 +331,8 @@ def _approved_items(batch_id: str, manifest: dict) -> tuple[Path, list[dict]]:
     items = read_json(path)
     if not isinstance(items, list) or not items:
         raise XingzuoCoverError("字幕批准计划必须是非空数组")
-    record_ids = ((manifest.get("orchestration") or {}).get("retest") or {}).get("coverRecordIds")
+    orchestration = manifest.get("orchestration") or {}
+    record_ids = orchestration.get("coverRecordIds", (orchestration.get("retest") or {}).get("coverRecordIds"))
     if record_ids is not None:
         wanted = set(record_ids)
         items = [item for item in items if item.get("recordId") in wanted]
@@ -368,9 +452,15 @@ def prepare_task(batch_id: str) -> dict:
             "approvedContent": _content_evidence(item),
             "auxiliaryAssets": list(item.get("coverAuxiliaryAssets") or []),
         })
+        if item.get("fixedMainTitle"):
+            task_items[-1]["fixedMainTitle"] = str(item["fixedMainTitle"]).strip()
     reservations = reserve_layouts(batch_id, task_items)
     for item in task_items:
         item["layoutReservation"] = reservations[item["index"]]
+        item["layoutSpec"] = layout_review.layout_spec(
+            Path(skill["root"]) / "references" / "style-templates.md",
+            item["layoutReservation"]["layout"])
+    _check_adjacency(task_items)
     source_fp = _fingerprint({
         "items": task_items,
         "skill": skill["fingerprint"],
@@ -382,6 +472,7 @@ def prepare_task(batch_id: str) -> dict:
         "provider": PROVIDER,
         "contractVersion": CONTRACT_VERSION,
         "sourceFingerprint": source_fp,
+        "layoutReviewVersion": layout_review.VERSION,
         "publishLexiconFingerprint": publish_lexicon.fingerprint,
         "skill": skill,
         "catalog": {
@@ -399,7 +490,7 @@ def prepare_task(batch_id: str) -> dict:
         "instructions": {
             "authority": "完整读取 skill.root/SKILL.md 及其要求的参考文件",
             "grounding": "每个画面文案都提供逐字来自标题或批准正文的 sourceQuote",
-            "layout": "必须使用 layoutReservation.layout，不得自行改版式",
+            "layout": "遵守 layoutSpec 中的标题区、卡片数量和完整几何；角部版式须填 cornerText 和对应引文",
             "photoSelection": (
                 "只从 catalog.assets 选择；按账号、内容气质、姿势和留白匹配，"
                 "可选素材数量足够时同批不得重复"
@@ -436,6 +527,8 @@ def prepare_task(batch_id: str) -> dict:
             "mainTitleSourceQuote": saved.get("mainTitleSourceQuote", ""),
             "subtitle": saved.get("subtitle", ""),
             "subtitleSourceQuote": saved.get("subtitleSourceQuote", ""),
+            "cornerText": saved.get("cornerText", ""),
+            "cornerTextSourceQuote": saved.get("cornerTextSourceQuote", ""),
             "informationCards": saved.get("informationCards", []),
             "scene": saved.get("scene", ""),
             "visualMetaphor": saved.get("visualMetaphor", ""),
@@ -451,6 +544,8 @@ def prepare_task(batch_id: str) -> dict:
         f"- 任务指纹：`{source_fp}`", "",
         "完整读取 Skill 与其要求的版式参考后填写提案。不要调用旧 CP/SH/BG 模板。",
         "每段封面文案都必须附一段逐字存在于标题或批准正文的 sourceQuote。", "",
+        "逐条按 JSON 的 layoutSpec 填写文案和创意提示词；程序追加固定骨架。"
+        "角部版式另填四字角部主题词及引文。", "",
     ]
     for item in task_items:
         lines += [
@@ -514,6 +609,7 @@ def _validate_proposals(task: dict, payload: dict) -> list[dict]:
             raw.get("mainTitleSourceQuote"), haystack, f"D{index} 主标题")
         subtitle_quote = _validate_quote(
             raw.get("subtitleSourceQuote"), haystack, f"D{index} 副标题")
+        corner = str(raw.get("cornerText") or "").strip()
         cards = raw.get("informationCards")
         if not isinstance(cards, list) or len(cards) > 6:
             raise XingzuoCoverError(f"D{index} informationCards 必须是最多6项的数组")
@@ -546,7 +642,7 @@ def _validate_proposals(task: dict, payload: dict) -> list[dict]:
             raise XingzuoCoverError(f"D{index} 场景、隐喻、提示词或理由不完整")
         if main not in prompt or subtitle not in prompt:
             raise XingzuoCoverError(f"D{index} 提示词必须包含主标题和副标题原文")
-        result.append({
+        item = {
             "index": index,
             "recordId": base["recordId"],
             "account": base["account"],
@@ -566,7 +662,17 @@ def _validate_proposals(task: dict, payload: dict) -> list[dict]:
             "auxiliaryAssets": copy.deepcopy(base.get("auxiliaryAssets") or []),
             "prompt": prompt,
             "reason": reason,
-        })
+        }
+        if task.get("layoutReviewVersion") == layout_review.VERSION:
+            item["layoutSpec"] = base["layoutSpec"]
+            if base.get("fixedMainTitle"):
+                item["fixedMainTitle"] = base["fixedMainTitle"]
+            if corner:
+                item["cornerText"] = corner
+                item["cornerTextSourceQuote"] = _validate_quote(
+                    raw.get("cornerTextSourceQuote"), haystack, f"D{index} 角部主题词")
+            item["prompt"] = layout_review.compose_prompt(item, prompt)
+        result.append(item)
         seen.add(index)
     missing = sorted(set(expected) - seen)
     selected_assets = [item["photoAssetId"] for item in result]
@@ -651,18 +757,13 @@ def apply_proposals(batch_id: str, *, dry_run: bool = False) -> dict:
         }
     if dry_run:
         return summary
+    strict = task.get("layoutReviewVersion") == layout_review.VERSION
+    if strict:
+        _review_plans(directory, items)
     production_items = []
     state_items = []
     for ordinal, item in enumerate(items, 1):
-        folder = Path("covers") / f"D{item['index']}"
-        upload_name = f"{_safe_title(item['videoTitle'])}+IMG_{ordinal:04d}.JPG"
-        paths = {
-            "outputDir": folder.as_posix(),
-            "masterPath": (folder / "master.png").as_posix(),
-            "uploadPath": (folder / upload_name).as_posix(),
-            "provenancePath": (folder / f"{upload_name}.provenance.json").as_posix(),
-            "visualQaPath": (folder / "visual-qa.json").as_posix(),
-        }
+        paths = _production_paths(item, ordinal)
         production_items.append({**copy.deepcopy(item), **paths})
         state_items.append({
             "index": item["index"], "recordId": item["recordId"],
@@ -683,11 +784,14 @@ def apply_proposals(batch_id: str, *, dry_run: bool = False) -> dict:
             "persistTaskIdBeforePolling": True,
             "timeoutAction": "recover existing task-id; never resubmit",
             "thirdVisualFailure": "accepted_after_max_attempts",
+            "thirdLayoutFailure": LAYOUT_REVIEW_REQUIRED,
             "technicalFailure": "stop without upload",
         },
         "items": production_items,
         "generatedAt": _now(),
     }
+    if strict:
+        production["layoutReviewVersion"] = layout_review.VERSION
     production_fp = _fingerprint(production)
     state = {
         "schemaVersion": 1,
@@ -709,8 +813,9 @@ def apply_proposals(batch_id: str, *, dry_run: bool = False) -> dict:
         f"- 生产任务：`{directory / PRODUCTION_TASK_JSON}`",
         f"- 运行状态：`{directory / PRODUCTION_STATE_JSON}`", "",
         "完整读取 Skill。逐条使用 runtimeScript 生成或恢复结果，并查看每张成图。",
-        "第1/2次视觉失败时记录原因、改提示词再重试；第3次视觉失败标记",
-        "accepted_after_max_attempts。技术失败不得强制通过。", "",
+        "先取得本批全部成图，再运行 record-qa；运行器会调用独立 Agent 对照版式和同批构图。",
+        "第1/2次视觉失败时记录原因、改提示词再重试。第3次独立版式审核仍失败时转人工处理；"
+        "版式已通过的其他视觉告警按既有策略处理。技术失败不得强制通过。", "",
     ]
     for item in production_items:
         lines += [
@@ -746,6 +851,21 @@ def _verify_image(path: Path, label: str) -> tuple[int, int, str]:
     return width, height, _sha256(path)
 
 
+def blocked_layout_items(state: dict) -> list[dict]:
+    """Include third-attempt layout failures accepted before the gate was added."""
+    blocked = []
+    for item in state.get("items", []):
+        attempts = item.get("attempts") or []
+        last = attempts[-1] if attempts else {}
+        review = (last.get("visualQa") or {}).get("layoutReview") or {}
+        if item.get("status") == LAYOUT_REVIEW_REQUIRED or (
+                len(attempts) == MAX_ATTEMPTS and item.get("finalDecision") == "accepted_after_max_attempts"
+                and review.get("passed") is False):
+            blocked.append({"index": int(item["index"]), "recordId": item.get("recordId"),
+                            "imagePath": last.get("outputPath"), "reason": review.get("reason")})
+    return blocked
+
+
 def finalize(batch_id: str) -> dict:
     manifest = read_manifest(batch_id)
     if manifest.get("stage") not in {"rendered", "cover_generated"}:
@@ -756,12 +876,16 @@ def finalize(batch_id: str) -> dict:
     directory = job_dir(batch_id)
     task = read_json(directory / PRODUCTION_TASK_JSON)
     state = read_json(directory / PRODUCTION_STATE_JSON)
+    if state.get("productionFingerprint") != _fingerprint(task):
+        raise XingzuoCoverError("封面生产状态不属于当前不可变任务")
+    blocked = blocked_layout_items(state)
+    if blocked:
+        indexes = "、".join(f"D{item['index']}" for item in blocked)
+        raise XingzuoCoverError(f"{indexes} 第3次版式审核未通过，需人工处理，禁止生成发布报告")
     publish_lexicon = load_publish_lexicon()
     if task.get("publishLexiconFingerprint") != publish_lexicon.fingerprint:
         raise XingzuoCoverError(
             "纠错词表在封面生产任务冻结后发生变化，拒绝发布；请重新规划封面")
-    if state.get("productionFingerprint") != _fingerprint(task):
-        raise XingzuoCoverError("封面生产状态不属于当前不可变任务")
     expected = {int(item["index"]): item for item in task.get("items") or []}
     states = {int(item["index"]): item for item in state.get("items") or []}
     if set(states) != set(expected):
@@ -792,6 +916,15 @@ def finalize(batch_id: str) -> dict:
             if not attempt.get("promptSha256") or not attempt.get("outputSha256"):
                 raise XingzuoCoverError(f"D{index} 第{number}次尝试缺少提示词或输出哈希")
             visual = attempt.get("visualQa") or {}
+            if task.get("layoutReviewVersion") == layout_review.VERSION:
+                planning_review = attempt.get("planningReview") or {}
+                visual_review = visual.get("layoutReview") or {}
+                layout_review.verify_receipt(directory, planning_review, "plan", index, attempt["promptSha256"])
+                layout_review.verify_receipt(directory, visual_review, "visual", index, attempt["outputSha256"])
+                if (not planning_review.get("passed")
+                        or planning_review.get("sessionId") == visual_review.get("sessionId")
+                        or (visual.get("decision") == "passed" and not visual_review.get("passed"))):
+                    raise XingzuoCoverError(f"D{index} 第{number}次尝试缺少有效独立审核")
             if number < len(attempts):
                 if (attempt.get("status") != "visual_rejected"
                         or visual.get("decision") != "retry"
@@ -830,6 +963,9 @@ def finalize(batch_id: str) -> dict:
                 or qa.get("masterSha256") != master_size[2]
                 or qa.get("reviewerRole") != "pipeline-ai"):
             raise XingzuoCoverError(f"D{index} 自动视觉质检审计不匹配")
+        if (task.get("layoutReviewVersion") == layout_review.VERSION
+                and qa.get("layoutReview") != (final_attempt.get("visualQa") or {}).get("layoutReview")):
+            raise XingzuoCoverError(f"D{index} 终稿独立审核收据不匹配")
         completed.append({
             "index": index,
             "recordId": item["recordId"],
@@ -882,12 +1018,17 @@ def main() -> int:
     apply.add_argument("--dry-run", action="store_true")
     final = sub.add_parser("finalize")
     final.add_argument("--job", required=True)
+    manual = sub.add_parser("manual-prepare")
+    manual.add_argument("--draft", required=True, type=Path)
+    manual.add_argument("--apply", action="store_true")
     args = parser.parse_args()
     try:
         if args.command == "prepare":
             result = prepare_task(args.job)
         elif args.command == "apply":
             result = apply_proposals(args.job, dry_run=args.dry_run)
+        elif args.command == "manual-prepare":
+            result = prepare_manual(args.draft, apply=args.apply)
         else:
             result = finalize(args.job)
     except Exception as error:

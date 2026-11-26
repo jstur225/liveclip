@@ -1,6 +1,42 @@
+import io
+from urllib.error import HTTPError, URLError
+
 import pipeline.feishu_sync as feishu
 from pipeline import workflow
 import pytest
+
+
+def test_ai_rejection_option_preserves_existing_options_and_is_idempotent(monkeypatch):
+    original = [{"name": "弃选", "id": "opt-human", "color": 3},
+                {"name": "剪辑通过", "id": "opt-editor", "color": 2}]
+    fields = [{"field_name": "状态", "field_id": "fld-status", "type": 3,
+               "property": {"options": original}}]
+    writes = []
+
+    def api(method, path, body):
+        assert method == "PUT" and path.endswith("/fields/fld-status")
+        writes.append(body)
+        fields[0]["property"] = body["property"]
+        return {}
+
+    monkeypatch.setattr(feishu, "_api", api)
+    feishu.ensure_ai_rejected_status("base", "table", fields)
+    assert writes[0]["property"]["options"] == [*original, {"name": "AI弃选"}]
+    feishu.ensure_ai_rejected_status("base", "table", fields)
+    assert len(writes) == 1
+
+
+def test_ai_rejected_rows_are_counted_as_rejected():
+    summary = feishu.summarize([
+        {"status": status} for status in ("AI弃选", "弃选", "待选", "选中")])
+    assert (summary["rejected"], summary["pending"], summary["selected"]) == (2, 1, 1)
+
+
+def test_all_existing_teacher_and_editor_statuses_have_consistent_counts():
+    statuses = ['选中', '老师通过', '待选', '剪辑通过', '弃选', '剪辑弃选', '老师弃选', 'AI弃选']
+    summary = feishu.summarize([{'status': value, 'account': ['商学院商业号']} for value in statuses])
+    assert (summary['selected'], summary['pending'], summary['rejected']) == (2, 2, 4)
+    assert summary['accounts']['selected']['商学院商业号'] == 2
 
 
 def test_feishu_links_open_the_configured_selection_table(monkeypatch):
@@ -95,9 +131,10 @@ def test_progress_update_skips_legacy_row_without_index(monkeypatch):
     assert [item["record_id"] for item in captured] == ["r1"]
 
 
-def test_freeze_selection_preserves_pending(monkeypatch):
+@pytest.mark.parametrize('selected_status', ['选中', '老师通过'])
+def test_freeze_selection_preserves_pending(monkeypatch, selected_status):
     before = [
-        {"index": 1, "recordId": "r1", "status": "选中"},
+        {"index": 1, "recordId": "r1", "status": selected_status},
         {"index": 2, "recordId": "r2", "status": "待选"},
     ]
     after = [
@@ -149,3 +186,37 @@ def test_data_not_ready_write_is_not_replayed(monkeypatch):
 
     assert captured.value.code == 1254607
     assert len(calls) == 1
+
+
+def test_feishu_read_recovers_from_timeout_and_temporary_http_error(monkeypatch):
+    failures = [URLError(TimeoutError()), HTTPError("https://example.test", 503, "Unavailable", {},
+                                                   io.BytesIO(b"{}"))]
+    calls, sleeps = [], []
+    monkeypatch.setattr(feishu, "_tenant_token", lambda: "tenant-token")
+    monkeypatch.setattr(feishu.time, "sleep", sleeps.append)
+
+    def urlopen(request, *, timeout):
+        calls.append((request.get_method(), timeout))
+        if failures:
+            raise failures.pop(0)
+        return io.BytesIO(b'{"code":0,"data":{"items":[]}}')
+
+    monkeypatch.setattr(feishu.urllib.request, "urlopen", urlopen)
+    assert feishu._api("GET", "/records") == {"items": []}
+    assert calls == [("GET", 30)] * 3
+    assert sleeps == [5.0, 15.0]
+
+
+@pytest.mark.parametrize("method", ["POST", "PUT", "DELETE"])
+def test_feishu_write_timeout_stops_without_replaying(method, monkeypatch):
+    calls = []
+    monkeypatch.setattr(feishu, "_tenant_token", lambda: "tenant-token")
+
+    def urlopen(request, *, timeout):
+        calls.append(request.get_method())
+        raise TimeoutError()
+
+    monkeypatch.setattr(feishu.urllib.request, "urlopen", urlopen)
+    with pytest.raises(feishu.FeishuError, match="飞书写入结果未知"):
+        feishu._api(method, "/records", {})
+    assert calls == [method]

@@ -10,7 +10,7 @@ import re
 from tempfile import TemporaryDirectory
 
 from .core.job import job_dir, read_manifest
-from .core.utils import read_json, write_json
+from .core.utils import is_punct, read_json, write_json
 from .correct_agent import SOURCE_BACKUP, _transcript_rows, apply_text
 from .correction_lexicon import CorrectionLexiconClient, build_snapshot
 from .isolated_agent import MAX_INPUT_BYTES, IsolatedAgentError, fingerprint, input_bytes, run_task
@@ -46,9 +46,12 @@ evidenceCandidates 是程序从同一音段对齐后找出的字词差异。逐�
   source_quote 是真实连续引语，source 必须是 primary、secondary、targeted、prior_targeted、context 或 lexicon。
   context 引用原句，reason 说明哪几条语境线索支持正确写法、原词为什么在这里不成立。
   lexicon 仅用于已批准的完整词对。数字、否定、事实性人名需要清楚原音证据。
+  确认是学员、来访者、助教或评论区昵称时，用 person_name 提议匿名为 xx；重复称呼保留重复。
+  source_quote 必须引用能识别人物角色的当前稿。固定老师、品牌、商品不能匿名。
   reason 解释为什么改。如果 prior 已有明确依据，supersedes 写明新证据解决了旧争议的哪一部分；重复投票无效。
 - keep：有实质分歧但当前稿已有明确依据。suggestion 与 before 相同，按 repair 的要求引用证据。
 - listen：还有被实际语境支持的不同解释，或仍缺决定性证据。写出首选 suggestion、依据 reason 和具体的未决区别。
+  不影响实义的语气词或可成立的口语衔接保留现稿。商品正式写法属于资料核对，标 reviewKind:"reference" 并说明应查的资料。
   若证据已经排除实际存在的另一解释且支持现稿，返回 keep。倾向现稿但仍有具体原音分歧时，返回 listen。
   对同音字写法，应说明所指为何仍不能确定。仅重复“模型写法不同”“同音”“需核听”不能作为理由。
 - retry：只在能补到新原音证据时请求定点识别。reason 必须说明缺什么及扩大哪侧语境能解决，
@@ -56,7 +59,7 @@ evidenceCandidates 是程序从同一音段对齐后找出的字词差异。逐�
 保留人工删改。禁止整句改写、改变时间、补回已经删掉的话。只处理 current 里的编号。
 无实质问题的句子只列在 reviewed。返回 JSON 对象：
 {"reviewed":[所有 current 编号，原顺序],"decisions":[{"u":编号,"action":"repair|keep|listen|retry",
-"before":"当前原词","suggestion":"建议写法或空","source":"primary|secondary|targeted|prior_targeted|context|lexicon 或空",
+"before":"当前原词","suggestion":"建议写法或空","source":"primary|secondary|targeted|prior_targeted|context|lexicon|person_name 或空",
 "source_quote":"真实引语或空","reason":"具体依据","supersedes":"推翻旧依据时必填"}]}。
 同一句可有互不重叠的多个疑点。收到 openQuestion 时只重判其中的原词。
 有 sameTextQuestions 字段时是聚焦复判，只处理它和 evidenceCandidates 列出的词。
@@ -147,12 +150,65 @@ def _validate(result, material):
 
 def _request(directory, label, material, execute):
     task = f"subtitle-{label}-{fingerprint({'rules': RULES, 'material': material})[:28]}"
-    result = execute(directory, task, RULES, material)["result"]
+    receipt = execute(directory, task, RULES, material)
     try:
-        return _validate(result, material)
+        decisions = _validate(receipt["result"], material)
     except IsolatedAgentError as error:
-        revised = {**material, "validationError": str(error), "previousResult": result}
-        return _validate(execute(directory, task + "-schema2", RULES, revised)["result"], material)
+        revised = {**material, "validationError": str(error), "previousResult": receipt["result"]}
+        receipt = execute(directory, task + "-schema2", RULES, revised)
+        decisions = _validate(receipt["result"], material)
+    _verify_names(directory, task, material, decisions, execute, receipt.get("sessionId"))
+    return decisions
+
+
+def _verify_names(directory, task, material, decisions, execute, session_id):
+    names = [item for item in decisions if item["action"] == "repair" and item["source"] == "person_name"]
+    if not names:
+        return
+    from .subtitle_resolution import ResolutionError, _verify_context
+
+    rows = {row["u"]: row["text"] for row in material["current"]}
+    patches, issues = [], []
+    for item in names:
+        item.pop("verificationSessionId", None)
+        original = rows[item["u"]]
+        if (original.count(item["before"]) != 1 or "老师" in item["before"]
+                or not re.fullmatch(r"xx(?:[，、 ]xx)*", item["suggestion"])):
+            continue
+        offset = original.index(item["before"])
+        patches.append({"issueIds": [len(issues)], "utteranceIndex": item["u"],
+                        "before": item["before"], "after": item["suggestion"],
+                        "start": offset, "end": offset + len(item["before"]),
+                        "evidenceType": "person_name", "requiresContextVerification": True})
+        issues.append({"originalQuote": item["before"], "audioEvidence": {
+            "text": _secondary_quote(material, next(row for row in material["current"] if row["u"] == item["u"]))}})
+    if not patches or not session_id:
+        return
+    context = {row["u"]: row["text"] for row in material["context"]}
+    context.update(rows)
+    try:
+        verified, _ = _verify_context(directory, task + "-names", {
+            "current": [{"index": u, "text": text} for u, text in sorted(context.items())],
+            "issues": issues, "correctedDisplayTerms": material["lexicon"],
+        }, patches, execute, session_id)
+    except (IsolatedAgentError, ResolutionError):
+        return
+    by_key = {(patch["utteranceIndex"], patch["before"]): patch for patch in verified}
+    for item in names:
+        patch = by_key.get((item["u"], item["before"]))
+        if patch:
+            item["verificationSessionId"] = patch["verificationSessionId"]
+
+
+def _evidence_text(value):
+    return "".join(char for char in value if not is_punct(char))
+
+
+def _secondary_quote(material, line):
+    start, end = line["startMs"], line["endMs"]
+    overlap = lambda segment: max(0, min(segment["endMs"], end) - max(segment["startMs"], start))
+    aligned = [segment for segment in material["secondary"] if overlap(segment)]
+    return max(aligned, key=overlap)["text"] if aligned else "该时间段未返回二次转写"
 
 
 def _supports(decision, material, line):
@@ -162,6 +218,10 @@ def _supports(decision, material, line):
         return False
     if max(len(decision["before"]), len(suggested)) > 24:
         return False
+    if source == "person_name":
+        return bool(decision.get("verificationSessionId")
+                    and _evidence_text(decision["before"]) in _evidence_text(quote)
+                    and _context_contains(quote, material))
     prior = [item for item in material["prior"] if item["action"] in {"repair", "keep"}
              and item["after"] in decision["before"] and suggested != decision["before"]]
     if prior and (source not in {"targeted", "context", "lexicon"}
@@ -175,10 +235,25 @@ def _supports(decision, material, line):
     if source == "lexicon":
         return quote == decision["before"] and material["lexicon"].get(quote) == suggested
     if source == "context":
-        return len(quote.strip()) >= 4 and any(quote in row["text"] for row in material["context"])
+        return _context_contains(quote, material)
     if source in {"primary", "secondary", "targeted", "prior_targeted"}:
-        return suggested in quote and any(quote in row["text"] and _intersects(
+        normalized, proposed = _evidence_text(quote), _evidence_text(suggested)
+        return bool(proposed) and proposed in normalized and any(
+            normalized in _evidence_text(row["text"]) and _intersects(
             row, line["startMs"] - 2000, line["endMs"] + 2000) for row in material.get(source, []))
+    return False
+
+
+def _context_contains(quote, material):
+    normalized = _evidence_text(quote)
+    if len(normalized) < 4:
+        return False
+    run, previous = "", None
+    for row in sorted(material["context"], key=lambda entry: entry["u"]):
+        run = (run if previous is not None and row["u"] == previous + 1 else "") + _evidence_text(row["text"])
+        if normalized in run:
+            return True
+        previous = row["u"]
     return False
 
 
@@ -384,15 +459,8 @@ def adjudicate(directory: Path, label: str, current: list, first: list, secondar
                     if _same_display_form(decision, snapshot, targets):
                         continue
                 original, before, after = row["text"], decision["before"], decision["suggestion"]
-                audio_sources = {"primary", "secondary", "targeted", "prior_targeted"}
-                audio = evidence.get(decision["source"], []) if decision["source"] in audio_sources else (
-                    evidence.get("targeted", evidence["secondary"]))
-                segments = [segment for segment in audio
-                            if _intersects(segment, row["startMs"], row["endMs"])]
-                quote = next((segment["text"] for segment in segments
-                              if decision["source_quote"] and decision["source_quote"] in segment["text"]),
-                             segments[0]["text"] if segments else "该时间段未返回识别文字")
-                entry = {**decision, "startMs": row["startMs"], "endMs": row["endMs"], "secondaryQuote": quote}
+                entry = {**decision, "startMs": row["startMs"], "endMs": row["endMs"],
+                         "secondaryQuote": _secondary_quote(evidence, row)}
                 if decision["action"] in {"repair", "keep"} and before == after and _supports(decision, evidence, row):
                     retained.append({**entry, "action": "keep", "after": before})
                     continue
@@ -499,34 +567,45 @@ def prepare_job(batch_id, *, execute=run_task):
 
 
 def refine_topic(directory, manifest, candidate, row, *, execute=run_task, recognizer=None):
+    from .subtitle_resolution import ResolutionError, _highlight
+
     source = read_json(directory / MOTHER_SOURCE)["result"]["utterances"]
     first = read_json(directory / SOURCE_BACKUP)["result"]["utterances"]
     index = int(row["index"])
     aligned = align_content(parse_approved_content(row["content"], clip_index=index), source,
                             start=candidate["startUtteranceIndex"], end=candidate["endUtteranceIndex"], clip_index=index)
     positions = {part["utteranceIndex"]: part for part in aligned}
+    lexicon = _lexicon(directory)
+    snapshot = build_snapshot([(str(i), old, new) for i, (old, new) in enumerate(lexicon.items())])
     rows = [{"u": u, "startMs": part["startMs"], "endMs": part["endMs"], "text": part["approvedText"],
-             "humanEdited": part["approvedText"] != source[u]["text"]} for u, part in positions.items()]
+             "humanEdited": part["approvedText"] != source[u]["text"] and
+             part["approvedText"] != rewrite_generated_text(source[u]["text"], snapshot)[0]}
+            for u, part in positions.items()]
     prior = read_json(directory / MOTHER_REPORT)
     if not aligned:
         raise IsolatedAgentError(f"D{index} 字幕没有可精查的句子")
     secondary = read_json(directory / SECONDARY)
-    report = adjudicate(directory, "topic", rows, first, secondary, source, _lexicon(directory),
+    report = adjudicate(directory, "topic", rows, first, secondary, source, lexicon,
                         prior=prior["corrections"] + prior.get("retained", []) + prior["issues"],
                         prior_targeted=prior.get("targeted", []), source=Path(manifest["sourcePath"]),
                         recognizer=recognizer, execute=execute, workers=3)
     lines = row["content"].splitlines(keepends=True)
-    accepted = []
+    accepted, changes = [], {}
+    highlight = row.get("highlightContent", "")
     for u in sorted({edit["u"] for edit in report["corrections"]}):
         part = positions[u]
         edits = [edit for edit in report["corrections"] if edit["u"] == u]
         before = part["approvedText"]
         after = _replace(before, edits)
-        media = lambda text: analyze_inline_edit(source[u], text, clip_index=index, utterance_index=u)["removals"]
-        hook = candidate.get("hook")
-        touches_hook = bool(hook and row.get("highlightContent", "").startswith("[")
-                            and hook["startUtteranceIndex"] <= u <= hook["endUtteranceIndex"])
-        if media(before) != media(after) or touches_hook:
+        media = lambda text: analyze_inline_edit(source[u], text, clip_index=index, utterance_index=u,
+                                                 display_lexicon=snapshot)["removals"]
+        change = {"utteranceIndex": u, "before": before, "after": after, "timestamp": part["timestamp"],
+                  "patches": [{**edit, "after": edit["after"]} for edit in edits]}
+        try:
+            updated_highlight = _highlight(row, candidate, {**changes, u: change})
+        except ResolutionError:
+            updated_highlight = None
+        if media(before) != media(after) or updated_highlight is None:
             report["issues"].extend({**edit, "action": "listen", "reviewBlock": "字幕删除范围或高光边界需核对"}
                                     for edit in edits)
             continue
@@ -535,8 +614,12 @@ def refine_topic(directory, manifest, candidate, row, *, execute=run_task, recog
             raise IsolatedAgentError("选题字幕修改位置不唯一")
         lines[i] = lines[i].replace(before, after, 1)
         accepted.extend(edits)
+        changes[u] = change
+        highlight = updated_highlight
     report["corrections"] = accepted
     report["afterContent"] = "".join(lines)
+    report["afterHighlightContent"] = highlight
+    report["correctedLines"] = list(changes.values())
     return report
 
 

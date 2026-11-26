@@ -384,7 +384,7 @@ def load_teacher_sticker_layout(batch_id: str, directory: Path,
                                 plan: list[dict]) -> tuple[dict[int, dict], str]:
     """Load the source/account-bound fixed sticker layout for every clip."""
     from .teacher_sticker import (ARTIFACT_NAME, TeacherStickerError,
-                                  allowed_anchors_for_subject,
+                                  validate_left_first,
                                   artifact_fingerprint,
                                   artifact_is_current)
 
@@ -411,7 +411,7 @@ def load_teacher_sticker_layout(batch_id: str, directory: Path,
                        for char in evidence_fingerprint.lower())):
             raise RenderGateError(f"D{index} 缺少本视频独立审核证据指纹")
         subtitle_band = str(layout.get("subtitleBand") or "")
-        if subtitle_band not in {"standard", "raised", "high"}:
+        if subtitle_band not in {"standard", "lowered"}:
             raise RenderGateError(f"D{index} 缺少逐视频字幕固定带")
         if layout.get("subtitleFaceClearance") != "clear":
             raise RenderGateError(f"D{index} 未确认字幕固定带避开本视频人脸")
@@ -420,21 +420,25 @@ def load_teacher_sticker_layout(batch_id: str, directory: Path,
         if layout.get("placementMode") == "disabled":
             if int(layout.get("positionChanges", -1)) != 0:
                 raise RenderGateError(f"D{index} 已关闭老师介绍贴片但包含位置变化")
+            from .sticker_authorization import validate_receipt
+            try:
+                validate_receipt(layout.get("disableAuthorization"), index=index,
+                    record_id=str(base.get("recordId") or ""), evidence_fingerprint=evidence_fingerprint)
+            except ValueError as error:
+                raise RenderGateError(str(error)) from error
             continue
         if layout.get("placementMode") != "per-clip-static":
             raise RenderGateError(f"D{index} 老师介绍贴片不是全程固定布局")
         if int(layout.get("positionChanges", -1)) != 0:
             raise RenderGateError(f"D{index} 老师介绍贴片不能包含位置变化")
         try:
-            allowed_anchors = allowed_anchors_for_subject(
-                str(layout.get("subjectPosition") or ""))
+            validate_left_first(str(layout.get("placementZone") or ""), layout.get("leftPlacementRejected"))
         except TeacherStickerError as error:
-            raise RenderGateError(f"D{index} 缺少有效人物位置判断") from error
-        if layout.get("anchor") not in allowed_anchors:
-            raise RenderGateError(f"D{index} 老师介绍贴片没有放在本视频人物空侧")
+            raise RenderGateError(str(error)) from error
         placement_zone = str(layout.get("placementZone") or "")
         if placement_zone not in {
-                "left-middle", "right-middle", "left-lower", "right-lower"}:
+                "left-middle", "right-middle",
+                "left-nearchin", "right-nearchin"}:
             raise RenderGateError(f"D{index} 缺少逐视频固定候选位")
         zone_anchor = ("left-middle" if placement_zone.startswith("left-")
                        else "right-middle")
@@ -444,7 +448,7 @@ def load_teacher_sticker_layout(batch_id: str, directory: Path,
         if layout.get("verticalPlacement") != zone_vertical:
             raise RenderGateError(f"D{index} 固定候选位与贴片纵向坐标不一致")
         face_band = str(layout.get("faceBand") or "")
-        if face_band not in {"upper", "middle", "unknown"}:
+        if face_band not in {"upper", "middle", "lower", "unknown"}:
             raise RenderGateError(f"D{index} 缺少有效人物面部纵向区域")
         if layout.get("faceClearance") != "clear":
             raise RenderGateError(
@@ -467,7 +471,16 @@ def apply_teacher_sticker_layout(plan: list[dict], layouts: dict[int, dict],
         subtitles["positionBand"] = layout["subtitleBand"]
         item["subtitles"] = subtitles
         if layout.get("placementMode") == "disabled":
+            from .sticker_authorization import validate_receipt
+            try:
+                authorization = validate_receipt(layout.get("disableAuthorization"), index=index,
+                    record_id=str(item.get("recordId") or ""),
+                    evidence_fingerprint=layout.get("evidenceFingerprint"))
+            except ValueError as error:
+                raise RenderGateError(str(error)) from error
             item["teacherSticker"] = None
+            item["teacherStickerDisableAuthorization"] = copy.deepcopy(authorization)
+            item["teacherStickerDisableEvidenceFingerprint"] = layout["evidenceFingerprint"]
             item["teacherStickerLayoutFingerprint"] = layout_fingerprint
             continue
         item["teacherSticker"] = {
@@ -484,6 +497,11 @@ def apply_teacher_sticker_layout(plan: list[dict], layouts: dict[int, dict],
             )
         }
         item["teacherSticker"]["subtitleMarginV"] = layout["subtitleMarginV"]
+        # Preserve the visual decision at the actual encoder boundary.
+        for key in ("visualPolicyVersion", "faceGapPixels", "scalePercent",
+                    "nativeWidth", "nativeHeight", "configuredWidthRatio", "subtitleAdjustment", "visibleFitReview", "leftPlacementRejected"):
+            if key in layout:
+                item["teacherSticker"][key] = copy.deepcopy(layout[key])
         item["teacherStickerLayoutFingerprint"] = layout_fingerprint
     return result
 
@@ -502,6 +520,11 @@ def apply_render_policy(plan: list[dict],
         if highlights is not None and int(item["index"]) in highlights:
             item["hook"] = copy.deepcopy(highlights[int(item["index"])])
         cleanup = dict(item.get("cleanup") or {})
+        whole_source = "wholeSourceRange" in item
+        if whole_source:
+            if item.get("hook") or cleanup.get("removeSourceRangesMs") or cleanup.get("removeUtteranceRanges"):
+                raise RenderGateError(f"D{item.get('index')} 完整口播不能含裁切或前置高光")
+            cleanup["enabled"] = False
         existing_ranges = [
             dict(value) for value in cleanup.get("removeSourceRangesMs") or []
             if not str(value.get("reason") or "").startswith("FSMN-VAD")
@@ -513,7 +536,7 @@ def apply_render_policy(plan: list[dict],
                 (speech_activity or {}).get("noSpeechRanges") or [],
                 item.get("approvedSubtitles") or [],
                 (speech_activity or {}).get("speechSegments") or [],
-            ) if speech_activity else ([], [])
+            ) if speech_activity and not whole_source else ([], [])
         )
         accounting = [value["accounting"] for value in speech_conflict_audit]
         unexplained_ms = sum(int(value["unexplainedMs"]) for value in accounting)
@@ -538,7 +561,7 @@ def apply_render_policy(plan: list[dict],
                 "minNoSpeechMs": 1000,
                 "comparison": "strictly_greater",
                 "keepNoSpeechMs": 0,
-                "removeAudioAndVideo": True,
+                "removeAudioAndVideo": not whole_source,
                 "artifactFingerprint": speech_activity_fp,
                 "rangesApplied": len(speech_ranges),
                 "removedMs": sum(
@@ -589,6 +612,30 @@ def apply_render_policy(plan: list[dict],
     return result
 
 
+def apply_reviewed_title_size(plan: list[dict], review: dict | None) -> list[dict]:
+    """Apply a user's approved size preview without changing captions or artwork."""
+    if not review:
+        return plan
+    if review.get("version") != "title-size-preview-v1" or review.get("scale") != 0.8:
+        raise RenderGateError("标题字号预览参数无效")
+    for prefix in ("preview", "baselinePlan"):
+        path = Path(str(review.get(prefix + "Path") or ""))
+        if not path.is_file() or hashlib.sha256(path.read_bytes()).hexdigest() != review.get(prefix + "Sha256"):
+            raise RenderGateError("已确认的标题预览或原字号凭证发生变化")
+    baseline = read_json(Path(review["baselinePlanPath"]))
+    by_index = {int(item["index"]): item for item in baseline}
+    result = copy.deepcopy(plan)
+    for item in result:
+        old = by_index[int(item["index"])]
+        if item.get("titleLines") != old.get("titleLines"):
+            raise RenderGateError("标题文字或分行与字号预览不一致")
+        subtitles = item["subtitles"]
+        subtitles["titleWidthRatio"] = 0.64
+        subtitles["titleLineFontSizes"] = [round(line["fontSize"] * 0.8) for line in old["titleLayout"]["lines"]]
+        item["titleSizeReview"] = copy.deepcopy(review)
+    return result
+
+
 def _fingerprint(value) -> str:
     payload = json.dumps(value, ensure_ascii=False, sort_keys=True,
                          separators=(",", ":")).encode("utf-8")
@@ -600,6 +647,7 @@ def _renderer_fingerprint() -> str:
     files = [
         ROOT / "pipeline" / "render.py",
         ROOT / "pipeline" / "teacher_sticker.py",
+        ROOT / "pipeline" / "sticker_visible_fit.py",
         ROOT / "scripts" / "newcut.mjs",
         ROOT / "scripts" / "runtime" / "cli" / "render-semantic-plan.mjs",
         ROOT / "scripts" / "runtime" / "packages" / "newcut-core"
@@ -1095,9 +1143,13 @@ def _main() -> int:
         raise RenderGateError("标题渲染计划指纹不一致，拒绝录制")
     if len(plan) != len(approved_plan):
         raise RenderGateError("标题渲染计划条数与字幕批准计划不一致")
+    whole_source = (manifest.get("isolatedTopics") or {}).get("wholeSource") is True
     for base, layout in zip(approved_plan, plan):
         if int(base["index"]) != int(layout["index"]):
             raise RenderGateError("标题渲染计划顺序与字幕批准计划不一致")
+        if whole_source and (not base.get("wholeSourceRange")
+                             or layout.get("wholeSourceRange") != base["wholeSourceRange"]):
+            raise RenderGateError("完整口播缺少原片全长边界，请重新编译字幕终稿和标题布局")
         if (title_disabled(base.get("title"))
                 and (layout.get("titleLines") or [])):
             raise RenderGateError(f"D{base['index']} 已关闭标题但标题布局未清空")
@@ -1163,6 +1215,7 @@ def _main() -> int:
     plan_path = directory / plan_name
     plan = apply_render_policy(
         plan, highlights, speech_activity, speech_activity_fp)
+    plan = apply_reviewed_title_size(plan, manifest.get("titleSizeReview"))
     plan = apply_teacher_sticker_layout(
         plan, teacher_stickers, teacher_sticker_fp)
     write_json(plan_path, plan)

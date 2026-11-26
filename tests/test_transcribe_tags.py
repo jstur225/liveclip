@@ -125,22 +125,40 @@ def test_dirty_surface_is_a_hard_error_before_topic_selection():
         require_clean_asr_surface(dirty)
 
 
-def test_suspicious_internal_full_stop_requires_review_before_topic_selection():
+def test_suspicious_internal_full_stop_is_reported_without_blocking_topic_selection():
     broken = [_utterance("即便是公开。课，")]
-    report = analyze_asr_surface(broken)
+    report = require_clean_asr_surface(broken)
 
     assert report["passed"] is True
     assert report["punctuationReviewRequired"] is True
-    assert report["readyForTopicSelection"] is False
+    assert report["readyForTopicSelection"] is True
     assert report["suspiciousInternalStops"][0]["shortFragments"] == ["课"]
-    with pytest.raises(AsrSurfaceQualityError, match="疑似句中错断 1"):
-        require_clean_asr_surface(broken)
 
 
 def test_short_complete_sentence_is_not_misclassified_as_internal_break():
     clean = [_utterance("紧得多。")]
     report = analyze_asr_surface(clean)
     assert report["readyForTopicSelection"] is True
+
+
+@pytest.mark.parametrize("text", [
+    "谢谢 xx。好的，AI 要不要用啊？",
+    "谢谢xx。好，",
+    "感谢xx。好的，继续讲下一点。",
+])
+def test_short_anonymous_thanks_before_topic_transition_passes(text):
+    report = require_clean_asr_surface([_utterance(text)])
+    assert report["suspiciousInternalStops"] == []
+
+
+@pytest.mark.parametrize(("text", "fragment"), [
+    ("谢谢xx。的帮助让我受益。", "谢谢xx"),
+    ("谢谢xx。好的朋友都在场。", "谢谢xx"),
+    ("谢谢xx。好的，即便是公开。课，", "课"),
+])
+def test_anonymous_thanks_does_not_hide_internal_breaks(text, fragment):
+    report = require_clean_asr_surface([_utterance(text)])
+    assert report["suspiciousInternalStops"][0]["shortFragments"] == [fragment]
 
 
 def test_existing_job_rejects_a_different_video(tmp_path):

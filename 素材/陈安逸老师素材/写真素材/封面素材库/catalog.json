@@ -1,6 +1,6 @@
 {
   "schemaVersion": 1,
-  "generatedAt": "2026-10-20",
+  "generatedAt": "2026-11-23 14:02:35",
   "sourceRoot": "D:\\ai\\liveclip\\素材\\陈安逸老师素材\\写真素材",
   "policy": {
     "ipId": "chen-anyi",
@@ -625,6 +625,1197 @@
         "sourceFormat": "PNG",
         "sourceExifPresent": false
       }
+    },
+    {
+      "source": "01-奶油白西装三件套.png",
+      "assetId": "TEACHER-LOOK-20261123-01",
+      "status": "approved",
+      "generationMode": "reference_image_edit",
+      "tier": "primary",
+      "outfit": "奶油白西装三件套、黑色串珠项链",
+      "shot": "中景（腰部以上）",
+      "expression": "自然亲和微笑",
+      "pose": "站姿，双手自然交叠于腰前",
+      "moods": [
+        "商务职业",
+        "专业",
+        "商业",
+        "自信",
+        "稳重"
+      ],
+      "recommendedUses": [
+        "商业分析",
+        "职业成长",
+        "品牌表达"
+      ],
+      "preferredTextSide": "left_or_right",
+      "accountFit": [
+        "研究院星座号",
+        "商学院商业号"
+      ],
+      "masterPath": "masters/TEACHER-LOOK-20261123-01.png",
+      "sourceSize": [
+        1280,
+        1600
+      ],
+      "sourceSha256": "594b064e240dbb958a4f42c89f370239972347ddc22cc92db8540e77d0091597",
+      "qa": {
+        "referenceReview": "approved",
+        "identityReferenceReadable": true,
+        "manualEdgeReview": "not_required",
+        "sourceFormat": "PNG",
+        "sourceExifPresent": false,
+        "reviewedAt": "2026-11-23T14:02:38+08:00",
+        "reviewedBy": "user-confirmed selection + executing agent visual review",
+        "approvalBasis": "explicit user request to add these 17 selected portraits",
+        "inspection": "Face readable; clothing, earrings and hands inspected on full-resolution review sheets."
+      },
+      "category": "商务职业",
+      "collectionId": "chen-anyi-selected-17-20261123",
+      "sourceNumber": "01",
+      "displayName": "01-奶油白西装三件套",
+      "sourceOriginalPath": "C:\\Users\\Win11\\.codex\\visualizations\\2026\\11\\19\\01a1f1ad-61ca-7da2-a455-23120f1e07d2\\portrait-tryons\\精选17套_2026-11-23\\01-奶油白西装三件套.png",
+      "provenance": {
+        "originKind": "user_confirmed_wardrobe_composite",
+        "selectionDirectory": "C:\\Users\\Win11\\.codex\\visualizations\\2026\\11\\19\\01a1f1ad-61ca-7da2-a455-23120f1e07d2\\portrait-tryons\\精选17套_2026-11-23",
+        "lightingVersion": "lighting-approved-v6",
+        "sourcePhotographIsUnretouchedCapture": false,
+        "identityFeatureCheck": [
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "identityCheckScope": "eyes, nose, lips, forehead and chin interior regions only",
+        "limitations": "Hair edges, ears, neck and garments are retouched; not certified pixel-identical.",
+        "auditManifest": "imports/精选17套_2026-11-23/import-manifest.json",
+        "archivedSourcePath": "D:\\ai\\liveclip\\素材\\陈安逸老师素材\\写真素材\\精选17套_2026-11-23\\商务职业\\01-奶油白西装三件套.png"
+      },
+      "archivedSourcePath": "D:\\ai\\liveclip\\素材\\陈安逸老师素材\\写真素材\\精选17套_2026-11-23\\商务职业\\01-奶油白西装三件套.png"
+    },
+    {
+      "source": "03-垂领白衬衫.png",
+      "assetId": "TEACHER-LOOK-20261123-03",
+      "status": "approved",
+      "generationMode": "reference_image_edit",
+      "tier": "primary",
+      "outfit": "奶白垂领长袖衬衫、驼色收腰、珍珠耳坠",
+      "shot": "中景（腰部以上）",
+      "expression": "自然亲和微笑",
+      "pose": "站姿，双手自然交叠于腰前",
+      "moods": [
+        "商务职业",
+        "知性",
+        "专业",
+        "亲和",
+        "从容"
+      ],
+      "recommendedUses": [
+        "知识分享",
+        "沟通表达",
+        "职业成长"
+      ],
+      "preferredTextSide": "left_or_right",
+      "accountFit": [
+        "研究院星座号",
+        "商学院商业号"
+      ],
+      "masterPath": "masters/TEACHER-LOOK-20261123-03.png",
+      "sourceSize": [
+        1280,
+        1600
+      ],
+      "sourceSha256": "7a867eb52f366718a8561c94a2d64befa157e909cd39e0e168d2325997a9d5da",
+      "qa": {
+        "referenceReview": "approved",
+        "identityReferenceReadable": true,
+        "manualEdgeReview": "not_required",
+        "sourceFormat": "PNG",
+        "sourceExifPresent": false,
+        "reviewedAt": "2026-11-23T14:02:38+08:00",
+        "reviewedBy": "user-confirmed selection + executing agent visual review",
+        "approvalBasis": "explicit user request to add these 17 selected portraits",
+        "inspection": "Face readable; clothing, earrings and hands inspected on full-resolution review sheets."
+      },
+      "category": "商务职业",
+      "collectionId": "chen-anyi-selected-17-20261123",
+      "sourceNumber": "03",
+      "displayName": "03-垂领白衬衫",
+      "sourceOriginalPath": "C:\\Users\\Win11\\.codex\\visualizations\\2026\\11\\19\\01a1f1ad-61ca-7da2-a455-23120f1e07d2\\portrait-tryons\\精选17套_2026-11-23\\03-垂领白衬衫.png",
+      "provenance": {
+        "originKind": "user_confirmed_wardrobe_composite",
+        "selectionDirectory": "C:\\Users\\Win11\\.codex\\visualizations\\2026\\11\\19\\01a1f1ad-61ca-7da2-a455-23120f1e07d2\\portrait-tryons\\精选17套_2026-11-23",
+        "lightingVersion": "lighting-approved-v6",
+        "sourcePhotographIsUnretouchedCapture": false,
+        "identityFeatureCheck": [
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "identityCheckScope": "eyes, nose, lips, forehead and chin interior regions only",
+        "limitations": "Hair edges, ears, neck and garments are retouched; not certified pixel-identical.",
+        "auditManifest": "imports/精选17套_2026-11-23/import-manifest.json",
+        "archivedSourcePath": "D:\\ai\\liveclip\\素材\\陈安逸老师素材\\写真素材\\精选17套_2026-11-23\\商务职业\\03-垂领白衬衫.png"
+      },
+      "archivedSourcePath": "D:\\ai\\liveclip\\素材\\陈安逸老师素材\\写真素材\\精选17套_2026-11-23\\商务职业\\03-垂领白衬衫.png"
+    },
+    {
+      "source": "04-黑色金扣连衣裙.png",
+      "assetId": "TEACHER-LOOK-20261123-04",
+      "status": "approved",
+      "generationMode": "reference_image_edit",
+      "tier": "primary",
+      "outfit": "黑色金扣连衣裙、金色长项链",
+      "shot": "中景（腰部以上）",
+      "expression": "自然亲和微笑",
+      "pose": "站姿，双手自然交叠于腰前",
+      "moods": [
+        "商务职业",
+        "沉稳",
+        "权威",
+        "商业",
+        "优雅"
+      ],
+      "recommendedUses": [
+        "品牌判断",
+        "商业分析",
+        "重要观点"
+      ],
+      "preferredTextSide": "left_or_right",
+      "accountFit": [
+        "研究院星座号",
+        "商学院商业号"
+      ],
+      "masterPath": "masters/TEACHER-LOOK-20261123-04.png",
+      "sourceSize": [
+        1280,
+        1600
+      ],
+      "sourceSha256": "319fe575f21dc74d52e57ef83cd88a069bc87d48aedffa4ad158cc9ef148281f",
+      "qa": {
+        "referenceReview": "approved",
+        "identityReferenceReadable": true,
+        "manualEdgeReview": "not_required",
+        "sourceFormat": "PNG",
+        "sourceExifPresent": false,
+        "reviewedAt": "2026-11-23T14:02:38+08:00",
+        "reviewedBy": "user-confirmed selection + executing agent visual review",
+        "approvalBasis": "explicit user request to add these 17 selected portraits",
+        "inspection": "Face readable; clothing, earrings and hands inspected on full-resolution review sheets."
+      },
+      "category": "商务职业",
+      "collectionId": "chen-anyi-selected-17-20261123",
+      "sourceNumber": "04",
+      "displayName": "04-黑色金扣连衣裙",
+      "sourceOriginalPath": "C:\\Users\\Win11\\.codex\\visualizations\\2026\\11\\19\\01a1f1ad-61ca-7da2-a455-23120f1e07d2\\portrait-tryons\\精选17套_2026-11-23\\04-黑色金扣连衣裙.png",
+      "provenance": {
+        "originKind": "user_confirmed_wardrobe_composite",
+        "selectionDirectory": "C:\\Users\\Win11\\.codex\\visualizations\\2026\\11\\19\\01a1f1ad-61ca-7da2-a455-23120f1e07d2\\portrait-tryons\\精选17套_2026-11-23",
+        "lightingVersion": "lighting-approved-v6",
+        "sourcePhotographIsUnretouchedCapture": false,
+        "identityFeatureCheck": [
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "identityCheckScope": "eyes, nose, lips, forehead and chin interior regions only",
+        "limitations": "Hair edges, ears, neck and garments are retouched; not certified pixel-identical.",
+        "auditManifest": "imports/精选17套_2026-11-23/import-manifest.json",
+        "archivedSourcePath": "D:\\ai\\liveclip\\素材\\陈安逸老师素材\\写真素材\\精选17套_2026-11-23\\商务职业\\04-黑色金扣连衣裙.png"
+      },
+      "archivedSourcePath": "D:\\ai\\liveclip\\素材\\陈安逸老师素材\\写真素材\\精选17套_2026-11-23\\商务职业\\04-黑色金扣连衣裙.png"
+    },
+    {
+      "source": "05-奶油白镶边裙套装.png",
+      "assetId": "TEACHER-LOOK-20261123-05",
+      "status": "approved",
+      "generationMode": "reference_image_edit",
+      "tier": "primary",
+      "outfit": "奶油白镶边裙套装、精致纽扣",
+      "shot": "中景（腰部以上）",
+      "expression": "自然亲和微笑",
+      "pose": "站姿，双手自然交叠于腰前",
+      "moods": [
+        "商务职业",
+        "专业",
+        "精致",
+        "亲和",
+        "自信"
+      ],
+      "recommendedUses": [
+        "个人品牌",
+        "职业成长",
+        "知识分享"
+      ],
+      "preferredTextSide": "left_or_right",
+      "accountFit": [
+        "研究院星座号",
+        "商学院商业号"
+      ],
+      "masterPath": "masters/TEACHER-LOOK-20261123-05.png",
+      "sourceSize": [
+        1280,
+        1600
+      ],
+      "sourceSha256": "9e1f0cb74f337d016c7511809d653a08bb996a200991ff6ec85d84a77074898c",
+      "qa": {
+        "referenceReview": "approved",
+        "identityReferenceReadable": true,
+        "manualEdgeReview": "not_required",
+        "sourceFormat": "PNG",
+        "sourceExifPresent": false,
+        "reviewedAt": "2026-11-23T14:02:38+08:00",
+        "reviewedBy": "user-confirmed selection + executing agent visual review",
+        "approvalBasis": "explicit user request to add these 17 selected portraits",
+        "inspection": "Face readable; clothing, earrings and hands inspected on full-resolution review sheets."
+      },
+      "category": "商务职业",
+      "collectionId": "chen-anyi-selected-17-20261123",
+      "sourceNumber": "05",
+      "displayName": "05-奶油白镶边裙套装",
+      "sourceOriginalPath": "C:\\Users\\Win11\\.codex\\visualizations\\2026\\11\\19\\01a1f1ad-61ca-7da2-a455-23120f1e07d2\\portrait-tryons\\精选17套_2026-11-23\\05-奶油白镶边裙套装.png",
+      "provenance": {
+        "originKind": "user_confirmed_wardrobe_composite",
+        "selectionDirectory": "C:\\Users\\Win11\\.codex\\visualizations\\2026\\11\\19\\01a1f1ad-61ca-7da2-a455-23120f1e07d2\\portrait-tryons\\精选17套_2026-11-23",
+        "lightingVersion": "lighting-approved-v6",
+        "sourcePhotographIsUnretouchedCapture": false,
+        "identityFeatureCheck": [
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "identityCheckScope": "eyes, nose, lips, forehead and chin interior regions only",
+        "limitations": "Hair edges, ears, neck and garments are retouched; not certified pixel-identical.",
+        "auditManifest": "imports/精选17套_2026-11-23/import-manifest.json",
+        "archivedSourcePath": "D:\\ai\\liveclip\\素材\\陈安逸老师素材\\写真素材\\精选17套_2026-11-23\\商务职业\\05-奶油白镶边裙套装.png"
+      },
+      "archivedSourcePath": "D:\\ai\\liveclip\\素材\\陈安逸老师素材\\写真素材\\精选17套_2026-11-23\\商务职业\\05-奶油白镶边裙套装.png"
+    },
+    {
+      "source": "06-米白方领连衣裙.png",
+      "assetId": "TEACHER-LOOK-20261123-06",
+      "status": "approved",
+      "generationMode": "reference_image_edit",
+      "tier": "primary",
+      "outfit": "米白方领长袖连衣裙、叶形胸针",
+      "shot": "中景（腰部以上）",
+      "expression": "自然亲和微笑",
+      "pose": "站姿，双手自然交叠于腰前",
+      "moods": [
+        "温柔亲和",
+        "温柔",
+        "亲和",
+        "疗愈",
+        "从容"
+      ],
+      "recommendedUses": [
+        "关系沟通",
+        "女性成长",
+        "温和建议"
+      ],
+      "preferredTextSide": "left_or_right",
+      "accountFit": [
+        "研究院星座号",
+        "商学院商业号"
+      ],
+      "masterPath": "masters/TEACHER-LOOK-20261123-06.png",
+      "sourceSize": [
+        1280,
+        1600
+      ],
+      "sourceSha256": "943d502992ee17f0b7acbe9c746388ae5a9bbd101e3f5a291f5d755042083c5b",
+      "qa": {
+        "referenceReview": "approved",
+        "identityReferenceReadable": true,
+        "manualEdgeReview": "not_required",
+        "sourceFormat": "PNG",
+        "sourceExifPresent": false,
+        "reviewedAt": "2026-11-23T14:02:38+08:00",
+        "reviewedBy": "user-confirmed selection + executing agent visual review",
+        "approvalBasis": "explicit user request to add these 17 selected portraits",
+        "inspection": "Face readable; clothing, earrings and hands inspected on full-resolution review sheets."
+      },
+      "category": "温柔亲和",
+      "collectionId": "chen-anyi-selected-17-20261123",
+      "sourceNumber": "06",
+      "displayName": "06-米白方领连衣裙",
+      "sourceOriginalPath": "C:\\Users\\Win11\\.codex\\visualizations\\2026\\11\\19\\01a1f1ad-61ca-7da2-a455-23120f1e07d2\\portrait-tryons\\精选17套_2026-11-23\\06-米白方领连衣裙.png",
+      "provenance": {
+        "originKind": "user_confirmed_wardrobe_composite",
+        "selectionDirectory": "C:\\Users\\Win11\\.codex\\visualizations\\2026\\11\\19\\01a1f1ad-61ca-7da2-a455-23120f1e07d2\\portrait-tryons\\精选17套_2026-11-23",
+        "lightingVersion": "lighting-approved-v6",
+        "sourcePhotographIsUnretouchedCapture": false,
+        "identityFeatureCheck": [
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "identityCheckScope": "eyes, nose, lips, forehead and chin interior regions only",
+        "limitations": "Hair edges, ears, neck and garments are retouched; not certified pixel-identical.",
+        "auditManifest": "imports/精选17套_2026-11-23/import-manifest.json",
+        "archivedSourcePath": "D:\\ai\\liveclip\\素材\\陈安逸老师素材\\写真素材\\精选17套_2026-11-23\\温柔亲和\\06-米白方领连衣裙.png"
+      },
+      "archivedSourcePath": "D:\\ai\\liveclip\\素材\\陈安逸老师素材\\写真素材\\精选17套_2026-11-23\\温柔亲和\\06-米白方领连衣裙.png"
+    },
+    {
+      "source": "07-黑色花饰套装.png",
+      "assetId": "TEACHER-LOOK-20261123-07",
+      "status": "approved",
+      "generationMode": "reference_image_edit",
+      "tier": "primary",
+      "outfit": "黑色花饰套装、翻领圆扣",
+      "shot": "中景（腰部以上）",
+      "expression": "自然亲和微笑",
+      "pose": "站姿，双手自然交叠于腰前",
+      "moods": [
+        "商务职业",
+        "沉稳",
+        "专业",
+        "精致",
+        "理性"
+      ],
+      "recommendedUses": [
+        "商业分析",
+        "职场沟通",
+        "趋势判断"
+      ],
+      "preferredTextSide": "left_or_right",
+      "accountFit": [
+        "研究院星座号",
+        "商学院商业号"
+      ],
+      "masterPath": "masters/TEACHER-LOOK-20261123-07.png",
+      "sourceSize": [
+        1280,
+        1600
+      ],
+      "sourceSha256": "4cc2ff96b4606d7f02551b7e0e04819f62c1cb06289323ac50ce16bb09de2c54",
+      "qa": {
+        "referenceReview": "approved",
+        "identityReferenceReadable": true,
+        "manualEdgeReview": "not_required",
+        "sourceFormat": "PNG",
+        "sourceExifPresent": false,
+        "reviewedAt": "2026-11-23T14:02:38+08:00",
+        "reviewedBy": "user-confirmed selection + executing agent visual review",
+        "approvalBasis": "explicit user request to add these 17 selected portraits",
+        "inspection": "Face readable; clothing, earrings and hands inspected on full-resolution review sheets."
+      },
+      "category": "商务职业",
+      "collectionId": "chen-anyi-selected-17-20261123",
+      "sourceNumber": "07",
+      "displayName": "07-黑色花饰套装",
+      "sourceOriginalPath": "C:\\Users\\Win11\\.codex\\visualizations\\2026\\11\\19\\01a1f1ad-61ca-7da2-a455-23120f1e07d2\\portrait-tryons\\精选17套_2026-11-23\\07-黑色花饰套装.png",
+      "provenance": {
+        "originKind": "user_confirmed_wardrobe_composite",
+        "selectionDirectory": "C:\\Users\\Win11\\.codex\\visualizations\\2026\\11\\19\\01a1f1ad-61ca-7da2-a455-23120f1e07d2\\portrait-tryons\\精选17套_2026-11-23",
+        "lightingVersion": "lighting-approved-v6",
+        "sourcePhotographIsUnretouchedCapture": false,
+        "identityFeatureCheck": [
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "identityCheckScope": "eyes, nose, lips, forehead and chin interior regions only",
+        "limitations": "Hair edges, ears, neck and garments are retouched; not certified pixel-identical.",
+        "auditManifest": "imports/精选17套_2026-11-23/import-manifest.json",
+        "archivedSourcePath": "D:\\ai\\liveclip\\素材\\陈安逸老师素材\\写真素材\\精选17套_2026-11-23\\商务职业\\07-黑色花饰套装.png"
+      },
+      "archivedSourcePath": "D:\\ai\\liveclip\\素材\\陈安逸老师素材\\写真素材\\精选17套_2026-11-23\\商务职业\\07-黑色花饰套装.png"
+    },
+    {
+      "source": "11-黑色高领蓝宝石项链.png",
+      "assetId": "TEACHER-LOOK-20261123-11",
+      "status": "approved",
+      "generationMode": "reference_image_edit",
+      "tier": "primary",
+      "outfit": "黑色高领上衣、蓝宝石项链及同色耳坠",
+      "shot": "中景（腰部以上）",
+      "expression": "自然亲和微笑",
+      "pose": "站姿，双手自然交叠于腰前",
+      "moods": [
+        "优雅正式",
+        "优雅",
+        "沉稳",
+        "精致",
+        "正式"
+      ],
+      "recommendedUses": [
+        "品牌形象",
+        "价值表达",
+        "专题访谈"
+      ],
+      "preferredTextSide": "left_or_right",
+      "accountFit": [
+        "研究院星座号",
+        "商学院商业号"
+      ],
+      "masterPath": "masters/TEACHER-LOOK-20261123-11.png",
+      "sourceSize": [
+        1280,
+        1600
+      ],
+      "sourceSha256": "e49eda7014a1f3de834d67bd57f415ff350a6a5de418ba203211dec70dc0e506",
+      "qa": {
+        "referenceReview": "approved",
+        "identityReferenceReadable": true,
+        "manualEdgeReview": "not_required",
+        "sourceFormat": "PNG",
+        "sourceExifPresent": false,
+        "reviewedAt": "2026-11-23T14:02:38+08:00",
+        "reviewedBy": "user-confirmed selection + executing agent visual review",
+        "approvalBasis": "explicit user request to add these 17 selected portraits",
+        "inspection": "Face readable; clothing, earrings and hands inspected on full-resolution review sheets."
+      },
+      "category": "优雅正式",
+      "collectionId": "chen-anyi-selected-17-20261123",
+      "sourceNumber": "11",
+      "displayName": "11-黑色高领蓝宝石项链",
+      "sourceOriginalPath": "C:\\Users\\Win11\\.codex\\visualizations\\2026\\11\\19\\01a1f1ad-61ca-7da2-a455-23120f1e07d2\\portrait-tryons\\精选17套_2026-11-23\\11-黑色高领蓝宝石项链.png",
+      "provenance": {
+        "originKind": "user_confirmed_wardrobe_composite",
+        "selectionDirectory": "C:\\Users\\Win11\\.codex\\visualizations\\2026\\11\\19\\01a1f1ad-61ca-7da2-a455-23120f1e07d2\\portrait-tryons\\精选17套_2026-11-23",
+        "lightingVersion": "lighting-approved-v6",
+        "sourcePhotographIsUnretouchedCapture": false,
+        "identityFeatureCheck": [
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "identityCheckScope": "eyes, nose, lips, forehead and chin interior regions only",
+        "limitations": "Hair edges, ears, neck and garments are retouched; not certified pixel-identical.",
+        "auditManifest": "imports/精选17套_2026-11-23/import-manifest.json",
+        "archivedSourcePath": "D:\\ai\\liveclip\\素材\\陈安逸老师素材\\写真素材\\精选17套_2026-11-23\\优雅正式\\11-黑色高领蓝宝石项链.png"
+      },
+      "archivedSourcePath": "D:\\ai\\liveclip\\素材\\陈安逸老师素材\\写真素材\\精选17套_2026-11-23\\优雅正式\\11-黑色高领蓝宝石项链.png"
+    },
+    {
+      "source": "12-藏蓝星月礼服.png",
+      "assetId": "TEACHER-LOOK-20261123-12",
+      "status": "approved",
+      "generationMode": "reference_image_edit",
+      "tier": "primary",
+      "outfit": "藏蓝星月挂脖礼服、金色星饰与披纱",
+      "shot": "中景（腰部以上）",
+      "expression": "自然亲和微笑",
+      "pose": "站姿，双手自然交叠于腰前",
+      "moods": [
+        "星月主题",
+        "星月",
+        "精致",
+        "仪式感",
+        "专题"
+      ],
+      "recommendedUses": [
+        "星象主题",
+        "年度主题",
+        "专题形象"
+      ],
+      "preferredTextSide": "left_or_right",
+      "accountFit": [
+        "研究院星座号",
+        "商学院商业号"
+      ],
+      "masterPath": "masters/TEACHER-LOOK-20261123-12.png",
+      "sourceSize": [
+        1280,
+        1600
+      ],
+      "sourceSha256": "b9dd658f8e3e42795cb5ad52176ba3b5cc7f1f978bda4d15e11ed6de86330a59",
+      "qa": {
+        "referenceReview": "approved",
+        "identityReferenceReadable": true,
+        "manualEdgeReview": "not_required",
+        "sourceFormat": "PNG",
+        "sourceExifPresent": false,
+        "reviewedAt": "2026-11-23T14:02:38+08:00",
+        "reviewedBy": "user-confirmed selection + executing agent visual review",
+        "approvalBasis": "explicit user request to add these 17 selected portraits",
+        "inspection": "Face readable; clothing, earrings and hands inspected on full-resolution review sheets."
+      },
+      "category": "星月主题",
+      "collectionId": "chen-anyi-selected-17-20261123",
+      "sourceNumber": "12",
+      "displayName": "12-藏蓝星月礼服",
+      "sourceOriginalPath": "C:\\Users\\Win11\\.codex\\visualizations\\2026\\11\\19\\01a1f1ad-61ca-7da2-a455-23120f1e07d2\\portrait-tryons\\精选17套_2026-11-23\\12-藏蓝星月礼服.png",
+      "provenance": {
+        "originKind": "user_confirmed_wardrobe_composite",
+        "selectionDirectory": "C:\\Users\\Win11\\.codex\\visualizations\\2026\\11\\19\\01a1f1ad-61ca-7da2-a455-23120f1e07d2\\portrait-tryons\\精选17套_2026-11-23",
+        "lightingVersion": "lighting-approved-v6",
+        "sourcePhotographIsUnretouchedCapture": false,
+        "identityFeatureCheck": [
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "identityCheckScope": "eyes, nose, lips, forehead and chin interior regions only",
+        "limitations": "Hair edges, ears, neck and garments are retouched; not certified pixel-identical.",
+        "auditManifest": "imports/精选17套_2026-11-23/import-manifest.json",
+        "archivedSourcePath": "D:\\ai\\liveclip\\素材\\陈安逸老师素材\\写真素材\\精选17套_2026-11-23\\星月主题\\12-藏蓝星月礼服.png"
+      },
+      "archivedSourcePath": "D:\\ai\\liveclip\\素材\\陈安逸老师素材\\写真素材\\精选17套_2026-11-23\\星月主题\\12-藏蓝星月礼服.png"
+    },
+    {
+      "source": "13-浅粉金绣礼服.png",
+      "assetId": "TEACHER-LOOK-20261123-13",
+      "status": "approved",
+      "generationMode": "reference_image_edit",
+      "tier": "primary",
+      "outfit": "浅粉金绣礼服、珠饰刺绣、珍珠项链",
+      "shot": "中景（腰部以上）",
+      "expression": "自然亲和微笑",
+      "pose": "站姿，双手自然交叠于腰前",
+      "moods": [
+        "优雅正式",
+        "优雅",
+        "柔和",
+        "仪式感",
+        "精致"
+      ],
+      "recommendedUses": [
+        "品牌形象",
+        "庆典主题",
+        "女性成长"
+      ],
+      "preferredTextSide": "left_or_right",
+      "accountFit": [
+        "研究院星座号",
+        "商学院商业号"
+      ],
+      "masterPath": "masters/TEACHER-LOOK-20261123-13.png",
+      "sourceSize": [
+        1280,
+        1600
+      ],
+      "sourceSha256": "05e4e908aaadff656bbabdf64067964e01d3995af7c0b2b44479f1d2dc7ffdc4",
+      "qa": {
+        "referenceReview": "approved",
+        "identityReferenceReadable": true,
+        "manualEdgeReview": "not_required",
+        "sourceFormat": "PNG",
+        "sourceExifPresent": false,
+        "reviewedAt": "2026-11-23T14:02:38+08:00",
+        "reviewedBy": "user-confirmed selection + executing agent visual review",
+        "approvalBasis": "explicit user request to add these 17 selected portraits",
+        "inspection": "Face readable; clothing, earrings and hands inspected on full-resolution review sheets."
+      },
+      "category": "优雅正式",
+      "collectionId": "chen-anyi-selected-17-20261123",
+      "sourceNumber": "13",
+      "displayName": "13-浅粉金绣礼服",
+      "sourceOriginalPath": "C:\\Users\\Win11\\.codex\\visualizations\\2026\\11\\19\\01a1f1ad-61ca-7da2-a455-23120f1e07d2\\portrait-tryons\\精选17套_2026-11-23\\13-浅粉金绣礼服.png",
+      "provenance": {
+        "originKind": "user_confirmed_wardrobe_composite",
+        "selectionDirectory": "C:\\Users\\Win11\\.codex\\visualizations\\2026\\11\\19\\01a1f1ad-61ca-7da2-a455-23120f1e07d2\\portrait-tryons\\精选17套_2026-11-23",
+        "lightingVersion": "lighting-approved-v6",
+        "sourcePhotographIsUnretouchedCapture": false,
+        "identityFeatureCheck": [
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "identityCheckScope": "eyes, nose, lips, forehead and chin interior regions only",
+        "limitations": "Hair edges, ears, neck and garments are retouched; not certified pixel-identical.",
+        "auditManifest": "imports/精选17套_2026-11-23/import-manifest.json",
+        "archivedSourcePath": "D:\\ai\\liveclip\\素材\\陈安逸老师素材\\写真素材\\精选17套_2026-11-23\\优雅正式\\13-浅粉金绣礼服.png"
+      },
+      "archivedSourcePath": "D:\\ai\\liveclip\\素材\\陈安逸老师素材\\写真素材\\精选17套_2026-11-23\\优雅正式\\13-浅粉金绣礼服.png"
+    },
+    {
+      "source": "14-奶白缎面珍珠礼服.png",
+      "assetId": "TEACHER-LOOK-20261123-14",
+      "status": "approved",
+      "generationMode": "reference_image_edit",
+      "tier": "primary",
+      "outfit": "奶白缎面收腰礼服、长珍珠项链",
+      "shot": "中景（腰部以上）",
+      "expression": "自然亲和微笑",
+      "pose": "站姿，双手自然交叠于腰前",
+      "moods": [
+        "优雅正式",
+        "优雅",
+        "知性",
+        "从容",
+        "正式"
+      ],
+      "recommendedUses": [
+        "品牌形象",
+        "女性成长",
+        "价值表达"
+      ],
+      "preferredTextSide": "left_or_right",
+      "accountFit": [
+        "研究院星座号",
+        "商学院商业号"
+      ],
+      "masterPath": "masters/TEACHER-LOOK-20261123-14.png",
+      "sourceSize": [
+        1280,
+        1600
+      ],
+      "sourceSha256": "788c8a0f115422eec502afaabdcb0ff9ef53b1adae91f6a9bf0cc40cd88dd9f6",
+      "qa": {
+        "referenceReview": "approved",
+        "identityReferenceReadable": true,
+        "manualEdgeReview": "not_required",
+        "sourceFormat": "PNG",
+        "sourceExifPresent": false,
+        "reviewedAt": "2026-11-23T14:02:38+08:00",
+        "reviewedBy": "user-confirmed selection + executing agent visual review",
+        "approvalBasis": "explicit user request to add these 17 selected portraits",
+        "inspection": "Face readable; clothing, earrings and hands inspected on full-resolution review sheets."
+      },
+      "category": "优雅正式",
+      "collectionId": "chen-anyi-selected-17-20261123",
+      "sourceNumber": "14",
+      "displayName": "14-奶白缎面珍珠礼服",
+      "sourceOriginalPath": "C:\\Users\\Win11\\.codex\\visualizations\\2026\\11\\19\\01a1f1ad-61ca-7da2-a455-23120f1e07d2\\portrait-tryons\\精选17套_2026-11-23\\14-奶白缎面珍珠礼服.png",
+      "provenance": {
+        "originKind": "user_confirmed_wardrobe_composite",
+        "selectionDirectory": "C:\\Users\\Win11\\.codex\\visualizations\\2026\\11\\19\\01a1f1ad-61ca-7da2-a455-23120f1e07d2\\portrait-tryons\\精选17套_2026-11-23",
+        "lightingVersion": "lighting-approved-v6",
+        "sourcePhotographIsUnretouchedCapture": false,
+        "identityFeatureCheck": [
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "identityCheckScope": "eyes, nose, lips, forehead and chin interior regions only",
+        "limitations": "Hair edges, ears, neck and garments are retouched; not certified pixel-identical.",
+        "auditManifest": "imports/精选17套_2026-11-23/import-manifest.json",
+        "archivedSourcePath": "D:\\ai\\liveclip\\素材\\陈安逸老师素材\\写真素材\\精选17套_2026-11-23\\优雅正式\\14-奶白缎面珍珠礼服.png"
+      },
+      "archivedSourcePath": "D:\\ai\\liveclip\\素材\\陈安逸老师素材\\写真素材\\精选17套_2026-11-23\\优雅正式\\14-奶白缎面珍珠礼服.png"
+    },
+    {
+      "source": "15-单肩印花裙.png",
+      "assetId": "TEACHER-LOOK-20261123-15",
+      "status": "approved",
+      "generationMode": "reference_image_edit",
+      "tier": "primary",
+      "outfit": "单肩印花褶皱裙、金色圈形耳饰",
+      "shot": "中景（腰部以上）",
+      "expression": "自然亲和微笑",
+      "pose": "站姿，双手自然交叠于腰前",
+      "moods": [
+        "优雅正式",
+        "时尚",
+        "自然",
+        "自信",
+        "优雅"
+      ],
+      "recommendedUses": [
+        "个人表达",
+        "女性成长",
+        "生活方式"
+      ],
+      "preferredTextSide": "left_or_right",
+      "accountFit": [
+        "研究院星座号",
+        "商学院商业号"
+      ],
+      "masterPath": "masters/TEACHER-LOOK-20261123-15.png",
+      "sourceSize": [
+        1280,
+        1600
+      ],
+      "sourceSha256": "4fdccb469bf77da87f72c398dfebb8cf65ddcb810b75c037a5395d4db8b3f8e0",
+      "qa": {
+        "referenceReview": "approved",
+        "identityReferenceReadable": true,
+        "manualEdgeReview": "not_required",
+        "sourceFormat": "PNG",
+        "sourceExifPresent": false,
+        "reviewedAt": "2026-11-23T14:02:38+08:00",
+        "reviewedBy": "user-confirmed selection + executing agent visual review",
+        "approvalBasis": "explicit user request to add these 17 selected portraits",
+        "inspection": "Face readable; clothing, earrings and hands inspected on full-resolution review sheets."
+      },
+      "category": "优雅正式",
+      "collectionId": "chen-anyi-selected-17-20261123",
+      "sourceNumber": "15",
+      "displayName": "15-单肩印花裙",
+      "sourceOriginalPath": "C:\\Users\\Win11\\.codex\\visualizations\\2026\\11\\19\\01a1f1ad-61ca-7da2-a455-23120f1e07d2\\portrait-tryons\\精选17套_2026-11-23\\15-单肩印花裙.png",
+      "provenance": {
+        "originKind": "user_confirmed_wardrobe_composite",
+        "selectionDirectory": "C:\\Users\\Win11\\.codex\\visualizations\\2026\\11\\19\\01a1f1ad-61ca-7da2-a455-23120f1e07d2\\portrait-tryons\\精选17套_2026-11-23",
+        "lightingVersion": "lighting-approved-v6",
+        "sourcePhotographIsUnretouchedCapture": false,
+        "identityFeatureCheck": [
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "identityCheckScope": "eyes, nose, lips, forehead and chin interior regions only",
+        "limitations": "Hair edges, ears, neck and garments are retouched; not certified pixel-identical.",
+        "auditManifest": "imports/精选17套_2026-11-23/import-manifest.json",
+        "archivedSourcePath": "D:\\ai\\liveclip\\素材\\陈安逸老师素材\\写真素材\\精选17套_2026-11-23\\优雅正式\\15-单肩印花裙.png"
+      },
+      "archivedSourcePath": "D:\\ai\\liveclip\\素材\\陈安逸老师素材\\写真素材\\精选17套_2026-11-23\\优雅正式\\15-单肩印花裙.png"
+    },
+    {
+      "source": "17-奶油白挂脖缎面裙.png",
+      "assetId": "TEACHER-LOOK-20261123-17",
+      "status": "approved",
+      "generationMode": "reference_image_edit",
+      "tier": "primary",
+      "outfit": "奶油白挂脖缎面裙、腰间蝴蝶结",
+      "shot": "中景（腰部以上）",
+      "expression": "自然亲和微笑",
+      "pose": "站姿，双手自然交叠于腰前",
+      "moods": [
+        "优雅正式",
+        "优雅",
+        "柔和",
+        "精致",
+        "仪式感"
+      ],
+      "recommendedUses": [
+        "品牌形象",
+        "关系主题",
+        "女性成长"
+      ],
+      "preferredTextSide": "left_or_right",
+      "accountFit": [
+        "研究院星座号",
+        "商学院商业号"
+      ],
+      "masterPath": "masters/TEACHER-LOOK-20261123-17.png",
+      "sourceSize": [
+        1280,
+        1600
+      ],
+      "sourceSha256": "b9750bb89a3186973e248b77d726af4270684ff1e9e3f836b24cdcc0cc48b6d8",
+      "qa": {
+        "referenceReview": "approved",
+        "identityReferenceReadable": true,
+        "manualEdgeReview": "not_required",
+        "sourceFormat": "PNG",
+        "sourceExifPresent": false,
+        "reviewedAt": "2026-11-23T14:02:38+08:00",
+        "reviewedBy": "user-confirmed selection + executing agent visual review",
+        "approvalBasis": "explicit user request to add these 17 selected portraits",
+        "inspection": "Face readable; clothing, earrings and hands inspected on full-resolution review sheets."
+      },
+      "category": "优雅正式",
+      "collectionId": "chen-anyi-selected-17-20261123",
+      "sourceNumber": "17",
+      "displayName": "17-奶油白挂脖缎面裙",
+      "sourceOriginalPath": "C:\\Users\\Win11\\.codex\\visualizations\\2026\\11\\19\\01a1f1ad-61ca-7da2-a455-23120f1e07d2\\portrait-tryons\\精选17套_2026-11-23\\17-奶油白挂脖缎面裙.png",
+      "provenance": {
+        "originKind": "user_confirmed_wardrobe_composite",
+        "selectionDirectory": "C:\\Users\\Win11\\.codex\\visualizations\\2026\\11\\19\\01a1f1ad-61ca-7da2-a455-23120f1e07d2\\portrait-tryons\\精选17套_2026-11-23",
+        "lightingVersion": "lighting-approved-v6",
+        "sourcePhotographIsUnretouchedCapture": false,
+        "identityFeatureCheck": [
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "identityCheckScope": "eyes, nose, lips, forehead and chin interior regions only",
+        "limitations": "Hair edges, ears, neck and garments are retouched; not certified pixel-identical.",
+        "auditManifest": "imports/精选17套_2026-11-23/import-manifest.json",
+        "archivedSourcePath": "D:\\ai\\liveclip\\素材\\陈安逸老师素材\\写真素材\\精选17套_2026-11-23\\优雅正式\\17-奶油白挂脖缎面裙.png"
+      },
+      "archivedSourcePath": "D:\\ai\\liveclip\\素材\\陈安逸老师素材\\写真素材\\精选17套_2026-11-23\\优雅正式\\17-奶油白挂脖缎面裙.png"
+    },
+    {
+      "source": "18-冰蓝不对称领衬衫.png",
+      "assetId": "TEACHER-LOOK-20261123-18",
+      "status": "approved",
+      "generationMode": "reference_image_edit",
+      "tier": "primary",
+      "outfit": "冰蓝缎面不对称领衬衫、深色收腰",
+      "shot": "中景（腰部以上）",
+      "expression": "自然亲和微笑",
+      "pose": "站姿，双手自然交叠于腰前",
+      "moods": [
+        "商务职业",
+        "专业",
+        "清爽",
+        "理性",
+        "知性"
+      ],
+      "recommendedUses": [
+        "知识分享",
+        "商业分析",
+        "职场沟通"
+      ],
+      "preferredTextSide": "left_or_right",
+      "accountFit": [
+        "研究院星座号",
+        "商学院商业号"
+      ],
+      "masterPath": "masters/TEACHER-LOOK-20261123-18.png",
+      "sourceSize": [
+        1280,
+        1600
+      ],
+      "sourceSha256": "aa7e18bbc1b74a588d4ba7aeebb204a2afe77c6d78f3a31d1deb01e7ea190a24",
+      "qa": {
+        "referenceReview": "approved",
+        "identityReferenceReadable": true,
+        "manualEdgeReview": "not_required",
+        "sourceFormat": "PNG",
+        "sourceExifPresent": false,
+        "reviewedAt": "2026-11-23T14:02:38+08:00",
+        "reviewedBy": "user-confirmed selection + executing agent visual review",
+        "approvalBasis": "explicit user request to add these 17 selected portraits",
+        "inspection": "Face readable; clothing, earrings and hands inspected on full-resolution review sheets."
+      },
+      "category": "商务职业",
+      "collectionId": "chen-anyi-selected-17-20261123",
+      "sourceNumber": "18",
+      "displayName": "18-冰蓝不对称领衬衫",
+      "sourceOriginalPath": "C:\\Users\\Win11\\.codex\\visualizations\\2026\\11\\19\\01a1f1ad-61ca-7da2-a455-23120f1e07d2\\portrait-tryons\\精选17套_2026-11-23\\18-冰蓝不对称领衬衫.png",
+      "provenance": {
+        "originKind": "user_confirmed_wardrobe_composite",
+        "selectionDirectory": "C:\\Users\\Win11\\.codex\\visualizations\\2026\\11\\19\\01a1f1ad-61ca-7da2-a455-23120f1e07d2\\portrait-tryons\\精选17套_2026-11-23",
+        "lightingVersion": "lighting-approved-v6",
+        "sourcePhotographIsUnretouchedCapture": false,
+        "identityFeatureCheck": [
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "identityCheckScope": "eyes, nose, lips, forehead and chin interior regions only",
+        "limitations": "Hair edges, ears, neck and garments are retouched; not certified pixel-identical.",
+        "auditManifest": "imports/精选17套_2026-11-23/import-manifest.json",
+        "archivedSourcePath": "D:\\ai\\liveclip\\素材\\陈安逸老师素材\\写真素材\\精选17套_2026-11-23\\商务职业\\18-冰蓝不对称领衬衫.png"
+      },
+      "archivedSourcePath": "D:\\ai\\liveclip\\素材\\陈安逸老师素材\\写真素材\\精选17套_2026-11-23\\商务职业\\18-冰蓝不对称领衬衫.png"
+    },
+    {
+      "source": "19-紫灰西装流苏裙.png",
+      "assetId": "TEACHER-LOOK-20261123-19",
+      "status": "approved",
+      "generationMode": "reference_image_edit",
+      "tier": "primary",
+      "outfit": "紫灰西装、同色内搭与流苏裙",
+      "shot": "中景（腰部以上）",
+      "expression": "自然亲和微笑",
+      "pose": "站姿，双手自然交叠于腰前",
+      "moods": [
+        "商务职业",
+        "专业",
+        "自信",
+        "沉稳",
+        "现代"
+      ],
+      "recommendedUses": [
+        "职业成长",
+        "商业分析",
+        "个人品牌"
+      ],
+      "preferredTextSide": "left_or_right",
+      "accountFit": [
+        "研究院星座号",
+        "商学院商业号"
+      ],
+      "masterPath": "masters/TEACHER-LOOK-20261123-19.png",
+      "sourceSize": [
+        1280,
+        1600
+      ],
+      "sourceSha256": "aa5d52ff65f2487bb14f8dd0f1b28b20361b655f4eaed26156090fdf8808f676",
+      "qa": {
+        "referenceReview": "approved",
+        "identityReferenceReadable": true,
+        "manualEdgeReview": "not_required",
+        "sourceFormat": "PNG",
+        "sourceExifPresent": false,
+        "reviewedAt": "2026-11-23T14:02:38+08:00",
+        "reviewedBy": "user-confirmed selection + executing agent visual review",
+        "approvalBasis": "explicit user request to add these 17 selected portraits",
+        "inspection": "Face readable; clothing, earrings and hands inspected on full-resolution review sheets."
+      },
+      "category": "商务职业",
+      "collectionId": "chen-anyi-selected-17-20261123",
+      "sourceNumber": "19",
+      "displayName": "19-紫灰西装流苏裙",
+      "sourceOriginalPath": "C:\\Users\\Win11\\.codex\\visualizations\\2026\\11\\19\\01a1f1ad-61ca-7da2-a455-23120f1e07d2\\portrait-tryons\\精选17套_2026-11-23\\19-紫灰西装流苏裙.png",
+      "provenance": {
+        "originKind": "user_confirmed_wardrobe_composite",
+        "selectionDirectory": "C:\\Users\\Win11\\.codex\\visualizations\\2026\\11\\19\\01a1f1ad-61ca-7da2-a455-23120f1e07d2\\portrait-tryons\\精选17套_2026-11-23",
+        "lightingVersion": "lighting-approved-v6",
+        "sourcePhotographIsUnretouchedCapture": false,
+        "identityFeatureCheck": [
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "identityCheckScope": "eyes, nose, lips, forehead and chin interior regions only",
+        "limitations": "Hair edges, ears, neck and garments are retouched; not certified pixel-identical.",
+        "auditManifest": "imports/精选17套_2026-11-23/import-manifest.json",
+        "archivedSourcePath": "D:\\ai\\liveclip\\素材\\陈安逸老师素材\\写真素材\\精选17套_2026-11-23\\商务职业\\19-紫灰西装流苏裙.png"
+      },
+      "archivedSourcePath": "D:\\ai\\liveclip\\素材\\陈安逸老师素材\\写真素材\\精选17套_2026-11-23\\商务职业\\19-紫灰西装流苏裙.png"
+    },
+    {
+      "source": "21-浅色紫花蕾丝裙.png",
+      "assetId": "TEACHER-LOOK-20261123-21",
+      "status": "approved",
+      "generationMode": "reference_image_edit",
+      "tier": "primary",
+      "outfit": "浅色紫花蕾丝裙及蕾丝外搭、细项链",
+      "shot": "中景（腰部以上）",
+      "expression": "自然亲和微笑",
+      "pose": "站姿，双手自然交叠于腰前",
+      "moods": [
+        "温柔亲和",
+        "温柔",
+        "亲和",
+        "疗愈",
+        "自然"
+      ],
+      "recommendedUses": [
+        "感情关系",
+        "女性成长",
+        "温和建议"
+      ],
+      "preferredTextSide": "left_or_right",
+      "accountFit": [
+        "研究院星座号",
+        "商学院商业号"
+      ],
+      "masterPath": "masters/TEACHER-LOOK-20261123-21.png",
+      "sourceSize": [
+        1280,
+        1600
+      ],
+      "sourceSha256": "831cd84314aaf3fcc37ee8b8971b4e9c0c0f37f966834af5f242201379bcd546",
+      "qa": {
+        "referenceReview": "approved",
+        "identityReferenceReadable": true,
+        "manualEdgeReview": "not_required",
+        "sourceFormat": "PNG",
+        "sourceExifPresent": false,
+        "reviewedAt": "2026-11-23T14:02:38+08:00",
+        "reviewedBy": "user-confirmed selection + executing agent visual review",
+        "approvalBasis": "explicit user request to add these 17 selected portraits",
+        "inspection": "Face readable; clothing, earrings and hands inspected on full-resolution review sheets."
+      },
+      "category": "温柔亲和",
+      "collectionId": "chen-anyi-selected-17-20261123",
+      "sourceNumber": "21",
+      "displayName": "21-浅色紫花蕾丝裙",
+      "sourceOriginalPath": "C:\\Users\\Win11\\.codex\\visualizations\\2026\\11\\19\\01a1f1ad-61ca-7da2-a455-23120f1e07d2\\portrait-tryons\\精选17套_2026-11-23\\21-浅色紫花蕾丝裙.png",
+      "provenance": {
+        "originKind": "user_confirmed_wardrobe_composite",
+        "selectionDirectory": "C:\\Users\\Win11\\.codex\\visualizations\\2026\\11\\19\\01a1f1ad-61ca-7da2-a455-23120f1e07d2\\portrait-tryons\\精选17套_2026-11-23",
+        "lightingVersion": "lighting-approved-v6",
+        "sourcePhotographIsUnretouchedCapture": false,
+        "identityFeatureCheck": [
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "identityCheckScope": "eyes, nose, lips, forehead and chin interior regions only",
+        "limitations": "Hair edges, ears, neck and garments are retouched; not certified pixel-identical.",
+        "auditManifest": "imports/精选17套_2026-11-23/import-manifest.json",
+        "archivedSourcePath": "D:\\ai\\liveclip\\素材\\陈安逸老师素材\\写真素材\\精选17套_2026-11-23\\温柔亲和\\21-浅色紫花蕾丝裙.png"
+      },
+      "archivedSourcePath": "D:\\ai\\liveclip\\素材\\陈安逸老师素材\\写真素材\\精选17套_2026-11-23\\温柔亲和\\21-浅色紫花蕾丝裙.png"
+    },
+    {
+      "source": "24-浅紫无袖套装.png",
+      "assetId": "TEACHER-LOOK-20261123-24",
+      "status": "approved",
+      "generationMode": "reference_image_edit",
+      "tier": "primary",
+      "outfit": "浅紫无袖高领套装、同色收腰",
+      "shot": "中景（腰部以上）",
+      "expression": "自然亲和微笑",
+      "pose": "站姿，双手自然交叠于腰前",
+      "moods": [
+        "商务职业",
+        "清爽",
+        "知性",
+        "专业",
+        "现代"
+      ],
+      "recommendedUses": [
+        "知识分享",
+        "女性成长",
+        "职业表达"
+      ],
+      "preferredTextSide": "left_or_right",
+      "accountFit": [
+        "研究院星座号",
+        "商学院商业号"
+      ],
+      "masterPath": "masters/TEACHER-LOOK-20261123-24.png",
+      "sourceSize": [
+        1280,
+        1600
+      ],
+      "sourceSha256": "14887503997cf2bf91fa18f009f69afaab63923a35f8d8ac4e42f14542a98565",
+      "qa": {
+        "referenceReview": "approved",
+        "identityReferenceReadable": true,
+        "manualEdgeReview": "not_required",
+        "sourceFormat": "PNG",
+        "sourceExifPresent": false,
+        "reviewedAt": "2026-11-23T14:02:38+08:00",
+        "reviewedBy": "user-confirmed selection + executing agent visual review",
+        "approvalBasis": "explicit user request to add these 17 selected portraits",
+        "inspection": "Face readable; clothing, earrings and hands inspected on full-resolution review sheets."
+      },
+      "category": "商务职业",
+      "collectionId": "chen-anyi-selected-17-20261123",
+      "sourceNumber": "24",
+      "displayName": "24-浅紫无袖套装",
+      "sourceOriginalPath": "C:\\Users\\Win11\\.codex\\visualizations\\2026\\11\\19\\01a1f1ad-61ca-7da2-a455-23120f1e07d2\\portrait-tryons\\精选17套_2026-11-23\\24-浅紫无袖套装.png",
+      "provenance": {
+        "originKind": "user_confirmed_wardrobe_composite",
+        "selectionDirectory": "C:\\Users\\Win11\\.codex\\visualizations\\2026\\11\\19\\01a1f1ad-61ca-7da2-a455-23120f1e07d2\\portrait-tryons\\精选17套_2026-11-23",
+        "lightingVersion": "lighting-approved-v6",
+        "sourcePhotographIsUnretouchedCapture": false,
+        "identityFeatureCheck": [
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "identityCheckScope": "eyes, nose, lips, forehead and chin interior regions only",
+        "limitations": "Hair edges, ears, neck and garments are retouched; not certified pixel-identical.",
+        "auditManifest": "imports/精选17套_2026-11-23/import-manifest.json",
+        "archivedSourcePath": "D:\\ai\\liveclip\\素材\\陈安逸老师素材\\写真素材\\精选17套_2026-11-23\\商务职业\\24-浅紫无袖套装.png"
+      },
+      "archivedSourcePath": "D:\\ai\\liveclip\\素材\\陈安逸老师素材\\写真素材\\精选17套_2026-11-23\\商务职业\\24-浅紫无袖套装.png"
+    },
+    {
+      "source": "26-灰紫挂脖玫瑰礼服.png",
+      "assetId": "TEACHER-LOOK-20261123-26",
+      "status": "approved",
+      "generationMode": "reference_image_edit",
+      "tier": "primary",
+      "outfit": "灰紫挂脖缎面玫瑰礼服",
+      "shot": "中景（腰部以上）",
+      "expression": "自然亲和微笑",
+      "pose": "站姿，双手自然交叠于腰前",
+      "moods": [
+        "优雅正式",
+        "优雅",
+        "精致",
+        "柔和",
+        "仪式感"
+      ],
+      "recommendedUses": [
+        "个人品牌",
+        "女性成长",
+        "专题形象"
+      ],
+      "preferredTextSide": "left_or_right",
+      "accountFit": [
+        "研究院星座号",
+        "商学院商业号"
+      ],
+      "masterPath": "masters/TEACHER-LOOK-20261123-26.png",
+      "sourceSize": [
+        1280,
+        1600
+      ],
+      "sourceSha256": "63b27a18f3f0116db733bee90ffa1525fea8c4068eee2b4c7752fa6e458f415a",
+      "qa": {
+        "referenceReview": "approved",
+        "identityReferenceReadable": true,
+        "manualEdgeReview": "not_required",
+        "sourceFormat": "PNG",
+        "sourceExifPresent": false,
+        "reviewedAt": "2026-11-23T14:02:38+08:00",
+        "reviewedBy": "user-confirmed selection + executing agent visual review",
+        "approvalBasis": "explicit user request to add these 17 selected portraits",
+        "inspection": "Face readable; clothing, earrings and hands inspected on full-resolution review sheets."
+      },
+      "category": "优雅正式",
+      "collectionId": "chen-anyi-selected-17-20261123",
+      "sourceNumber": "26",
+      "displayName": "26-灰紫挂脖玫瑰礼服",
+      "sourceOriginalPath": "C:\\Users\\Win11\\.codex\\visualizations\\2026\\11\\19\\01a1f1ad-61ca-7da2-a455-23120f1e07d2\\portrait-tryons\\精选17套_2026-11-23\\26-灰紫挂脖玫瑰礼服.png",
+      "provenance": {
+        "originKind": "user_confirmed_wardrobe_composite",
+        "selectionDirectory": "C:\\Users\\Win11\\.codex\\visualizations\\2026\\11\\19\\01a1f1ad-61ca-7da2-a455-23120f1e07d2\\portrait-tryons\\精选17套_2026-11-23",
+        "lightingVersion": "lighting-approved-v6",
+        "sourcePhotographIsUnretouchedCapture": false,
+        "identityFeatureCheck": [
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "identityCheckScope": "eyes, nose, lips, forehead and chin interior regions only",
+        "limitations": "Hair edges, ears, neck and garments are retouched; not certified pixel-identical.",
+        "auditManifest": "imports/精选17套_2026-11-23/import-manifest.json",
+        "archivedSourcePath": "D:\\ai\\liveclip\\素材\\陈安逸老师素材\\写真素材\\精选17套_2026-11-23\\优雅正式\\26-灰紫挂脖玫瑰礼服.png"
+      },
+      "archivedSourcePath": "D:\\ai\\liveclip\\素材\\陈安逸老师素材\\写真素材\\精选17套_2026-11-23\\优雅正式\\26-灰紫挂脖玫瑰礼服.png"
+    }
+  ],
+  "assetCollections": [
+    {
+      "collectionId": "chen-anyi-selected-17-20261123",
+      "label": "精选17套_2026-11-23",
+      "teacherId": "chen-anyi",
+      "sourceDirectory": "C:\\Users\\Win11\\.codex\\visualizations\\2026\\11\\19\\01a1f1ad-61ca-7da2-a455-23120f1e07d2\\portrait-tryons\\精选17套_2026-11-23",
+      "assetIds": [
+        "TEACHER-LOOK-20261123-01",
+        "TEACHER-LOOK-20261123-03",
+        "TEACHER-LOOK-20261123-04",
+        "TEACHER-LOOK-20261123-05",
+        "TEACHER-LOOK-20261123-06",
+        "TEACHER-LOOK-20261123-07",
+        "TEACHER-LOOK-20261123-11",
+        "TEACHER-LOOK-20261123-12",
+        "TEACHER-LOOK-20261123-13",
+        "TEACHER-LOOK-20261123-14",
+        "TEACHER-LOOK-20261123-15",
+        "TEACHER-LOOK-20261123-17",
+        "TEACHER-LOOK-20261123-18",
+        "TEACHER-LOOK-20261123-19",
+        "TEACHER-LOOK-20261123-21",
+        "TEACHER-LOOK-20261123-24",
+        "TEACHER-LOOK-20261123-26"
+      ],
+      "categories": [
+        "商务职业",
+        "温柔亲和",
+        "优雅正式",
+        "星月主题"
+      ],
+      "importedAt": "2026-11-23T14:02:38+08:00",
+      "archiveDirectory": "D:\\ai\\liveclip\\素材\\陈安逸老师素材\\写真素材\\精选17套_2026-11-23"
     }
   ]
 }

@@ -25,7 +25,7 @@ python -m pipeline.correct_agent apply --job <batch-id>
 
 每个提案包含：`utteranceIndex`、`originalText`、`correctedText`、`category`、`reason`、`confidence`。文件顶层另有字符串数组 `unknownTerms`。
 
-纠错任务还会携带 `punctuationReview`。其中 `我们还是。比较…`、`公开。课` 等疑似句中错断必须结合前后文修正；只改标点时非标点字符和真实字词时间戳必须保持。dry-run 后标点复核未清零，整批禁止正式应用。
+纠错任务携带 `punctuationReview`。结合前后文修正能确认的错断，保持非标点字符和真实字词时间戳。仍有疑点时继续应用纠错和选题，待选题后的字幕复核。
 
 ## 程序护栏
 

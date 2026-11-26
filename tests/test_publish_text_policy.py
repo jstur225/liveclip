@@ -192,3 +192,45 @@ def test_history_apply_rejects_stale_remote_before_any_write(tmp_path, monkeypat
     with pytest.raises(policy.PublishTextPolicyError, match="审计后已被修改"):
         policy.apply_feishu_history(
             report_path=path, yes=True, profiles=[profile])
+def test_brand_aliases_require_approved_scope_and_explicit_brand_context():
+    from pipeline.correction_lexicon import SCOPED_APPROVALS, build_snapshot
+
+    aliases = ["inner mind", "新框"]
+    snapshot = build_snapshot([
+        (term, term, "", SCOPED_APPROVALS[term][1]) for term in aliases
+    ])
+    before = ("[00:39:07] 依依老师现在做了一个新的品牌。\n"
+              "[00:39:09] 叫新框。\n"
+              "[01:17:57] 你看这是依依老师现在做的一个线下的品牌。\n"
+              "[01:17:59] 叫 inner mind。\n"
+              "[01:18:00] inner mind 呢就是我们会做很多的疗愈的首饰。")
+    after, matches = policy.rewrite_generated_text(before, snapshot)
+    assert after == before.replace("叫新框", "叫心礦").replace("inner mind", "INNER MINE")
+    assert [before[m["sourceStart"]:m["sourceEnd"]] for m in matches] == [
+        "新框", "inner mind", "inner mind",
+    ]
+    assert not snapshot.known
+    for ordinary in [
+        "给这幅画换个新框。",
+        "心礦的赠品到了，我要给画换新框（心礦送的）。",
+        "伊伊老师说其他人的品牌叫新框。",
+        "另外一家新品牌叫新框。",
+        "这门课教你理解 inner mind。",
+        "伊伊老师的品牌叫新框架。",
+    ]:
+        assert policy.rewrite_generated_text(ordinary, snapshot) == (ordinary, [])
+    assert policy.rewrite_generated_text("心礦的英文名是 inner mind。", snapshot)[0] == (
+        "心礦的英文名是 INNER MINE。")
+    pending = build_snapshot([("rec", "新框", "", "普通待确认")])
+    text = "伊伊老师的品牌叫新框。"
+    assert policy.rewrite_generated_text(text, pending) == (text, [])
+def test_scoped_app_spelling_preserves_subtitle_stamps():
+    from pipeline.correction_lexicon import SCOPED_APPROVALS, build_snapshot
+    from pipeline.publish_text_policy import rewrite_generated_text
+
+    terms = ("疗愈的预", "策略的测")
+    snapshot = build_snapshot([(term, term, "", SCOPED_APPROVALS[term][1]) for term in terms])
+    text = "[00:00:02] 搜索愈策小程序，疗愈的预。\r\n[00:00:04] 策略的测，愈策伴你疗愈。"
+    rewritten, matches = rewrite_generated_text(text, snapshot)
+    assert rewritten == text.replace("疗愈的预", "疗愈的愈").replace("策略的测", "策略的策")
+    assert [text[m["sourceStart"]:m["sourceEnd"]] for m in matches] == list(terms)

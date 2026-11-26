@@ -260,11 +260,17 @@ def _highlight(row, candidate, changes):
             quote = quote[:patch["start"] - start] + patch["after"] + quote[patch["end"] - start:]
         return content.split("]", 1)[0] + "] " + quote
     parts = content.splitlines()
-    for number, part in enumerate(parts):
-        for index, change in changes.items():
-            if hook["startUtteranceIndex"] <= index <= hook["endUtteranceIndex"]:
-                if part.endswith("] " + change["before"]):
-                    parts[number] = part.split("]", 1)[0] + "] " + change["after"]
+    for index, change in changes.items():
+        if not hook["startUtteranceIndex"] <= index <= hook["endUtteranceIndex"]:
+            continue
+        timestamp = change.get("timestamp")
+        matches = [number for number, part in enumerate(parts)
+                   if part.endswith("] " + change["before"])
+                   and (not timestamp or part.startswith(f"[{timestamp}] "))]
+        if timestamp and len(matches) != 1:
+            raise ResolutionError("高光时间和字幕无法唯一对应修正前的原句")
+        for number in matches:
+            parts[number] = parts[number].split("]", 1)[0] + "] " + change["after"]
     return "\n".join(parts)
 
 

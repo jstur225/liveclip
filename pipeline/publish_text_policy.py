@@ -19,7 +19,9 @@ from pathlib import Path
 from .config import ensure_utf8_stdout
 from .core.job import job_dir, update_manifest
 from .core.utils import read_json, write_json
-from .correction_lexicon import CorrectionLexiconClient, LexiconSnapshot
+from .correction_lexicon import (
+    SCOPED_DISPLAY_TERMS, CorrectionLexiconClient, LexiconSnapshot, scoped_display_replacements,
+)
 from .ip_profiles import all_ip_names, build_profile_snapshot, normalize_ip_id
 
 
@@ -69,7 +71,17 @@ def rewrite_generated_text(
     original = str(text or "")
     pairs = sorted(snapshot.known.items(),
                    key=lambda item: (-len(item[0]), item[0]))
-    if not original or not pairs:
+    if not original:
+        return original, []
+    scoped = {}
+    if snapshot.scoped.keys() & SCOPED_DISPLAY_TERMS:
+        lines = original.splitlines(keepends=True)
+        offset = 0
+        for index, line in enumerate(lines):
+            scoped.update({offset + start: pair for start, pair in
+                           scoped_display_replacements(lines, index, snapshot).items()})
+            offset += len(line)
+    if not (pairs or scoped):
         return original, []
     output: list[str] = []
     matches: list[dict] = []
@@ -80,6 +92,9 @@ def rewrite_generated_text(
              if original.startswith(source, cursor)),
             None,
         )
+        contextual = scoped.get(cursor)
+        if contextual and (not selected or len(contextual[0]) >= len(selected[0])):
+            selected = contextual
         if selected is None:
             output.append(original[cursor])
             cursor += 1
@@ -276,6 +291,7 @@ def normalize_cover_item(item: dict, snapshot: LexiconSnapshot) -> tuple[dict, l
         "mainHook": "封面主钩子",
         "mainTitle": "封面主标题",
         "subtitle": "封面副标题",
+        "cornerText": "封面角部主题词",
         "prompt": "封面提示词",
     }
     list_fields = {

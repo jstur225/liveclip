@@ -1,10 +1,12 @@
 import json
+from uuid import UUID
 
 import pytest
 
 from pipeline.correction_lexicon import (
     CorrectionLexiconClient,
     LexiconError,
+    PendingTermWrite,
     build_snapshot,
 )
 
@@ -157,3 +159,63 @@ def test_project_credentials_bypass_parent_lark_cli_identity(monkeypatch):
     result = client._run_cli(["base", "+record-list"])
 
     assert result["data"]["transport"] == "project-openapi"
+
+
+@pytest.mark.parametrize("committed", [False, True])
+def test_batch_create_resumes_after_a_lost_response(tmp_path, monkeypatch, committed):
+    from pipeline import correction_lexicon, feishu_sync
+
+    monkeypatch.setattr(correction_lexicon.config, "FEISHU_APP_ID", "test")
+    monkeypatch.setattr(correction_lexicon.config, "FEISHU_APP_SECRET", "test")
+    posts = []
+    remote = []
+
+    def api(verb, path, body=None):
+        if verb == "GET":
+            return {"items": remote}
+        token = path.split("?client_token=")[1]
+        assert UUID(token).version == 4
+        records = body["records"]
+        posts.append((token, records))
+        failed = len(posts) == 2
+        if not failed or committed:
+            for record in records:
+                remote.append({"record_id": str(len(remote)), **record})
+        if failed:
+            raise feishu_sync.FeishuError("lost response")
+        return {"records": records}
+
+    monkeypatch.setattr(feishu_sync, "_api", api)
+    client = CorrectionLexiconClient(base_token="base", table_id="table")
+    original = client.fetch()
+    proposal = {"lexiconFingerprint": original.fingerprint}
+    contexts = {f"待查{i:03}": f"原句{i}" for i in range(116)}
+    terms = list(contexts)
+    path = tmp_path / "checkpoint.json"
+    with pytest.raises(LexiconError, match="lost response"):
+        PendingTermWrite(path, proposal).sync(
+            client, original, terms, contexts=contexts, result_fingerprint="after")
+
+    resumed = PendingTermWrite(path, proposal)
+    live = client.fetch()
+    reused_count = 100 if committed else 50
+    assert len(live.entries) == reused_count
+    assert resumed.baseline(live).fingerprint == original.fingerprint
+    result = resumed.sync(client, live, terms, contexts=contexts, result_fingerprint="after")
+
+    assert result["reused"] == terms[:reused_count]
+    assert [len(records) for _, records in posts] == (
+        [50, 50, 16] if committed else [50, 50, 50, 16])
+    if not committed:
+        assert posts[1] == posts[2]
+    assert len(remote) == 116
+    assert client.fetch().pending_contexts == contexts
+    remote.append({**remote[0], "record_id": "dup"})
+    with pytest.raises(LexiconError, match="重复"):
+        resumed.baseline(client.fetch())
+    remote.pop()
+    remote.pop()
+    post_count = len(posts)
+    with pytest.raises(LexiconError, match="只有部分可见"):
+        resumed.sync(client, client.fetch(), terms, contexts=contexts, result_fingerprint="after")
+    assert len(posts) == post_count

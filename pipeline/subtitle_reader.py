@@ -35,8 +35,10 @@ from .publish_text_policy import (
     assert_human_text_clean,
     load_publish_lexicon,
     record_job_policy_report,
+    rewrite_generated_text,
 )
 from .title_policy import title_disabled
+from .selection_status import KNOWN_STATUSES, PENDING_STATUSES, is_selected_status
 
 
 LINE_RE = re.compile(r"^\[(\d{2}):([0-5]\d):([0-5]\d)\]\s+(.+?)\s*$")
@@ -45,7 +47,7 @@ TITLE_PREFIX_RE = re.compile(
     re.IGNORECASE,
 )
 COMPARE_RE = re.compile(r"[\s，。！？、；：,.!?;:'\"“”‘’（）()\[\]【】《》<>「」『』…—~·]+")
-VALID_STATUSES = {"待选", "选中", "弃选"}
+VALID_STATUSES = KNOWN_STATUSES
 MIN_APPROVED_DURATION_MS = 1000
 NO_HIGHLIGHT_MARKER = "运用视频本身前5秒"
 HIGHLIGHT_PENDING_MARKER = "待高光Agent审核"
@@ -145,6 +147,15 @@ def _match_same_second(lines: list[dict], candidates: list[dict], *,
         return list(zip(lines, candidates))
     if len(candidates) == 1:
         return [(lines[0], candidates[0])]
+
+    # Preserve a unique verbatim source-row match before ignoring punctuation
+    # for fuzzy comparison. Question/statement variants can share a second;
+    # discarding their punctuation first would erase the remaining identity.
+    exact = [picked for picked in itertools.combinations(candidates, len(lines))
+             if all(line['text'].strip() == source['text'].strip()
+                    for line, source in zip(lines, picked))]
+    if len(exact) == 1:
+        return list(zip(lines, exact[0]))
 
     scored = []
     for picked in itertools.combinations(candidates, len(lines)):
@@ -527,14 +538,40 @@ def _analyze_legacy_inline_edit(source: dict, approved_text: str, *,
     }
 
 
+def _display_alias_timing(source, timed, approved_text, lexicon):
+    """A shorter approved spelling carries the original alias's full audio span."""
+    text = source["text"]
+    _, matches = rewrite_generated_text(text, lexicon)
+    for match in reversed(matches):
+        original = _spoken_characters(match["recognizedTerm"])
+        replacement = _spoken_characters(match["correctedTerm"])
+        if not 0 < len(replacement) < len(original) or match["correctedTerm"] not in approved_text:
+            continue
+        start = len(_spoken_characters(text[:match["sourceStart"]]))
+        end = start + len(original)
+        span = timed[start:end]
+        if [part["text"] for part in span] != original:
+            raise SubtitleReadbackError("批准词表的短写法无法对齐原始逐字时间")
+        left, right = span[0]["startMs"], span[-1]["endMs"]
+        width = (right - left) / len(replacement)
+        timed[start:end] = [
+            {"text": char, "startMs": round(left + offset * width),
+             "endMs": round(left + (offset + 1) * width)}
+            for offset, char in enumerate(replacement)
+        ]
+    return timed
+
+
 def analyze_inline_edit(source: dict, approved_text: str, *, clip_index: int,
-                        utterance_index: int) -> dict:
+                        utterance_index: int, display_lexicon=None) -> dict:
     """区分字幕替换与行内删除；仅 `delete` 操作会剪对应逐字媒体区间。"""
     if source.get("legacyBaselineText") is not None:
         return _analyze_legacy_inline_edit(
             source, approved_text, clip_index=clip_index,
             utterance_index=utterance_index)
     timed = _timed_characters(source)
+    if display_lexicon is not None and approved_text != source["text"]:
+        timed = _display_alias_timing(source, timed, approved_text, display_lexicon)
     source_chars = [item["text"] for item in timed]
     approved_chars = _spoken_characters(approved_text)
     source_spoken = "".join(source_chars)
@@ -807,6 +844,7 @@ def compile_approved_plan(batch_id: str, rows: list[dict], base_plan: list[dict]
                           speech_activity: dict | None = None,
                           authoritative_retime: bool = False,
                           publish_lexicon=None,
+                          whole_source_duration_ms: int | None = None,
                           ) -> tuple[list[dict], dict]:
     """纯函数：飞书终稿 + 原计划 + 原时间轴 → 批准计划和审计报告。"""
     profile = profile_for_batch(batch_id)
@@ -815,12 +853,19 @@ def compile_approved_plan(batch_id: str, rows: list[dict], base_plan: list[dict]
     if bad_status:
         raise SubtitleReadbackError(
             "飞书存在非法状态：" + "、".join(str(r.get("status")) for r in bad_status[:3]))
-    pending = [r for r in rows if r.get("status") == "待选"]
+    pending = [r for r in rows if r.get("status") in PENDING_STATUSES]
     if pending and not allow_pending:
-        raise SubtitleReadbackError(f"飞书还有 {len(pending)} 条待选，必须全部改为选中或弃选")
-    selected_rows = [r for r in rows if r.get("status") == "选中"]
+        raise SubtitleReadbackError(f"飞书还有 {len(pending)} 条待选或仅剪辑通过，必须由老师选中、通过或弃选")
+    selected_rows = [r for r in rows if is_selected_status(r.get("status"))]
     if not selected_rows:
         raise SubtitleReadbackError("飞书没有选中任何选题")
+    if whole_source_duration_ms is not None and (
+            type(whole_source_duration_ms) is not int
+            or whole_source_duration_ms <= 0
+            or len(base_plan) != 1
+            or len(selected_rows) != 1
+            or authoritative_retime):
+        raise SubtitleReadbackError("完整口播需要已核验的原片时长和唯一整片选题")
     if publish_lexicon is not None:
         try:
             assert_human_text_clean(selected_rows, publish_lexicon)
@@ -851,6 +896,10 @@ def compile_approved_plan(batch_id: str, rows: list[dict], base_plan: list[dict]
 
         original_start = int(base["startUtteranceIndex"])
         original_end = int(base["endUtteranceIndex"])
+        if whole_source_duration_ms is not None and (
+                original_start != 0 or original_end != len(utterances) - 1
+                or base.get("hook")):
+            raise SubtitleReadbackError(f"D{index} 的完整口播计划须保留首句到末句和原开头")
         parsed = parse_approved_content(str(row.get("content") or ""), clip_index=index)
         retime_removals = []
         retime_audit = None
@@ -867,6 +916,8 @@ def compile_approved_plan(batch_id: str, rows: list[dict], base_plan: list[dict]
         kept_set = set(kept)
         deleted = ([] if authoritative_retime else
                    [i for i in range(original_start, original_end + 1) if i not in kept_set])
+        if whole_source_duration_ms is not None and deleted:
+            raise SubtitleReadbackError(f"D{index} 的完整口播须保留全部字幕行")
         deleted_head = [i for i in deleted if i < first_kept]
         deleted_tail = [i for i in deleted if i > last_kept]
         deleted_middle = [i for i in deleted if first_kept < i < last_kept]
@@ -899,7 +950,8 @@ def compile_approved_plan(batch_id: str, rows: list[dict], base_plan: list[dict]
                 changed = item["approvedText"].strip() != item["text"].strip()
                 analysis = analyze_inline_edit(
                     utterances[item["utteranceIndex"]], item["approvedText"],
-                    clip_index=index, utterance_index=item["utteranceIndex"])
+                    clip_index=index, utterance_index=item["utteranceIndex"],
+                    display_lexicon=publish_lexicon)
                 scoped_removals = [{
                     **removal,
                     "utteranceIndex": item["utteranceIndex"],
@@ -964,15 +1016,25 @@ def compile_approved_plan(batch_id: str, rows: list[dict], base_plan: list[dict]
         highlight = _compile_highlight_choice(
             row, aligned, utterances, clip_index=index,
             body_start_index=first_kept, locked_hook=base.get("hook"), batch_id=batch_id)
+        whole_source_range = None
+        if whole_source_duration_ms is not None:
+            if partial_removals or unmapped_partial_deletions or highlight["hook"]:
+                raise SubtitleReadbackError(f"D{index} 的完整口播须保留所有字幕对应的原音画和原开头")
+            if (utterances[first_kept]["start_time"] < 0
+                    or utterances[last_kept]["end_time"] > whole_source_duration_ms):
+                raise SubtitleReadbackError(f"D{index} 的字幕时间超出完整口播原片边界")
+            expected_ms = whole_source_duration_ms
+            whole_source_range = {"startMs": 0, "endMs": expected_ms}
         approved.append({
             **base,
+            **({"wholeSourceRange": whole_source_range} if whole_source_range else {}),
             "title": display_title,
             "titleLines": [] if title_disabled(display_title) else [display_title],
             "feishuTitle": feishu_title,
             "shortTitle": short_title,
             "videoDescription": video_description,
             "account": account,
-            "reviewStatus": "选中",
+            "reviewStatus": row["status"],
             "recordId": record_id,
             "startUtteranceIndex": first_kept,
             "endUtteranceIndex": last_kept,
@@ -1070,7 +1132,7 @@ def pin_retest_rows(rows: list[dict], manifest: dict) -> list[dict]:
         filtered = [row for row in rows if int(row.get("index") or 0) in indexes]
         if ({int(row["index"]) for row in filtered} != indexes
                 or len(filtered) != len(indexes)
-                or any(row.get("status") != "选中" for row in filtered)):
+                or any(not is_selected_status(row.get("status")) for row in filtered)):
             raise SubtitleReadbackError("冻结的制作记录缺失、重复或已取消选中，拒绝扩大生产集合")
         return filtered
     filtered = [
@@ -1081,7 +1143,7 @@ def pin_retest_rows(rows: list[dict], manifest: dict) -> list[dict]:
     if found != pinned_record_ids or len(filtered) != len(pinned_record_ids):
         raise SubtitleReadbackError(
             "单条重测的飞书 record-id 缺失或重复，拒绝扩大到其他记录")
-    if any(row.get("status") != "选中" for row in filtered):
+    if any(not is_selected_status(row.get("status")) for row in filtered):
         raise SubtitleReadbackError("锁定的制作记录不再全部选中，不能缩减或扩大制作范围")
     return filtered
 
@@ -1137,12 +1199,17 @@ def main() -> int:
     active_retest_path = directory / "active-retest.json"
     active_retest = read_json(active_retest_path) if active_retest_path.exists() else {}
     publish_lexicon = load_publish_lexicon()
+    whole_source_duration_ms = None
+    if (manifest.get("isolatedTopics") or {}).get("wholeSource") is True:
+        whole_source_duration_ms = (source["result"].get("sourceProvenance") or {}).get(
+            "mediaDurationMs", 0)
     approved, report = compile_approved_plan(
         args.job, rows, base_plan, utterances, require_record_id=True,
         allow_pending=args.selected_only, speech_activity=speech_activity,
         authoritative_retime=(active_retest.get("timelineMapping")
                               == "targeted-explicit-utterance-range"),
-        publish_lexicon=publish_lexicon)
+        publish_lexicon=publish_lexicon,
+        whole_source_duration_ms=whole_source_duration_ms)
 
     # 正式远程路径在落盘前再读一次，防止编译期间人工稿发生变化。
     if not args.local_snapshot:

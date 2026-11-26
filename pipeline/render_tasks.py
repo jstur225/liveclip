@@ -11,6 +11,7 @@ from contextlib import contextmanager, ExitStack
 
 from .core.job import job_dir, read_manifest
 from .core.utils import read_json, write_json
+from .selection_status import is_selected_status
 
 
 class ProductionConflict(ValueError):
@@ -82,8 +83,8 @@ def _targets(rows, wanted):
         if len(matches) != 1:
             raise ProductionConflict(f"制作 record-id {record_id} 缺失或重复")
         row = matches[0]
-        if row.get("status") != "选中":
-            raise ProductionConflict(f"{record_id} 必须在飞书保持选中，不能代替人工选择")
+        if not is_selected_status(row.get("status")):
+            raise ProductionConflict(f"{record_id} 必须在飞书保持选中或老师通过，不能代替人工选择")
         if len(row.get("account") or []) != 1:
             raise ProductionConflict(f"{record_id} 必须明确一个适用账号")
         index = int(row["index"])
@@ -152,7 +153,13 @@ def prepare(batch_id, wanted, request_id, *, subtitles_approved=False, dry_run=F
         contents = {name: (directory / name).read_bytes() for name in names}
         plan_bytes = (directory / "semantic-plan.json").read_bytes()
         plan = json.loads(plan_bytes)
-        utterances = json.loads(contents["semantic-source.json"])["result"]["utterances"]
+        source_result = json.loads(contents["semantic-source.json"])["result"]
+        utterances = source_result["utterances"]
+        whole_source = (parent.get("isolatedTopics") or {}).get("wholeSource") is True
+        whole_source_duration_ms = (
+            (source_result.get("sourceProvenance") or {}).get("mediaDurationMs", 0)
+            if whole_source else None
+        )
         round_key = str(current_round(parent)["key"])
         rows = _targets(fetch_remote_rows(batch_id, record_key=round_key), wanted)
         indexes = [int(row["index"]) for row in rows]
@@ -165,7 +172,8 @@ def prepare(batch_id, wanted, request_id, *, subtitles_approved=False, dry_run=F
             scoped_plan.append(matches[0])
         # The normal reader still compiles again with current VAD and lexicon.
         try:
-            compile_approved_plan(batch_id, rows, scoped_plan, utterances)
+            options = {"whole_source_duration_ms": whole_source_duration_ms} if whole_source else {}
+            compile_approved_plan(batch_id, rows, scoped_plan, utterances, **options)
         except SubtitleReadbackError as error:
             raise ProductionConflict(str(error)) from error
         fingerprint = readback_fingerprint(rows)
@@ -187,6 +195,8 @@ def prepare(batch_id, wanted, request_id, *, subtitles_approved=False, dry_run=F
                  "artifacts": {"activeRetest": "active-retest.json", "selected": len(rows)}}
         if "ipProfile" in parent:
             child["ipProfile"] = copy.deepcopy(parent["ipProfile"])
+        if whole_source:
+            child["isolatedTopics"] = {"wholeSource": True}
         for name in ("durationMs", "mediaDurationMs", "sourceRange", "durationValidation"):
             if name in (parent.get("artifacts") or {}):
                 child["artifacts"][name] = copy.deepcopy(parent["artifacts"][name])

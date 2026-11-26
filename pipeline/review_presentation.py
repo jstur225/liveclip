@@ -41,12 +41,17 @@ def brief_acceptance_reason(item: dict) -> str:
 
 def brief_rejection_reason(item: dict) -> str:
     """Summarize actual gate blockers, never a model summary that may say '要'."""
+    if item.get("titleFailure"):
+        reason = "正文通过，标题返工后仍未通过校验。" + item["titleFailure"]["reason"]
+        return reason if len(reason) <= 80 else reason[:79] + "…"
     if item.get("deduplication"):
         value = item["deduplication"]
         reason = value["reason"]
         return f"与D{value['duplicateOf']}重复：" + (reason if len(reason) <= 48 else reason[:47] + "…")
-    if item.get("bodyReview"):
-        reason = item["bodyReview"]["reason"].strip()
+    body = item.get("bodyReview") or {}
+    body_dimensions = body.get("dimensions")
+    if body and not body_dimensions:
+        reason = body["reason"].strip()
         return reason if len(reason) <= 80 else reason[:79] + "…"
     review = item["review"]
     structural = []
@@ -56,7 +61,7 @@ def brief_rejection_reason(item: dict) -> str:
         structural.append("关键原意无法确认")
     parts = ["、".join(structural)] if structural else []
     for key in ("opening", "sustained", "payoff", "accountFit", "audience"):
-        dimension = review["dimensions"][key]
+        dimension = (body_dimensions or review["dimensions"])[key]
         if dimension["level"] not in {"weak", "unknown"}:
             continue
         reason = str(dimension["reason"]).strip()
@@ -72,7 +77,8 @@ def brief_rejection_reason(item: dict) -> str:
                     break
                 short += "，" + clause
             reason = short if len(short) <= 38 else short[:37] + "…"
-        parts.append(f"{LABELS[key]}：{reason}")
+        label = "开头潜力" if body_dimensions and key == "opening" else LABELS[key]
+        parts.append(f"{label}：{reason}")
         if len(parts) >= 2:
             break
     if not parts:
@@ -83,12 +89,19 @@ def brief_rejection_reason(item: dict) -> str:
 def presentation(item: dict, report: dict, utterances: list) -> dict:
     if item.get("bodyReview"):
         body = item["bodyReview"]
+        body_dimensions = body.get("dimensions")
         reason = body["reason"] if item["decision"] == "pass" else brief_rejection_reason(item)
         lines = ["原因：" + reason]
-        if body["hasPayoff"]:
+        if body_dimensions:
+            labels = {"audience": "受众", "opening": "开头潜力", "sustained": "持续观看",
+                      "payoff": "观看收获", "accountFit": "账号匹配"}
+            ratings = [f"{label}{LEVEL_LABELS[body_dimensions[key]['level']]}" for key, label in labels.items()]
+            lines.append("初筛评级为" + "、".join(ratings))
+        if item["review"]["dimensions"]["payoff"]["level"] in {"medium", "strong"}:
             lines.append("收获：" + body["takeaway"])
         if item["decision"] == "pass":
-            lines.append("开头：" + item["openingAssessment"]["reason"])
+            label = "实际开头" if body_dimensions else "开头"
+            lines.append(f"{label}：{item['openingAssessment']['reason']}")
         evidence = body["evidence"][0]
         stamp = ms_to_clock(utterances[evidence["index"]]["start_time"], with_ms=False)
         lines.append(f"依据：[{stamp}] {evidence['quote']}")
@@ -170,7 +183,7 @@ def exception_rows(manifest: dict, report: dict, utterances: list) -> list:
                 for row in utterances[start:end + 1]),
             "uRange": f"U{start:04d} - U{end:04d}",
             "materialType": ((manifest.get("orchestration") or {}).get("origin") or {}).get("materialType", ""),
-            "status": "待选" if uncertain else "弃选",
+            "status": "待选" if uncertain else "AI弃选",
             "productionProgress": "需人工处理" if uncertain else "未选中·不制作",
             "progressNote": "AI审核需人工判断，未纳入本轮制作" if uncertain else
                 f"AI结论：不要；原因：{brief_rejection_reason(item)}；未纳入本轮制作。",

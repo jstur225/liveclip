@@ -8,25 +8,31 @@
   python -m pipeline.correct_agent apply --job <batch-id>
 
 本模块不调用任何远程模型。纠错严格分两轮：Agent 第一轮只结合上下文完成
-语义/ASR 纠错并保护全部词表识别词；程序第二轮再按飞书词表执行最长词优先、
-非级联的精确替换。两轮分别落盘审计，禁止合并。
+语义/ASR 纠错并保护已生效规则的命中；程序第二轮按飞书词表执行非级联替换。
+两轮分别落盘审计，禁止合并。
 """
 import argparse
 import copy
 import difflib
 import hashlib
 import json
+import re
 import shutil
 import sys
 import time
+from contextlib import nullcontext
 from pathlib import Path
 
 from .config import ensure_utf8_stdout
-from .correction_lexicon import CorrectionLexiconClient, LexiconError, LexiconSnapshot
+from .correction_lexicon import (
+    CorrectionLexiconClient, LexiconError, LexiconSnapshot, PendingTermWrite,
+    lexicon_apply_lock, scoped_display_replacements,
+)
 from .core.asr_surface import analyze_asr_surface
 from .core.chinese import is_simplified_or_protected, to_simplified
 from .core.job import job_dir, read_manifest, require_stage, update_manifest
-from .core.utils import is_punct, ms_to_clock, read_json, write_json
+from .core.utils import atomic_write, is_punct, ms_to_clock, read_json, write_json
+from .lexicon_candidates import CANDIDATE_INSTRUCTIONS, route_candidates
 from .transcribe import write_review_md
 
 
@@ -41,10 +47,23 @@ SEMANTIC_TRANSCRIPT = "transcript.semantic-corrected.json"
 SOURCE_BACKUP = "semantic-source.transcribed.json"
 TRANSCRIPT_BACKUP = "transcript.transcribed.json"
 LEXICON_SNAPSHOT = "correction-lexicon.json"
+APPLY_CHECKPOINT = "correction-apply-checkpoint.json"
 RECONCILE_REPORT_JSON = "correction-reconcile-report.json"
 SOURCE_RECONCILE_BACKUP = "semantic-source.corrected-before-reconcile.json"
 TRANSCRIPT_RECONCILE_BACKUP = "transcript.corrected-before-reconcile.json"
 CONFIDENCE_ORDER = {"low": 0, "medium": 1, "high": 2}
+ASTROLOGY_CONTEXT = re.compile(
+    r"星座|星盘|上升(?:星座|水平|水瓶)|太阳(?:天蝎|水瓶|双鱼|星座)|"
+    r"白羊|金牛|双子|巨蟹|狮子座|处女座|天秤|天蝎|射手座|摩羯|水瓶座|双鱼")
+APP_NAME = re.compile(
+    r"\bapp(?:\s*[：:]\s*|\s*叫(?:作|做)?\s*)(?P<named>预测|预ce)"
+    r"(?=$|[\s。！？、，啊呀呢]|商标)|"
+    r"\bapp\s+(?P<after>预ce)(?=$|[\s。！？、，啊呀呢]|商标)|"
+    r"(?P<before>预ce)\s*app\b(?=$|[\s。！？、，啊呀呢]|商标)",
+    re.IGNORECASE | re.ASCII,
+)
+APP_QUESTION = re.compile(
+    r"什么\s*app\s+(预测)(?=$|[。！？、，啊呀呢])", re.IGNORECASE | re.ASCII)
 
 
 class ProposalError(ValueError):
@@ -92,9 +111,27 @@ def source_fingerprint(utterances: list) -> str:
     return hashlib.sha256(payload.encode("utf-8")).hexdigest()
 
 
+def correction_apply_source(path: Path, backup: Path, expected: str,
+                            checkpoint: PendingTermWrite) -> dict:
+    source = read_json(path)
+    current = source_fingerprint(source["result"]["utterances"])
+    if current == expected:
+        return source
+    if current == checkpoint.result_fingerprint and backup.exists():
+        source = read_json(backup)
+        if source_fingerprint(source["result"]["utterances"]) == expected:
+            return source
+    raise SystemExit("提案指纹与当前转录不匹配，请检查正式应用断点或重新 prepare")
+
+
+def backup_correction_file(path: Path, backup: Path) -> None:
+    if path.exists() and not backup.exists():
+        atomic_write(backup, path.read_bytes().decode("utf-8"))
+
+
 def _context_excerpt(text: str, term: str, limit: int = 320) -> str:
     """截取可读上下文；长句围绕目标词取片段，避免 Base 单元格无限增长。"""
-    clean = str(text).strip()
+    clean = " ".join(str(text).splitlines()).strip()
     if len(clean) <= limit:
         return clean
     position = clean.find(term)
@@ -107,12 +144,15 @@ def _context_excerpt(text: str, term: str, limit: int = 320) -> str:
 
 
 def build_unknown_term_contexts(terms: list[str], utterances: list,
-                                max_occurrences: int = 3) -> dict[str, str]:
+                                max_occurrences: int = 3, *,
+                                anchors: dict[str, set[int]] | None = None) -> dict[str, str]:
     """为每个未知词自动生成“前句 + 原句 + 后句”，最多收集三处命中。"""
     contexts: dict[str, str] = {}
     for term in terms:
         occurrences = []
-        for index, row in enumerate(utterances):
+        indices = sorted(anchors[term]) if anchors is not None else range(len(utterances))
+        for index in indices:
+            row = utterances[index]
             if term not in row["text"]:
                 continue
             lines = [
@@ -131,7 +171,8 @@ def build_unknown_term_contexts(terms: list[str], utterances: list,
     return contexts
 
 
-def _term_matches(text: str, lexicon: LexiconSnapshot) -> list[dict]:
+def _term_matches(text: str, lexicon: LexiconSnapshot, *,
+                  include_pending: bool = True) -> list[dict]:
     """Return round-one protected spans without exposing replacement targets."""
     matches = []
     for recognized in lexicon.known:
@@ -140,7 +181,7 @@ def _term_matches(text: str, lexicon: LexiconSnapshot) -> list[dict]:
                 "recognizedTerm": recognized,
                 "status": "protected_for_round_2",
             })
-    for recognized in lexicon.pending:
+    for recognized in lexicon.pending if include_pending else ():
         if recognized in text:
             matches.append({
                 "recognizedTerm": recognized,
@@ -149,9 +190,10 @@ def _term_matches(text: str, lexicon: LexiconSnapshot) -> list[dict]:
     return sorted(matches, key=lambda item: item["recognizedTerm"])
 
 
-def _task_items(utterances: list, context: int,
-                lexicon: LexiconSnapshot) -> list:
+def _task_items(utterances: list, context: int, lexicon: LexiconSnapshot, *,
+                include_pending: bool = True) -> list:
     items = []
+    texts = [row["text"] for row in utterances]
     for index, row in enumerate(utterances):
         before = [
             {"index": i, "text": utterances[i]["text"]}
@@ -161,6 +203,14 @@ def _task_items(utterances: list, context: int,
             {"index": i, "text": utterances[i]["text"]}
             for i in range(index + 1, min(len(utterances), index + context + 1))
         ]
+        matches = _term_matches(row["text"], lexicon, include_pending=include_pending)
+        if not include_pending:
+            scoped_sources = {source for source, _ in
+                              scoped_replacements(texts, index, lexicon).values()}
+            matches.extend(
+                {"recognizedTerm": term, "status": "protected_for_round_2"}
+                for term in sorted(scoped_sources - lexicon.known.keys())
+            )
         items.append({
             "index": index,
             "startTime": row["start_time"],
@@ -168,7 +218,7 @@ def _task_items(utterances: list, context: int,
             "text": row["text"],
             "contextBefore": before,
             "contextAfter": after,
-            "lexiconMatches": _term_matches(row["text"], lexicon),
+            "lexiconMatches": matches,
         })
     return items
 
@@ -196,21 +246,49 @@ def approved_lexicon_violations(utterances: list,
 
 
 def protected_lexicon_terms(lexicon: LexiconSnapshot, *,
-                            include_targets: bool = False) -> set[str]:
+                            include_targets: bool = False,
+                            include_pending: bool = True) -> set[str]:
     """Terms an Agent pass may not edit.
 
-    Round one protects every recognition term so the later deterministic pass
-    still has an exact source span to replace.  Post-lexicon audits additionally
-    protect the approved targets so they cannot reinterpret the user's mapping.
+    New tasks protect enabled terms and old tasks also protect pending terms.
+    The independent audit additionally protects approved target spellings.
     """
-    terms = set(lexicon.recognized_terms)
+    terms = set(lexicon.recognized_terms if include_pending else lexicon.known)
     if include_targets:
         terms.update(value for value in lexicon.known.values() if value)
+        if not include_pending:
+            terms.update(lexicon.scoped.values())
     return terms
 
 
+def scoped_replacements(texts: list[str], index: int,
+                        lexicon: LexiconSnapshot) -> dict[int, tuple[str, str]]:
+    rules = lexicon.scoped
+    if not rules:
+        return {}
+    text = texts[index]
+    nearby = texts[max(0, index - 2):index + 3]
+    replacements = scoped_display_replacements(texts, index, lexicon)
+    if "升水平" in rules and "升水平" in text and any(
+            ASTROLOGY_CONTEXT.search(sentence) for sentence in nearby):
+        for match in re.finditer(r"(?<![提上升抬跃晋攀昇])升水平", text):
+            replacements[match.start()] = (match[0], rules["升水平"])
+    if "预ce" in rules and ("预ce" in text.lower() or "预测" in text):
+        spans = [match.span(match.lastgroup) for match in APP_NAME.finditer(text)]
+        if any(re.search(r"\bios\b|\bandroid\b|安卓", sentence, re.IGNORECASE | re.ASCII)
+               for sentence in nearby):
+            spans.extend(match.span(1) for match in APP_QUESTION.finditer(text))
+        if any("商标" in sentence for sentence in nearby):
+            spans.extend(match.span(1) for match in re.finditer(r"(预ce|预测)的[册测]字", text))
+        for start, end in spans:
+            replacements[start] = (text[start:end], rules["预ce"])
+    return replacements
+
+
 def replace_lexicon_terms(text: str,
-                          replacements: dict[str, str]) -> tuple[str, list[dict]]:
+                          replacements: dict[str, str], *,
+                          scoped: dict[int, tuple[str, str]] | None = None
+                          ) -> tuple[str, list[dict]]:
     """Apply exact mappings once, longest source first, without cascading.
 
     The scan always consumes the round-one text.  Replacement output is never
@@ -225,7 +303,7 @@ def replace_lexicon_terms(text: str,
          if source and target),
         key=lambda item: (-len(item[0]), item[0]),
     )
-    if not pairs or not text:
+    if not (pairs or scoped) or not text:
         return text, []
 
     output = []
@@ -237,6 +315,9 @@ def replace_lexicon_terms(text: str,
              if text.startswith(source, cursor)),
             None,
         )
+        contextual = scoped.get(cursor) if scoped else None
+        if contextual and (not selected or len(contextual[0]) >= len(selected[0])):
+            selected = contextual
         if selected is None:
             output.append(text[cursor])
             cursor += 1
@@ -255,12 +336,16 @@ def replace_lexicon_terms(text: str,
 
 
 def apply_lexicon_round(utterances: list,
-                        lexicon: LexiconSnapshot) -> list[dict]:
+                        lexicon: LexiconSnapshot, *, use_scoped: bool = False) -> list[dict]:
     """Run the non-Agent second round and return a complete replacement audit."""
     audit = []
+    texts = [str(row.get("text") or "") for row in utterances]
+    known = lexicon.known
     for index, row in enumerate(utterances):
-        original = str(row.get("text") or "")
-        corrected, matches = replace_lexicon_terms(original, lexicon.known)
+        original = texts[index]
+        corrected, matches = replace_lexicon_terms(
+            original, known,
+            scoped=scoped_replacements(texts, index, lexicon) if use_scoped else None)
         if not matches:
             continue
         mode = apply_text(row, corrected)
@@ -277,7 +362,7 @@ def apply_lexicon_round(utterances: list,
 
 def lexicon_round_violations(semantic_utterances: list,
                              final_utterances: list,
-                             lexicon: LexiconSnapshot) -> list[dict]:
+                             lexicon: LexiconSnapshot, *, use_scoped: bool = False) -> list[dict]:
     """Verify that round two equals the exact deterministic mapping."""
     violations = []
     if len(semantic_utterances) != len(final_utterances):
@@ -286,10 +371,13 @@ def lexicon_round_violations(semantic_utterances: list,
             "semanticCount": len(semantic_utterances),
             "finalCount": len(final_utterances),
         }]
+    texts = [str(row.get("text") or "") for row in semantic_utterances]
+    known = lexicon.known
     for index, (semantic, final) in enumerate(
             zip(semantic_utterances, final_utterances)):
         expected, matches = replace_lexicon_terms(
-            str(semantic.get("text") or ""), lexicon.known)
+            texts[index], known,
+            scoped=scoped_replacements(texts, index, lexicon) if use_scoped else None)
         actual = str(final.get("text") or "")
         if actual != expected:
             violations.append({
@@ -317,6 +405,8 @@ def prepare_task(batch_id: str, window_size: int = 80, context: int = 2,
     if manifest.get("stage") != "transcribed":
         raise SystemExit(f"本地纠错只能从 transcribed 开始，当前为 {manifest.get('stage')}")
     directory = job_dir(batch_id)
+    if (directory / APPLY_CHECKPOINT).exists():
+        raise SystemExit("已有正式纠错断点，请先接续原提案")
     source = read_json(directory / "semantic-source.json")
     utterances = source["result"]["utterances"]
     surface_quality = analyze_asr_surface(utterances)
@@ -330,33 +420,35 @@ def prepare_task(batch_id: str, window_size: int = 80, context: int = 2,
         lexicon = client.fetch()
     except LexiconError as ex:
         raise SystemExit(f"纠错开始前读取飞书唯一词表失败：{ex}") from None
-    items = _task_items(utterances, context, lexicon)
+    items = _task_items(utterances, context, lexicon, include_pending=False)
     windows = [{
         "windowId": f"W{start // window_size + 1:04d}",
         "startIndex": start,
         "endIndex": min(start + window_size, len(items)) - 1,
         "items": items[start:start + window_size],
     } for start in range(0, len(items), window_size)]
-    protected_terms = sorted(protected_lexicon_terms(lexicon))
+    protected_terms = sorted(protected_lexicon_terms(lexicon, include_pending=False))
     task = {
         "version": 3,
         "pass": "semantic_correction_round_1",
         "batchId": batch_id,
         "sourceFingerprint": fingerprint,
         "lexiconFingerprint": lexicon.fingerprint,
+        "lexiconRulesFingerprint": lexicon.rules_fingerprint,
         "utteranceCount": len(utterances),
         "generatedAt": time.strftime("%Y-%m-%d %H:%M:%S"),
         "instructions": {
             "goal": (
                 "第一轮只结合完整上下文理清语义，修正确定的 ASR 识别错误和断句；"
-                "不得解释或应用纠错词表，所有词表识别词必须逐字保持，"
+                "不得解释或应用纠错词表，生效词表命中必须逐字保持，"
                 "不得删除任何已识别的有声文字"),
             "stageBoundary": (
                 "本任务只产生第一轮语义纠错提案；第二轮由程序读取独立词表快照，"
                 "执行最长词优先、非级联的精确替换，禁止把两轮合并"),
             "reviewRounds": ["完整语义通读", "前后文复查", "专有名词与数字复查"],
             "punctuationReview": (
-                "字幕表面报告标记的疑似句中错断必须逐句修正；"
+                "结合前后文检查字幕表面报告中的疑似句中错断，修正能确认的断句；"
+                "仍不确定的断句留待选题后的字幕复核；"
                 "只改标点时不得改变非标点字符和真实字词时间戳"),
             "requiredProposalFields": [
                 "utteranceIndex", "originalText", "correctedText",
@@ -365,14 +457,12 @@ def prepare_task(batch_id: str, window_size: int = 80, context: int = 2,
             "confidencePolicy": "拿不准不提案；正式应用默认只接收 high",
             "lexiconPolicy": [
                 "prepare 只读取识别词用于第一轮保护，不向第一轮 Agent 暴露纠正词",
-                "所有已命中识别词：第一轮必须原样保留，留给第二轮程序精确替换",
-                "纠正词为空：两轮都保持原文，不得猜测",
-                "新发现但无法确认的识别词：写入 unknownTerms，等待人工填写纠正词",
-                "应用时自动把前一句、命中原句和后一句写入飞书‘上下文’字段",
+                "已生效规则命中第一轮原样保留，留给第二轮程序替换",
+                CANDIDATE_INSTRUCTIONS,
             ],
         },
         "protectedLexicon": {
-            "fingerprint": lexicon.fingerprint,
+            "fingerprint": lexicon.rules_fingerprint,
             "recognizedTerms": protected_terms,
             "approvedCount": len(lexicon.known),
             "pendingCount": len(lexicon.pending),
@@ -390,6 +480,7 @@ def prepare_task(batch_id: str, window_size: int = 80, context: int = 2,
         "batchId": batch_id,
         "sourceFingerprint": fingerprint,
         "lexiconFingerprint": lexicon.fingerprint,
+        "lexiconRulesFingerprint": lexicon.rules_fingerprint,
         "proposals": [],
         "unknownTerms": [],
     })
@@ -405,16 +496,16 @@ def prepare_task(batch_id: str, window_size: int = 80, context: int = 2,
         "- 两轮必须保留独立产物和审计，禁止合并成一份 Agent 改写。",
         "- 口误、复述和废话必须原样保留，交由飞书人工终稿决定是否连同音视频删除。",
         "- 飞书‘纠错词’表是第二轮唯一真源；本轮只拿识别词做保护。",
-        "- 新未知词填写到 `unknownTerms`，上下文由程序自动回写飞书。",
+        f"- {CANDIDATE_INSTRUCTIONS}",
         "- 输出：填写 `correction-proposals.json`，不要直接改语义源。",
         f"- 疑似句中错断：{len(surface_quality['suspiciousInternalStops'])} 句；"
-        "这些 U 句必须结合前后文修正标点，纠错后未清零将禁止正式应用。",
+        "结合前后文修正可以确认的断句，其余留待选题后的字幕复核。",
         "",
         "## 第一轮保护词",
         "",
         f"- 第二轮已有精确映射：{len(lexicon.known)}（目标词不向本轮展示）",
         f"- 待人工填写：{len(lexicon.pending)}",
-        f"- 词表指纹：`{lexicon.fingerprint}`",
+        f"- 生效规则指纹：`{lexicon.rules_fingerprint}`",
     ]
     if protected_terms:
         lines += ["", "### 全部保护词（本轮原样保留）"]
@@ -560,6 +651,39 @@ def validate_unknown_terms(raw_terms, utterances: list,
     return {"new": new_terms, "existing": existing_terms}
 
 
+def check_rules_binding(payload: dict, task: dict) -> None:
+    if task.get("lexiconRulesFingerprint") != payload.get("lexiconRulesFingerprint"):
+        raise ProposalError("提案生效规则指纹与任务不一致，请保留原模板字段")
+
+
+def candidate_plan(raw_terms, utterances, lexicon, manifest, directory, checkpoint):
+    if checkpoint.plan is not None and not checkpoint.rules_only:
+        terms = validate_unknown_terms(raw_terms, utterances, lexicon)
+        return [], terms, build_unknown_term_contexts(terms["new"], utterances)
+    entries, terms = route_candidates(raw_terms, utterances, lexicon, manifest, directory)
+    if checkpoint.plan is not None:
+        contexts = checkpoint.plan["contexts"]
+        terms["new"] = sorted(contexts)
+        for entry in entries:
+            if entry["eligible"] and entry["term"] in contexts:
+                entry["reason"] = "queued_for_review"
+            elif entry["reason"] == "queued_for_review":
+                entry["reason"] = "deferred_after_checkpoint"
+        return entries, terms, contexts
+    evidence = {entry["term"]: entry for entry in entries
+                if entry["reason"] == "queued_for_review"}
+    anchors = {term: set() for term in evidence}
+    for entry in entries:
+        if entry["reason"] == "queued_for_review":
+            anchors[entry["term"]].add(entry["utteranceIndex"])
+    contexts = build_unknown_term_contexts(terms["new"], utterances, anchors=anchors)
+    for term, context in contexts.items():
+        entry = evidence[term]
+        examples = "、".join(entry["evidenceBatches"])
+        contexts[term] = f"待人工确认的建议：{entry['suggestion']}\n独立素材批次：{examples}\n{context}"
+    return entries, terms, contexts
+
+
 def ensure_terms_preserved(item: dict, terms, *, label: str) -> None:
     """确保待人工确认的词没有借同句其他纠错被顺带修改。"""
     for term in terms:
@@ -678,41 +802,52 @@ def reconcile_approved_terms(batch_id: str, *, dry_run: bool = False,
 def apply_proposals(batch_id: str, proposals_path: str | None = None,
                     min_confidence: str = "high", dry_run: bool = False,
                     lexicon_client: CorrectionLexiconClient | None = None) -> dict:
+    try:
+        with nullcontext() if dry_run else lexicon_apply_lock(job_dir(batch_id).parent):
+            return _apply_proposals(batch_id, proposals_path, min_confidence, dry_run,
+                                    lexicon_client)
+    except LexiconError as ex:
+        raise SystemExit(f"应用纠错失败：{ex}") from None
+
+
+def _apply_proposals(batch_id, proposals_path, min_confidence, dry_run, lexicon_client):
     manifest = read_manifest(batch_id)
     if manifest.get("stage") != "transcribed":
         raise SystemExit(f"应用纠错要求 stage=transcribed，当前为 {manifest.get('stage')}")
     directory = job_dir(batch_id)
     source_path = directory / "semantic-source.json"
-    source = read_json(source_path)
-    utterances = source["result"]["utterances"]
-    fingerprint = source_fingerprint(utterances)
     proposal_file = Path(proposals_path) if proposals_path else directory / PROPOSALS_JSON
     payload = read_json(proposal_file)
     if payload.get("batchId") != batch_id:
         raise SystemExit("提案 batchId 不匹配")
-    if payload.get("sourceFingerprint") != fingerprint:
-        raise SystemExit("提案指纹与当前转录不匹配，请重新 prepare")
     if payload.get("pass") != "semantic_correction_round_1":
         raise SystemExit(
             "检测到旧版合并式纠错提案；请重新运行 prepare，"
             "第一轮语义纠错与第二轮词表替换必须分开")
     client = lexicon_client or CorrectionLexiconClient.from_config()
-    try:
-        lexicon = client.fetch()
-    except LexiconError as ex:
-        raise SystemExit(f"应用纠错前读取飞书唯一词表失败：{ex}") from None
-    if payload.get("lexiconFingerprint") != lexicon.fingerprint:
-        raise SystemExit("飞书纠错词表在 prepare 后发生变化，请重新 prepare 后再纠错")
+    checkpoint = PendingTermWrite(directory / APPLY_CHECKPOINT, payload)
+    fingerprint = payload.get("sourceFingerprint")
+    source = correction_apply_source(source_path, directory / SOURCE_BACKUP,
+                                     fingerprint, checkpoint)
+    utterances = source["result"]["utterances"]
+    live_lexicon = client.fetch()
+    lexicon = checkpoint.baseline(live_lexicon)
+    if not checkpoint.matches(lexicon):
+        raise SystemExit("飞书生效纠错规则在 prepare 后发生变化，请重新 prepare 后再纠错")
     raw_proposals = payload.get("proposals")
     if not isinstance(raw_proposals, list):
         raise SystemExit("proposals 必须是数组")
     try:
-        unknown_terms = validate_unknown_terms(
-            payload.get("unknownTerms", []), utterances, lexicon)
-    except ProposalError as ex:
+        if (directory / TASK_JSON).exists():
+            check_rules_binding(payload, read_json(directory / TASK_JSON))
+        candidates, unknown_terms, unknown_contexts = candidate_plan(
+            payload.get("unknownTerms", []), utterances, lexicon, manifest, directory,
+            checkpoint)
+    except ValueError as ex:
         raise SystemExit(f"未知识别词校验失败，未写入任何修改：{ex}") from None
-    unknown_contexts = build_unknown_term_contexts(unknown_terms["new"], utterances)
-    round_one_protected = protected_lexicon_terms(lexicon)
+    round_one_protected = protected_lexicon_terms(
+        lexicon, include_pending=not checkpoint.rules_only)
+    texts = [row["text"] for row in utterances]
 
     validated = []
     errors = []
@@ -726,8 +861,12 @@ def apply_proposals(batch_id: str, proposals_path: str | None = None,
                 raise ProposalError(f"U{item['utteranceIndex']:04d} 重复提案")
             ensure_terms_preserved(
                 item, round_one_protected, label="第一轮词表保护词")
-            ensure_terms_preserved(
-                item, unknown_terms["new"], label="本轮未知词")
+            if checkpoint.rules_only:
+                scoped = scoped_replacements(texts, item["utteranceIndex"], lexicon)
+                ensure_terms_preserved(
+                    item, {term for term, _ in scoped.values()}, label="语境规则保护词")
+            elif checkpoint.plan is not None:
+                ensure_terms_preserved(item, unknown_terms["new"], label="本轮未知词")
             seen.add(item["utteranceIndex"])
             validated.append(item)
         except ProposalError as ex:
@@ -746,15 +885,14 @@ def apply_proposals(batch_id: str, proposals_path: str | None = None,
     if not semantic_surface_quality["readyForTopicSelection"]:
         raise SystemExit(
             "第一轮语义纠错后字幕表面仍未通过，未执行第二轮词表替换："
-            f"疑似句中错断 "
-            f"{len(semantic_surface_quality['suspiciousInternalStops'])}，"
             f"结构性硬错误 {semantic_surface_quality['hardErrorCount']}。"
-            "请补齐标点纠错提案后重新 dry-run。")
+            "请修复字幕结构后重新 dry-run。")
 
     final_utterances = copy.deepcopy(semantic_utterances)
-    lexicon_audit = apply_lexicon_round(final_utterances, lexicon)
+    lexicon_audit = apply_lexicon_round(
+        final_utterances, lexicon, use_scoped=checkpoint.rules_only)
     lexicon_violations = lexicon_round_violations(
-        semantic_utterances, final_utterances, lexicon)
+        semantic_utterances, final_utterances, lexicon, use_scoped=checkpoint.rules_only)
     if lexicon_violations:
         raise SystemExit("第二轮词表精确替换校验失败，未写入任何修改")
     final_surface_quality = analyze_asr_surface(final_utterances)
@@ -781,7 +919,9 @@ def apply_proposals(batch_id: str, proposals_path: str | None = None,
         "lexiconChangedUtterances": len(lexicon_audit),
         "lexiconReplacementCount": lexicon_replacement_count,
         "lexiconFingerprint": lexicon.fingerprint,
+        "lexiconRulesFingerprint": lexicon.rules_fingerprint,
         "unknownTerms": unknown_terms,
+        "lexiconCandidates": candidates,
         "unknownTermContexts": unknown_contexts,
         "items": semantic_audit,
         "semanticItems": semantic_audit,
@@ -792,17 +932,13 @@ def apply_proposals(batch_id: str, proposals_path: str | None = None,
     if dry_run:
         return preview
 
-    try:
-        unknown_sync = client.add_unknown_terms(
-            unknown_terms["new"], contexts=unknown_contexts, snapshot=lexicon)
-    except LexiconError as ex:
-        raise SystemExit(f"写入飞书未知识别词失败，本地字幕尚未修改：{ex}") from None
+    unknown_sync = checkpoint.sync(
+        client, live_lexicon, unknown_terms["new"], contexts=unknown_contexts,
+        result_fingerprint=final_fingerprint)
 
-    if not (directory / SOURCE_BACKUP).exists():
-        shutil.copy2(source_path, directory / SOURCE_BACKUP)
     transcript_path = directory / "transcript.json"
-    if transcript_path.exists() and not (directory / TRANSCRIPT_BACKUP).exists():
-        shutil.copy2(transcript_path, directory / TRANSCRIPT_BACKUP)
+    backup_correction_file(source_path, directory / SOURCE_BACKUP)
+    backup_correction_file(transcript_path, directory / TRANSCRIPT_BACKUP)
 
     applied_at = time.strftime("%Y-%m-%d %H:%M:%S")
     semantic_source = copy.deepcopy(source)
@@ -836,11 +972,14 @@ def apply_proposals(batch_id: str, proposals_path: str | None = None,
         "phase": "deterministic_lexicon_round_2",
         "appliedAt": applied_at,
         "lexiconFingerprint": lexicon.fingerprint,
+        "useScopedRules": checkpoint.rules_only,
         "sourceFingerprintBefore": semantic_fingerprint,
         "sourceFingerprintAfter": final_fingerprint,
         "changedUtterances": len(lexicon_audit),
         "replacementCount": lexicon_replacement_count,
-        "algorithm": "longest_source_first_non_cascading_exact_replace",
+        "algorithm": ("longest_source_first_non_cascading_with_scoped_rules"
+                      if checkpoint.rules_only else
+                      "longest_source_first_non_cascading_exact_replace"),
         "items": lexicon_audit,
         "violations": lexicon_violations,
         "surfaceQualityAfter": final_surface_quality,
@@ -865,9 +1004,10 @@ def apply_proposals(batch_id: str, proposals_path: str | None = None,
         },
         "lexicon": {
             "source": "feishu_base_unique_source",
-            "fingerprintAtPrepare": lexicon.fingerprint,
+            "fingerprintAtPrepare": payload.get("lexiconFingerprint"),
             "unknownTermsAdded": unknown_sync["added"],
             "unknownTermsSkippedExisting": unknown_sync["skippedExisting"],
+            "unknownTermsReusedOnResume": unknown_sync["reused"],
             "unknownTermContextsWritten": sorted(unknown_sync["added"]),
         },
         "roundOne": {
@@ -914,6 +1054,7 @@ def apply_proposals(batch_id: str, proposals_path: str | None = None,
         "correctionSurfaceReadyForTopics": final_surface_quality[
             "readyForTopicSelection"],
     })
+    checkpoint.path.unlink()
     return report
 
 

@@ -10,14 +10,16 @@ from .core.utils import read_json, write_json
 from .ip_profiles import profile_from_manifest
 from .isolated_agent import IsolatedAgentError, fingerprint, run_task
 from .topic_rounds import current_round
-from .topic_agent import (DURATION_RANGE, MIN_DURATION_S, SEMANTIC_COMPLETENESS_RULES,
-                          TopicProposalError, apply_proposals, prepare_task, source_fingerprint, validate_topic_payload)
+from .topic_agent import (DURATION_RANGE, SEMANTIC_COMPLETENESS_RULES,
+                          TopicDurationError, TopicProposalError, apply_proposals, prepare_task,
+                          source_fingerprint, validate_topic_payload)
 
 AUDIT_JSON = "topic-generation-audit.json"
 SOURCE_WINDOW_OVERLAP_S = 600
 POLICY = {"version": 1, "enabled": True, "backend": "fresh-hermes-no-tools-v1",
           "storyFirst": True, "openingSearch": True, "binaryDecisions": True, "humanTopicReview": True,
-          "bodyFirstReview": True, "sourceWindowBytes": 60000, "requestBytes": 76000}
+          "bodyFirstReview": True, "fiveDimensionReview": True,
+          "sourceWindowBytes": 60000, "requestBytes": 76000}
 STORY_INSTRUCTIONS = """你先为直播原文识别完整故事或完整论述，不制作短切片、不写标题。
 找出背景或问题、展开、结果或结论所在的连续范围。超过6分钟的完整故事也记录其范围，供下一步识别可独立成立的分点。
 不要只寻找一句金句或一分钟知识点。窗口不含完整故事时明确标记缺口，
@@ -53,6 +55,11 @@ def enabled(manifest: dict) -> bool:
 def human_review_required(manifest: dict) -> bool:
     """Only explicitly registered batches wait for a human topic decision."""
     return enabled(manifest) and manifest["isolatedTopics"].get("humanTopicReview") is True
+
+
+def five_dimension_review(policy: dict) -> bool:
+    return (policy.get("bodyFirstReview") is True and policy.get("fiveDimensionReview") is True
+            and policy.get("wholeSource") is not True)
 
 
 def source_rows(utterances: list, start: int, end: int) -> list:
@@ -145,14 +152,68 @@ def _merge(directory: Path, proposals: list, utterances: list, execute) -> tuple
     return kept, sessions
 
 
+def generate_whole_source(batch_id: str, task: dict, *, execute=run_task) -> tuple[dict, dict]:
+    manifest = read_manifest(batch_id)
+    directory = job_dir(batch_id)
+    utterances = read_json(directory / "semantic-source.json")["result"]["utterances"]
+    profile = profile_from_manifest(manifest)
+    end = len(utterances) - 1
+    prompt = (
+        "这是一条已录制的完整口播。生成恰好一个选题，正文覆盖所给首句到末句，"
+        "保留所有分点、收束及原有结尾，时长以原文为准。禁止拆分、删句、改写或加高光。"
+        "不写传播标题。只返回 JSON 对象 {proposals:[{topicIndex:1,startUtteranceIndex,"
+        "endUtteranceIndex,coreViewpoint,account,aiTags,keywords,openingReason,closingReason,"
+        "completenessReason,selectionReason,overlapReason,hook}]}。"
+        "coreViewpoint 为事实性工作名称，account 是选定账号组成的单元素数组，"
+        "aiTags 是两个2至4字的主题词，keywords 是2至6个确实出现在原文中的词。"
+        "用完整句说明开头、结尾、完整性及入选理由。overlapReason 为空字符串，hook 为 null。"
+    )
+    material = {"accounts": profile["accounts"], "fixedTags": profile["fixedTagsByAccount"],
+                "source": source_rows(utterances, 0, end)}
+    if execute is run_task:
+        budget = int(manifest["isolatedTopics"].get("requestBytes", 76000))
+        execute = lambda folder, name, instructions, data: run_task(
+            folder, name, instructions, data, max_input_bytes=budget)
+    sessions = []
+    for attempt in (1, 2):
+        receipt = execute(directory, f"whole-source-r{current_round(manifest)['number']:04d}-{attempt}",
+                          prompt, material)
+        sessions.append(receipt["sessionId"])
+        payload = {"version": 2, "batchId": batch_id, "topicRoundKey": task["topicRoundKey"],
+                   "sourceFingerprint": task["sourceFingerprint"],
+                   "proposals": receipt["result"].get("proposals")}
+        try:
+            checked = validate_topic_payload(
+                payload, utterances, batch_id=batch_id, fingerprint=source_fingerprint(utterances),
+                profile=profile, whole_source=True)
+            break
+        except TopicProposalError as error:
+            if attempt == 2:
+                raise
+            material = {**material, "previousResult": receipt["result"], "validationError": str(error)}
+    audit = {"version": 1, "batchId": batch_id, "topicRoundKey": task["topicRoundKey"],
+             "sourceFingerprint": task["sourceFingerprint"], "wholeSource": True,
+             "candidatesFingerprint": fingerprint(checked), "generationSessionIds": sessions,
+             "coverage": [{"start": 0, "end": end, "count": 1}], "generationRejectionCount": 0}
+    return payload, audit
+
+
 def run(batch_id: str, *, execute=run_task) -> dict:
     manifest = read_manifest(batch_id)
     if not enabled(manifest) or manifest.get("stage") not in {"corrected", "sanitized"}:
         raise IsolatedAgentError("独立选题要求已启用的新流程且处于 corrected/sanitized")
     from .subtitle_adjudication import prepare_job
-    prepare_job(batch_id, execute=execute)
+    try:
+        prepare_job(batch_id, execute=execute)
+    except IsolatedAgentError as error:
+        raise IsolatedAgentError(f"母片字幕裁决失败：{error}") from None
     task = prepare_task(batch_id)
     directory = job_dir(batch_id)
+    if manifest["isolatedTopics"].get("wholeSource") is True:
+        payload, audit = generate_whole_source(batch_id, task, execute=execute)
+        write_json(directory / "topic-proposals.json", payload)
+        write_json(directory / AUDIT_JSON, audit)
+        return apply_proposals(batch_id)
     utterances = read_json(directory / "semantic-source.json")["result"]["utterances"]
     profile = profile_from_manifest(manifest)
     proposals, sessions, coverage, generation_rejections, story_maps = [], [], [], [], []
@@ -167,6 +228,9 @@ def run(batch_id: str, *, execute=run_task) -> dict:
             return base_execute(folder, f"{task_id}-r{round_number:04d}", prompt, material)
     windows = source_windows(utterances, max_bytes=int(
         (manifest.get("isolatedTopics") or {}).get("sourceWindowBytes", 16000)))
+    generation_prompt = INSTRUCTIONS
+    if five_dimension_review(manifest["isolatedTopics"]):
+        generation_prompt += "\n本阶段只选正文边界，hook 一律返回 null。片头高光由审核通过后的会话处理。"
     for number, (start, end) in enumerate(windows, 1):
         print(f"[独立选题] 窗口 {number}/{len(windows)}，U{start}~U{end}", flush=True)
         story_material = {}
@@ -184,7 +248,7 @@ def run(batch_id: str, *, execute=run_task) -> dict:
             story_material = {"storyMap": stories}
             story_maps.append({"window": number, "sessionId": story_receipt["sessionId"], "stories": stories})
             write_json(directory / "story-map.json", {"batchId": batch_id, "windows": story_maps})
-        receipt = execute(directory, f"topics-{number:04d}", INSTRUCTIONS,
+        receipt = execute(directory, f"topics-{number:04d}", generation_prompt,
             {"batchId": batch_id, "accounts": profile["accounts"],
              "fixedTags": profile["fixedTagsByAccount"], **story_material,
              "source": source_rows(utterances, start, end)})
@@ -193,64 +257,95 @@ def run(batch_id: str, *, execute=run_task) -> dict:
         raw = result.get("proposals")
         if not isinstance(raw, list) or (not raw and not str(result.get("noCandidatesReason") or "").strip()):
             raise IsolatedAgentError("选题窗口必须返回候选或明确的无候选原因")
-        def validate_window(items):
-            for position, item in enumerate(items, 1):
-                if not start <= item["startUtteranceIndex"] <= item["endUtteranceIndex"] <= end:
-                    raise TopicProposalError("窗口选题越过实际提供的原文")
-                # Validate each candidate before merge; numbering is assigned globally later.
-                candidate = {**item, "topicIndex": 1}
-                try:
-                    validate_topic_payload({"batchId": batch_id, "sourceFingerprint": task["sourceFingerprint"],
-                                            "proposals": [candidate]}, utterances,
-                                           batch_id=batch_id, fingerprint=task["sourceFingerprint"], profile=profile)
-                except TopicProposalError as error:
-                    raise TopicProposalError(f"窗口候选第{position}条（原topicIndex={item.get('topicIndex')}，"
-                        f"U{item['startUtteranceIndex']}~U{item['endUtteranceIndex']}）：{error}") from None
-        try:
-            validate_window(raw)
-        except (TopicProposalError, KeyError, TypeError) as error:
-            if not manifest.get("derivation"):
-                raise
-            # Preserve the failed receipt, retain every candidate, and ask a fresh
-            # process to correct the concrete schema error once.
-            fixed = execute(directory, f"topics-{number:04d}-schema2-v2", INSTRUCTIONS +
-                "\n上次候选违反校验规则。本次只修正具体不合规字段，保持所有其他合法候选，不得静默删条。时间单位是毫秒，hook必须按实际起止相减<=5000，否则改null。",
+        def validate_item(item):
+            if not isinstance(item, dict):
+                raise TopicProposalError("窗口候选必须是对象")
+            first, last = item.get("startUtteranceIndex"), item.get("endUtteranceIndex")
+            if type(first) is not int or type(last) is not int or not start <= first <= last <= end:
+                raise TopicProposalError("窗口候选的 U 编号无效或越过实际提供的原文")
+            # Numbering is assigned globally after the windows are merged.
+            validate_topic_payload({"batchId": batch_id, "sourceFingerprint": task["sourceFingerprint"],
+                                    "proposals": [{**item, "topicIndex": 1}]}, utterances,
+                                   batch_id=batch_id, fingerprint=task["sourceFingerprint"], profile=profile)
+
+        def reject_candidate(position, candidate, reason, session_id, validation_error, constraint):
+            generation_rejections.append({"window": number, "position": position,
+                "candidate": candidate, "decision": "不要", "reason": reason,
+                "validationError": validation_error, "sessionId": session_id, "constraint": constraint})
+            write_json(directory / "generation-rejections.json", {"batchId": batch_id,
+                "items": generation_rejections})
+
+        remaining = []
+        violations = {}
+        for position, item in enumerate(raw, 1):
+            try:
+                validate_item(item)
+            except TopicDurationError as error:
+                reject_candidate(position, item, str(error), receipt["sessionId"], str(error),
+                                 "generation-duration")
+                continue
+            except TopicProposalError as error:
+                violations[len(remaining)] = str(error)
+            remaining.append((position, item))
+        raw = [item for _, item in remaining]
+        if violations:
+            # Keep the original receipt and use corrected output only for invalid positions.
+            fixed = execute(directory, f"topics-{number:04d}-schema2-v2", generation_prompt +
+                "\n按原顺序保留所有候选，只修正列出的违规项。时间单位是毫秒，hook实际时长必须<=5000，否则改null。"
+                "保留每条候选的正文起止U编号。",
                 {"batchId": batch_id, "accounts": profile["accounts"],
-                 "source": source_rows(utterances, start, end), **story_material, "previousResult": result,
-                 "validationError": str(error)})
+                 "source": source_rows(utterances, start, end), **story_material,
+                 "previousResult": {**result, "proposals": raw},
+                 "validationErrors": [{"position": index + 1, "error": error}
+                                      for index, error in violations.items()]})
             sessions.append(fixed["sessionId"])
-            raw = fixed["result"].get("proposals")
-            if not isinstance(raw, list) or len(raw) != len(result["proposals"]):
-                raise IsolatedAgentError("格式修正改变候选数量，停止而不丢弃候选")
-            # A whole-window correction can overlook a second bad item. Repair
-            # each remaining concrete schema failure once, returning only that
-            # item, and leave all other candidates byte-for-byte unchanged.
-            for position, item in enumerate(raw, 1):
+            corrected = fixed["result"].get("proposals")
+            if not isinstance(corrected, list) or len(corrected) != len(raw):
+                # A dropped item makes positional mapping unsafe. Revisit only
+                # the original violations through the point repair path.
+                corrected = raw
+            for index, original_error in violations.items():
+                position, original = remaining[index]
+                item = corrected[index]
                 try:
-                    validate_window([item])
+                    validate_item(item)
+                except TopicDurationError as error:
+                    reject_candidate(position, original, str(error), fixed["sessionId"],
+                                     original_error, "generation-duration")
+                    raw[index] = None
                 except TopicProposalError as remaining_error:
-                    final_fix = execute(directory, f"topics-{number:04d}-point-{position:04d}", INSTRUCTIONS +
+                    final_fix = execute(directory, f"topics-{number:04d}-point-{position:04d}", generation_prompt +
                         "\n这是指定候选最后一次结构纠错，只返回这一条候选的proposals数组。"
-                        f"按毫秒时间戳计算{DURATION_RANGE}。不足{MIN_DURATION_S:g}秒时只能补当前意思的必要连续上下文，不能凑入无关句。",
+                        "只修正校验指出的字段。无法修复时返回空proposals，在noCandidatesReason写明原因。",
                         {"batchId": batch_id, "accounts": profile["accounts"],
                          "source": source_rows(utterances, start, end), "targetPosition": position,
-                         "previousCandidate": item, "validationError": str(remaining_error)})
+                         "originalCandidate": original, "previousCandidate": item,
+                         "validationError": str(remaining_error)})
                     sessions.append(final_fix["sessionId"])
                     replacements = final_fix["result"].get("proposals")
-                    if replacements == [] and str(final_fix["result"].get("noCandidatesReason") or "").strip():
-                        generation_rejections.append({"window": number, "position": position,
-                            "candidate": item, "decision": "不要", "reason": final_fix["result"]["noCandidatesReason"],
-                            "sessionId": final_fix["sessionId"], "constraint": "generation-duration-or-completeness"})
-                        write_json(directory / "generation-rejections.json", {"batchId": batch_id,
-                            "items": generation_rejections})
-                        raw[position - 1] = None
-                        continue
-                    if not isinstance(replacements, list) or len(replacements) != 1:
-                        raise IsolatedAgentError("定点结构纠错必须只返回目标候选")
-                    validate_window(replacements)
-                    raw[position - 1] = {**replacements[0], "topicIndex": item["topicIndex"]}
+                    reason = final_fix["result"].get("noCandidatesReason")
+                    constraint = "generation-duration-or-completeness"
+                    if isinstance(replacements, list) and len(replacements) == 1:
+                        try:
+                            validate_item(replacements[0])
+                        except TopicDurationError as error:
+                            reason = str(error)
+                            constraint = "generation-duration"
+                        except TopicProposalError as error:
+                            reason = str(error)
+                            constraint = "generation-schema"
+                        else:
+                            raw[index] = replacements[0]
+                            continue
+                    elif replacements != [] or not isinstance(reason, str) or not reason.strip():
+                        reason = "定点结构纠错未返回一条合法候选或明确的拒收原因"
+                        constraint = "generation-schema"
+                    reject_candidate(position, original, reason, final_fix["sessionId"],
+                                     original_error, constraint)
+                    raw[index] = None
+                else:
+                    raw[index] = item
             raw = [item for item in raw if item is not None]
-            validate_window(raw)
         proposals.extend(raw)
         coverage.append({"start": start, "end": end, "count": len(raw)})
     merged, merge_sessions = _merge(directory, proposals, utterances, execute)
@@ -261,7 +356,7 @@ def run(batch_id: str, *, execute=run_task) -> dict:
                "sourceFingerprint": task["sourceFingerprint"],
                "proposals": merged, "noCandidatesReason": "所有窗口均未发现合格片段"}
     checked = validate_topic_payload(payload, utterances, batch_id=batch_id,
-        fingerprint=source_fingerprint(utterances), profile=profile)
+        fingerprint=source_fingerprint(utterances), profile=profile, allow_empty=True)
     audit = {"version": 1, "batchId": batch_id, "topicRoundKey": task["topicRoundKey"],
              "sourceFingerprint": task["sourceFingerprint"],
              "candidatesFingerprint": fingerprint(checked), "generationSessionIds": sessions,
@@ -271,7 +366,7 @@ def run(batch_id: str, *, execute=run_task) -> dict:
         "items": generation_rejections})
     write_json(directory / "topic-proposals.json", payload)
     write_json(directory / AUDIT_JSON, audit)
-    return apply_proposals(batch_id)
+    return apply_proposals(batch_id, allow_empty=True)
 
 
 def main() -> int:

@@ -62,21 +62,77 @@ def production(tmp_path, monkeypatch):
             for field, value in item["fields"].items():
                 row[{"制作进度": "productionProgress", "进度说明": "progressNote",
                      "成片路径": "renderedPath"}[field]] = value
-    def upload(record_id, image_path, *, batch_id=None):
+    def upload(image_path, *, batch_id=None):
+        assert batch_id == batch
+        index = image_path.rsplit("-", 1)[-1].removesuffix(".jpg")
+        return f"new-r{index}"
+    def attach(record_id, token, *, batch_id=None):
         assert batch_id == batch
         row = next(row for row in rows if row["recordId"] == record_id)
-        token = f"new-{record_id}"
+        assert not row.get("cover")
         row["cover"] = [{"file_token": token}]
-        return token
     monkeypatch.setattr(feishu_sync, "fetch_remote_rows", fetch)
     monkeypatch.setattr(feishu_sync, "batch_update_record_fields", update)
-    monkeypatch.setattr(feishu_sync, "upload_cover_for_record", upload)
+    monkeypatch.setattr(feishu_sync, "upload_image_to_feishu", upload)
+    monkeypatch.setattr(feishu_sync, "update_record_cover", attach)
     monkeypatch.setattr(feishu_sync, "cmd_mirror", lambda *a: None)
     return batch, directory, rows, writes, reads
 
 
 def prepare(batch, records, request):
     return render_tasks.prepare(batch, records, request, subtitles_approved=True)
+
+
+def test_teacher_approval_runs_scoped_production_without_rewriting_selection(production):
+    batch, directory, rows, writes, _ = production
+    rows[0]['status'] = '老师通过'
+    rows[2]['status'] = '剪辑通过'
+    before = copy.deepcopy(rows)
+    manifests = set(directory.parent.glob('*/manifest.json'))
+    with pytest.raises(render_tasks.ProductionConflict, match='字幕审核完成授权'):
+        render_tasks.prepare(batch, ['r1'], 'no-subtitle-approval')
+    preview = render_tasks.prepare(batch, ['r1', 'r2'], 'preview', subtitles_approved=True, dry_run=True)
+    assert preview['dry_run'] and preview['recordIds'] == ['r1', 'r2']
+    assert set(directory.parent.glob('*/manifest.json')) == manifests and rows == before and writes == []
+    child = prepare(batch, ['r1', 'r2'], 'teacher-approved')['batchId']
+    render_tasks.verify(child)
+    assert render_finished(child)['step'] == 'cover_planning'
+    assert covers_finished(child, rows[:2])['action'] == 'complete'
+    assert [r['status'] for r in rows] == ['老师通过', '选中', '剪辑通过']
+    assert rows[2] == before[2]
+    assert all(set(x['fields']) <= {'制作进度', '进度说明'} for x in writes)
+
+
+@pytest.mark.parametrize('status', ['待选', '剪辑通过', '弃选', '剪辑弃选', '老师弃选', 'AI弃选', None, '未知'])
+def test_non_teacher_selected_statuses_cannot_start_production(production, status):
+    batch, _, rows, writes, _ = production
+    rows[0]['status'] = status
+    with pytest.raises(render_tasks.ProductionConflict, match='选中或老师通过'):
+        prepare(batch, ['r1'], 'not-approved')
+    assert writes == []
+
+
+def test_teacher_rejection_after_preparation_stops_verification(production):
+    batch, _, rows, _, _ = production
+    rows[0]['status'] = '老师通过'
+    child = prepare(batch, ['r1'], 'teacher-approved')['batchId']
+    rows[0]['status'] = '老师弃选'
+    with pytest.raises(render_tasks.ProductionConflict, match='选中或老师通过'):
+        render_tasks.verify(child)
+
+
+def test_legacy_selection_and_single_record_reader_accept_teacher_status(production):
+    from pipeline import plan, single_render
+    batch, directory, rows, _, _ = production
+    rows[0]['status'] = '老师通过'
+    rows[2]['status'] = '剪辑通过'
+    write_json(directory/'feishu-rows.json', {'rows': rows})
+    assert single_render._target(rows, 'r1') is rows[0]
+    selected = plan.filter_plan(batch)
+    assert [x['index'] for x in selected] == [1, 2]
+    assert selected[0]['reviewStatus'] == '老师通过'
+    with pytest.raises(ValueError, match='选中或老师通过'):
+        single_render._target(rows, 'r3')
 
 
 def render_finished(child):
@@ -114,6 +170,8 @@ def test_partial_groups_then_another_group_then_rerender_preserve_history(produc
     assert render_finished(b)["step"] == "cover_planning"
     assert covers_finished(b, rows[2:])["action"] == "complete"
     c = prepare(batch, ["r1", "r3"], "rerender-group")["batchId"]
+    assert render_finished(c)["step"] == "video_retest_complete"
+    assert [row["cover"][0]["file_token"] for row in rows] == ["new-r1", "new-r2", "new-r3"]
     assert len({a, b, c}) == 3
     assert old.read_bytes() == b"first-version"
     assert job.read_manifest(c)["orchestration"]["selectedIndexes"] == [1, 3]
@@ -156,44 +214,44 @@ def test_request_idempotency_and_record_scope_are_checked_before_parent_stage(pr
     assert writes and not list(directory.glob("retests/*"))
 
 
-def test_mixed_render_only_replaces_covers_for_eligible_records(production):
+@pytest.mark.parametrize("covered_record_previous_path", ["", "old.mp4"])
+def test_mixed_render_only_fills_missing_covers(production, covered_record_previous_path):
     batch, directory, rows, writes, reads = production
-    rows[1]["renderedPath"] = rows[2]["renderedPath"] = "old.mp4"
+    rows[1]["renderedPath"] = "old.mp4"
+    rows[2]["renderedPath"] = covered_record_previous_path
     child = prepare(batch, ["r1", "r2", "r3"], "mixed")["batchId"]
     # The latest remote cover is authoritative even if it was added after preparation.
     rows[2]["cover"] = [{"file_token": "old-r3"}]
     for row in rows:
         row["renderedPath"] = "new.mp4"
     assert render_finished(child)["step"] == "cover_planning"
-    retest = job.read_manifest(child)["orchestration"]["retest"]
-    assert retest["coverRecordIds"] == ["r1", "r3"]
-    assert retest["active"] is True
+    orchestration = job.read_manifest(child)["orchestration"]
+    assert orchestration["coverRecordIds"] == ["r1", "r2"]
+    assert orchestration["retest"]["active"] is True
 
-    assert covers_finished(child, [rows[0], rows[2]])["action"] == "complete"
+    assert covers_finished(child, rows[:2])["action"] == "complete"
     assert rows[0]["cover"] == [{"file_token": "new-r1"}]
-    assert not rows[1].get("cover")
-    assert rows[2]["cover"] == [{"file_token": "new-r3"}]
+    assert rows[1]["cover"] == [{"file_token": "new-r2"}]
+    assert rows[2]["cover"] == [{"file_token": "old-r3"}]
     assert {row["productionProgress"] for row in rows} == {"已完成"}
     assert all(call == {"record_key": batch} for call in reads)
     assert job.read_manifest(child)["orchestration"]["retest"]["active"] is False
 
-    rows[2]["cover"] = [{"file_token": "later-version"}]
+    rows[1]["cover"] = [{"file_token": "later-version"}]
     assert workflow.writeback(child)["action"] == "complete"
-    assert rows[2]["cover"] == [{"file_token": "later-version"}]
+    assert rows[1]["cover"] == [{"file_token": "later-version"}]
     writes.clear()
     workflow.reconcile(child)
     assert writes == []
 
 
-def test_explicit_rerender_with_missing_old_path_skips_empty_cover(production):
+def test_explicit_rerender_with_missing_old_path_fills_empty_cover(production):
     batch, _, rows, _, _ = production
     child = workflow.prepare_record_retest(batch, "r1", "rerender", subtitles_approved=True)["batchId"]
     assert rows[0]["renderedPath"] == ""
     rows[0]["renderedPath"] = "new.mp4"
-    assert render_finished(child)["step"] == "video_retest_complete"
-    retest = job.read_manifest(child)["orchestration"]["retest"]
-    assert retest["coverRecordIds"] == []
-    assert retest["active"] is False
+    assert render_finished(child)["step"] == "cover_planning"
+    assert job.read_manifest(child)["orchestration"]["coverRecordIds"] == ["r1"]
 
 
 def test_scoped_signals_make_new_requests_even_after_batch_signals_were_consumed(production):

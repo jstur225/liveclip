@@ -21,6 +21,7 @@ from .core.job import advance_stage, job_dir, read_manifest, update_manifest
 from .core.utils import ms_to_clock, read_json, write_json
 from .ip_profiles import profile_from_manifest
 from .publish_text_policy import (
+    active_replacements,
     load_publish_lexicon,
     record_job_policy_report,
     rewrite_generated_text,
@@ -56,6 +57,20 @@ FORMULA_TYPES = (
 
 class TitleProposalError(ValueError):
     pass
+
+
+class TitleLengthError(TitleProposalError):
+    def __init__(self, message: str, title: str, limit: int, changes: list[dict]):
+        super().__init__(message)
+        self.published_length = len(title)
+        self.limit = limit
+        self.changes = changes
+
+
+class TitleReviewOutputError(TitleProposalError):
+    def __init__(self, message: str, session_ids: list[str]):
+        super().__init__(message)
+        self.session_ids = session_ids
 
 
 def build_publish_tags(candidate: dict, profile: dict | None = None) -> list[str]:
@@ -151,7 +166,7 @@ def validate_title_payload(payload: dict, candidates: list, utterances: list, *,
         if title.startswith(f"D{topic_index}") or "｜" in title:
             raise TitleProposalError(f"D{topic_index} 标题只填正文，不要包含编号前缀")
         if len(title) > 20:
-            raise TitleProposalError(f"D{topic_index} 标题超过20字：{title}")
+            raise TitleLengthError(f"D{topic_index} 标题超过20字：{title}", title, 20, title_changes)
         if contains_emoji(title):
             raise TitleProposalError(f"D{topic_index} 标题不能包含Emoji：{title}")
         if not is_simplified_or_protected(title):
@@ -179,10 +194,12 @@ def validate_title_payload(payload: dict, candidates: list, utterances: list, *,
         short_title = short_title.strip()
         if not short_title or "\n" in short_title or "\r" in short_title:
             raise TitleProposalError(f"D{topic_index} 短标题不能为空或换行")
-        if (short_title.startswith(f"D{topic_index}") or "｜" in short_title
-                or len(short_title) > 8):
+        if short_title.startswith(f"D{topic_index}") or "｜" in short_title:
             raise TitleProposalError(
                 f"D{topic_index} 短标题必须去掉编号且不超过8字：{short_title}")
+        if len(short_title) > 8:
+            raise TitleLengthError(f"D{topic_index} 短标题必须去掉编号且不超过8字：{short_title}",
+                                   short_title, 8, short_title_changes)
         if contains_emoji(short_title):
             raise TitleProposalError(
                 f"D{topic_index} 短标题不能包含Emoji：{short_title}")
@@ -226,8 +243,18 @@ def prepare_review_title(batch_id, candidate, utterances, takeaway, call, *,
                 "body": source_rows(utterances, candidate["startUtteranceIndex"], candidate["endUtteranceIndex"]),
                 "title": candidate.get("publishTitle"), "shortTitle": candidate.get("shortTitle"),
                 "reservedTitles": list(reserved_titles)}
+    if publish_lexicon is not None:
+        context = "\n".join([takeaway, material["title"] or "", material["shortTitle"] or "",
+                             *(row["text"] for row in material["body"])])
+        replacements = [{"from": source, "to": target}
+                        for source, target in sorted(active_replacements(publish_lexicon).items())
+                        if len(target) > len(source) and (source in context or target in context)]
+        if replacements:
+            material["publicationReplacements"] = replacements
+            prompt += "\n对照 publicationReplacements 先计算发布后字数，主标题最多20字，短标题最多8字。"
     sessions = []
-    for suffix in ("", "-schema2"):
+    suffix = ""
+    for attempt in range(2):
         receipt = call(task + suffix, prompt, material)
         sessions.append(receipt["sessionId"])
         payload = {**receipt["result"], "batchId": batch_id, "sourceFingerprint": source_fp,
@@ -241,10 +268,21 @@ def prepare_review_title(batch_id, candidate, utterances, takeaway, call, *,
             if title["title"] in reserved_titles:
                 raise TitleProposalError("主标题与本批已保留标题重复")
         except TitleProposalError as error:
-            if suffix:
-                raise
+            if attempt:
+                raise TitleReviewOutputError(str(error), sessions) from None
+            suffix = "-schema2"
             material = {**material, "validationError": str(error)}
             prompt += "\n按校验反馈调整标题；发布词表可能使词变长，请缩短对应标题并保留原意。"
+            if isinstance(error, TitleLengthError) and error.changes:
+                suffix = "-schema2-lexicon"
+                replacements = dict.fromkeys((change["recognizedTerm"], change["correctedTerm"])
+                                             for change in error.changes)
+                material["publicationLength"] = {
+                    "field": error.changes[0]["field"], "actual": error.published_length, "limit": error.limit,
+                    "replacements": [{"from": source, "to": target} for source, target in replacements],
+                }
+                prompt += ("\n逐处应用 publicationLength 的实际替换后再数长度，中文、英文字母和标点各占1个字符。"
+                           "可以概括原文重点，删掉重复词和列举，为字数留余量。evidence 从正文逐字摘录。")
             continue
         raw = payload["proposals"][0]
         return ({**candidate, "publishTitle": title["title"], "shortTitle": title["shortTitle"],
@@ -270,8 +308,8 @@ def prepare_task(batch_id: str) -> dict:
     candidates = candidate_payload.get("candidates") or []
     from .isolated_topics import enabled as isolated_enabled
     if isolated_enabled(manifest):
-        from .topic_review import load_report
-        candidates = load_report(batch_id)["approvedCandidates"]
+        from .topic_review import load_report, production_candidates
+        candidates = production_candidates(batch_id, load_report(batch_id))
         if not candidates:
             raise SystemExit("没有独立审核通过的选题，不能生成标题")
     if not candidates:
@@ -451,14 +489,18 @@ def apply_proposals(batch_id: str, proposals_path: str | None = None,
         raise SystemExit("选题候选对应的字幕版本已变化，请重新执行 topic_agent prepare/apply")
     candidates = candidate_payload.get("candidates") or []
     from .isolated_topics import enabled as isolated_enabled
+    controller_admitted = None
     if isolated_enabled(manifest):
-        from .topic_review import load_report
-        candidates = load_report(batch_id)["approvedCandidates"]
+        from .topic_review import load_report, production_candidates, controller_selection
+        review_report = load_report(batch_id)
+        controller_admitted = controller_selection(batch_id, review_report)
+        candidates = production_candidates(batch_id, review_report)
         if not candidates:
             raise SystemExit("没有独立审核通过的选题，不能应用标题")
     formula_fp = formula_library_fingerprint()
     publish_lexicon = load_publish_lexicon()
-    if isolated_enabled(manifest) and manifest["isolatedTopics"].get("bodyFirstReview") is True:
+    if (isolated_enabled(manifest) and manifest["isolatedTopics"].get("bodyFirstReview") is True
+            and not controller_admitted):
         if proposals_path:
             raise SystemExit("正文优先审核批次必须使用审核报告中的标题")
         payload = {"batchId": batch_id, "sourceFingerprint": source_fp, "formulaLibraryFingerprint": formula_fp,
@@ -510,7 +552,6 @@ def apply_proposals(batch_id: str, proposals_path: str | None = None,
         from .isolated_topics import human_review_required
         from .topic_review import locked_highlight
         from .review_presentation import presentation, brief_acceptance_reason
-        review_report = load_report(batch_id)
         decisions = {item["topicIndex"]: item for item in review_report["items"]}
         plan_by_index = {item["index"]: item for item in plan}
         for row in rows:
@@ -521,6 +562,10 @@ def apply_proposals(batch_id: str, proposals_path: str | None = None,
                 f"AI结论：要；原因：{brief_acceptance_reason(decisions[row['index']])}；"
                 + ("等待人工二审选题" if human_review_required(manifest) else "等待真人精修字幕"))
             row["highlightContent"] = locked_highlight(plan_by_index[row["index"]], utterances)
+            if controller_admitted:
+                row["status"] = "待选"
+                row["productionProgress"] = "待老师选题"
+                row["progressNote"] = "总控决定进入待选。独立审核结论和疑点保留。"
         from .subtitle_recheck import enabled as recheck_enabled, ROW_KEY, PENDING_TEXT
         if recheck_enabled(manifest):
             for row in rows:
