@@ -58,6 +58,20 @@ def test_normalize_generated_plan_rows_rebuilds_description_and_blocks_body():
         policy.normalize_generated_plan_rows(plan, rows, snapshot)
 
 
+def test_description_matches_final_title_after_one_pass_lexicon_normalization():
+    snapshot = lexicon(("1", "玄学", "Xuan学", ""), ("2", "Xuan学", "另一写法", ""))
+    plan = [{"index": 1, "title": "D1｜玄学方法", "shortTitle": "玄学",
+             "publishTags": ["#玄学", "#方法"]}]
+    rows = [{"index": 1, "content": "正文安全", "highlightContent": "高光安全",
+             "videoDescription": "旧描述"}]
+    normalized_plan, normalized_rows, _ = policy.normalize_generated_plan_rows(plan, rows, snapshot)
+    item = normalized_plan[0]
+    assert item["title"] == "D1｜Xuan学方法" and item["shortTitle"] == "Xuan学"
+    assert item["videoDescription"] == "Xuan学方法\n#Xuan学 #方法"
+    assert normalized_rows[0]["videoDescription"] == item["videoDescription"]
+    assert rows[0]["videoDescription"] == "旧描述"
+
+
 def test_assert_render_plan_clean_aggregates_nested_fields():
     snapshot = lexicon(("1", "玄学", "Xuan学", ""))
     plan = [{

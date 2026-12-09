@@ -2,7 +2,7 @@
 # -*- coding: utf-8 -*-
 """Choose one independently reviewed, immutable sticker placement per clip.
 
-The account selects only the visual asset and approved size. Representative
+The account selects only the visual asset and approved base size. Representative
 frames from the current video are reviewed against fixed candidate zones; one
 sticker zone and one independent subtitle band are selected before rendering. No decision
 is inherited from another video, and no runtime tracking or keyframes exist.
@@ -30,7 +30,7 @@ SCHEMA_VERSION = 10
 POLICY_VERSION = LAYOUT_POLICY["policyVersion"]
 EXPLICIT_REQUIRED_VISUAL_POLICY = POLICY_VERSION
 PROPOSAL_VERSION = 10
-STICKER_SCALE_PERCENTS = (100,)
+STICKER_SCALE_PERCENTS = tuple(LAYOUT_POLICY["scalePercents"])
 ARTIFACT_NAME = "teacher-sticker-layout.json"
 TASK_JSON = "teacher-sticker-task.json"
 TASK_MD = "teacher-sticker-scale-task.md"
@@ -73,6 +73,28 @@ def validate_subtitle_adjustment(band: str, review: object) -> dict | None:
     if not path.is_file() or not isinstance(expected, str) or _file_sha256(path) != expected:
         raise TeacherStickerError("字幕下移例外的静态预览缺失或指纹已变，请重新预检")
     return {**review, "previewPath": str(path.resolve())}
+
+
+def approved_position_shift(manifest: dict) -> int:
+    """Read the one batch-bound 58px layout adjustment approved from preview."""
+    review = manifest.get("titleSizeReview") or {}
+    shift = review.get("stickerShiftDownPx", 0)
+    if shift == 0:
+        return 0
+    if (type(shift) is not int or shift != 58
+            or review.get("version") not in {
+                "title-size-preview-v1", "title-hierarchy-preview-v1"}
+            or review.get("scale") != 0.8
+            or review.get("selectedVersion") != "approved-up50"
+            or review.get("titleMarginV") != 77
+            or review.get("subtitleMarginV") != 422
+            or review.get("subtitleBand") != "lowered"):
+        raise TeacherStickerError("贴片下移只允许使用本批已确认预览的58px位置")
+    path = Path(str(review.get("previewPath") or ""))
+    if (not path.is_file()
+            or _file_sha256(path) != review.get("previewSha256")):
+        raise TeacherStickerError("贴片下移预览缺失或SHA不匹配")
+    return shift
 
 # The account decides the artwork and approved display size only.
 # Horizontal placement is deliberately absent from this mapping.
@@ -184,7 +206,7 @@ def _task_asset(accounts: object, manifest: dict) -> dict:
     binding = manifest.get("renderTask") or {}
     scale = binding.get("teacherStickerScale", 1)
     if type(scale) not in (int, float) or scale != 1:
-        raise TeacherStickerError("老师介绍贴片必须保持100%原尺寸，不能通过缩小避让")
+        raise TeacherStickerError("贴片尺寸基准须为1；避脸缩放须从本条布局候选中审核选择")
     override = binding.get('teacherStickerAsset')
     if override is not None:
         if (not isinstance(override, dict) or not override.get('userInstruction')
@@ -261,10 +283,12 @@ def _video_geometry(source: Path) -> dict:
 def choose_static_placement(asset: dict, canvas_width: int,
                             canvas_height: int, placement_zone: str,
                             face_band: str = "unknown", *,
-                            scale_percent: int = 100) -> dict:
+                            scale_percent: int = 100,
+                            subtitle_band: str = "standard",
+                            approved_shift_down_px: int = 0) -> dict:
     """Turn a pre-render subject decision into one immutable placement."""
-    if type(scale_percent) is not int or scale_percent != 100:
-        raise TeacherStickerError("老师介绍贴片必须保持100%原尺寸，不能通过缩小避让")
+    if type(scale_percent) is not int or scale_percent not in STICKER_SCALE_PERCENTS:
+        raise TeacherStickerError("贴片尺寸须选择100%、90%、80%或70%候选")
     placement_zone = str(placement_zone or "").strip().lower()
     if placement_zone not in PLACEMENT_ZONES:
         raise TeacherStickerError(f"未知老师介绍贴片候选位：{placement_zone}")
@@ -285,22 +309,35 @@ def choose_static_placement(asset: dict, canvas_width: int,
     original_width = min(int(asset["nativeWidth"]),
                          pixel(LAYOUT_POLICY["referenceShortEdge"] * float(asset["configuredWidthRatio"])), max_width)
     original_height = pixel(original_width * int(asset["nativeHeight"]) / int(asset["nativeWidth"]))
-    sticker_width, sticker_height = pixel(original_width * ratio), pixel(original_height * ratio)
+    scale = scale_percent / 100
+    sticker_width = pixel(original_width * scale * ratio)
+    sticker_height = pixel(original_height * scale * ratio)
     edge_safe = asset.get("assetSha256") in LAYOUT_POLICY["edgeSafeAssetSha256"]
     margin_x = 0 if edge_safe else pixel(reference_width * LAYOUT_POLICY["defaultHorizontalMarginRatio"] * ratio)
     x = margin_x if side == "left" else canvas_width - margin_x - sticker_width
-    reference_y = min(max(safe_top, pixel(reference_height * LAYOUT_POLICY["middleTopRatio"])),
-                      safe_bottom - original_height)
-    subtitle_top = (reference_height - pixel(reference_height * SUBTITLE_MARGIN_RATIOS["standard"])
+    if subtitle_band not in SUBTITLE_BANDS:
+        raise TeacherStickerError(f"未知字幕固定带：{subtitle_band}")
+    subtitle_top = (reference_height - pixel(reference_height * SUBTITLE_MARGIN_RATIOS[subtitle_band])
                     - LAYOUT_POLICY["subtitleSafetyLineHeight"])
-    reference_y = min(reference_y, subtitle_top - original_height)
-    y = pixel(reference_y * ratio)
+    # Lower the sticker to the lowest approved safe edge. Keep its bottom fixed
+    # as the size shrinks so the top edge moves down and clears the chin.
+    reference_y = max(safe_top, min(safe_bottom - original_height,
+                                    subtitle_top - original_height))
+    y = pixel((reference_y + original_height) * ratio) - sticker_height
+    if approved_shift_down_px:
+        if type(approved_shift_down_px) is not int or approved_shift_down_px != 58:
+            raise TeacherStickerError("贴片位置超出本批预览批准范围")
+        y += pixel(approved_shift_down_px * ratio)
+        if y + sticker_height > pixel((subtitle_top - 5) * ratio):
+            raise TeacherStickerError("贴片下移后未能在字幕上方保留5px安全间距")
     if vertical_band == "nearchin":
-        if asset['assetId'] != 'feiyi' or (canvas_width, canvas_height) != (1080, 1920):
+        if (scale_percent != 100 or asset['assetId'] != 'feiyi'
+                or (canvas_width, canvas_height) != (1080, 1920)):
             raise TeacherStickerError('此近下巴候选仅适用于菲一老师1080P原尺寸贴片')
         x = 12 if side == 'left' else canvas_width - 12 - sticker_width
         y = 1120
-    vertical_placement = vertical_band
+    vertical_placement = (vertical_band if vertical_band == "nearchin"
+                          else LAYOUT_POLICY["verticalPlacement"])
     short_edge = min(canvas_width, canvas_height)
     if (x < 0 or y < 0 or x + sticker_width > canvas_width
             or y + sticker_height > canvas_height):
@@ -329,6 +366,12 @@ def validate_sticker_subtitle_pair(placement: dict, canvas_width: int,
                                    canvas_height: int,
                                    subtitle_band: str, visible_review=None) -> None:
     """Require the full-width subtitle safety line to sit below the sticker."""
+    if placement.get("previewApproval"):
+        from .sticker_preview_approval import validate
+        validate(placement["previewApproval"], placement)
+        if (canvas_width, canvas_height, subtitle_band) != (720, 1280, "standard"):
+            raise TeacherStickerError("用户确认贴片预览仅适用于720P原位字幕草稿")
+        return
     if str(placement.get('placementZone','')).endswith('-nearchin'):
         from .sticker_visible_fit import validate_visible_fit
         validate_visible_fit(placement,canvas_width,canvas_height,subtitle_band,visible_review)
@@ -547,11 +590,13 @@ def prepare_task(batch_id: str) -> dict:
         candidate_placements = []
         for scale_percent in STICKER_SCALE_PERCENTS:
             for zone in (*LAYOUT_POLICY["placementOrder"], "left-nearchin", "right-nearchin"):
-                if zone.endswith("-nearchin") and (manifest.get("teacherStickerRequired") is not True
+                if zone.endswith("-nearchin") and (scale_percent != 100 or manifest.get("teacherStickerRequired") is not True
                         or manifest.get("subtitleLocked") is not True or asset['assetId'] != 'feiyi'):
                     continue
                 placement = choose_static_placement(
-                    asset, width, height, zone, scale_percent=scale_percent)
+                    asset, width, height, zone, scale_percent=scale_percent,
+                    subtitle_band=(manifest.get("titleSizeReview") or {}).get("subtitleBand", "standard"),
+                    approved_shift_down_px=approved_position_shift(manifest))
                 compatible_bands = ['standard'] if zone.endswith('-nearchin') else compatible_subtitle_bands(placement, width, height)
                 if manifest.get('subtitleLocked') is True:
                     compatible_bands = [band for band in compatible_bands if band=='standard']
@@ -632,13 +677,14 @@ def prepare_task(batch_id: str) -> dict:
             ),
             "placement": (
                 "逐条从 candidatePlacements 中选择 placementZone 和 scalePercent；"
-                "默认选择左侧；仅当左侧遮脸或净空不足时换右侧，并填写leftPlacementRejected。人物左右位置不限制候选侧。"
+                "按100%、90%、80%、70%逐档检查，每档默认左侧；该档左侧遮脸或净空不足才换右侧，并填写leftPlacementRejected。人物左右位置不限制候选侧。"
                 "任务只展示至少存在一个合法字幕下方空间的贴片候选；账号只选素材，绝不继承位置"
             ),
             "scaleFallback": (
-                "只允许100%原尺寸，先检查全部可用位置，通过移动贴片避让，禁止缩小。"
-                "启用时rejectedScalePercents=[]；全部原尺寸位置失败才填[100]；"
-                "原尺寸所有位置失败时disabled=true仅表示申请关闭，须先取得本条用户明确授权，未授权不得编译无贴片视频。"
+                "依次检查100%、90%、80%、70%，每档先左后右；该档两侧均失败再缩小一档，选择最大的安全尺寸。"
+                "缩小保持底边和靠侧位置，贴片仍完整位于字幕上方；不得因缩小放宽3%画高净空。"
+                "rejectedScalePercents填写所有已排除的更大档，例如80%填[100,90]；全失败填[100,90,80,70]。"
+                "全部候选失败时disabled=true仅表示申请关闭，须先取得本条用户明确授权，未授权不得编译无贴片视频。"
                 "账号配置disabledByPolicy也不能代替用户授权，任何关闭都需要本轮授权。"
             ),
             "subtitle": (
@@ -648,7 +694,7 @@ def prepare_task(batch_id: str) -> dict:
             ),
             "subtitlePriority": (
                 "字幕为必选层；没有合法贴片位时停止本条并请求关闭贴片授权，"
-                "不能自动降级为无贴片视频。申请须写明recordId、原因及尝试过的原尺寸位置；用户明确同意后才可记录授权并继续"
+                "不能自动降级为无贴片视频。申请须写明recordId、原因及尝试过的各档左右位置；用户明确同意后才可记录授权并继续"
             ),
             "noReuse": "禁止沿用其他老师、其他选题、同机位或同场景视频的 placementZone；每条提案必须携带本视频独有 evidenceFingerprint",
             "immutable": "每条只作一次判断，禁止输出时间段、轨迹或关键帧",
@@ -669,19 +715,19 @@ def prepare_task(batch_id: str) -> dict:
         f"# 老师介绍贴片人物位置任务｜{batch_id}", "",
         f"- IP：{profile['name']}",
         "逐条查看本视频三张代表帧，独立判断人物位置并选择一个全片固定候选位。", "",
-        "- 正式版和草稿版共用config/teacher-sticker-layout.json；默认靠左，左侧遮脸或净空不足才换右侧。",
+        "- 正式版和草稿版共用config/teacher-sticker-layout.json；默认靠左，左侧遮脸或净空不足才换右侧。贴片底边放到安全区允许的最低位置，不能停在画面中部。",
         "- subjectPosition只记录人物位置，不限制贴片侧；换右侧必须填写leftPlacementRejected={faceClearance:blocked|insufficient-gap|uncertain,reason:具体抽帧原因}。",
         "- 新通用PNG自带文字四周安全留白，左侧x=0，右侧x=画宽-贴片宽，不额外加边距。其他老师素材保留各自安全边距。",
         "- faceBand=upper|middle|lower只记录本视频人脸证据，是否安全按实际抽帧净空判断。",
-        "- 贴片保持100%原尺寸，先检查可用侧的全部位置，优先移动贴片避让；禁止缩小，填写scalePercent=100和placementZone。",
-        "- 启用时rejectedScalePercents=[]。原尺寸全部失败可提交disabled=true、rejectedScalePercents=[100]和原因作为授权申请；此时必须停下询问用户，未获明确授权不得关闭或渲染。",
+        "- 按100%→90%→80%→70%逐档检查，每档先左后右；该档两侧均失败才缩小，选择最大的安全尺寸。所有尺寸均贴安全区下沿；缩小固定底边，顶边下移以避开脸部，仍须完整位于字幕上方。填写scalePercent和placementZone。",
+        "- rejectedScalePercents列出已排除的更大档：100%填[]，90%填[100]，80%填[100,90]，70%填[100,90,80]。全部候选失败才可提交disabled=true、rejectedScalePercents=[100,90,80,70]和原因申请关闭；未获明确授权不得关闭或渲染。",
         "- 字幕优先standard原位，尽量不下移。必要时用lowered（22%底距）须说明原位失败原因并提供真实ASS静态预览路径及SHA；subtitleLocked任务不得调整字幕。所选档必须兼容贴片。",
         "- 字幕安全框必须完整位于贴片下方，二者不得相交，也不允许字幕在贴片上方。程序不会机械移动任一对象。",
         "- 只有本视频三张代表帧里脸部轮廓与所选候选位完全分离，且最窄处仍有至少画面高度 3% 的明显背景空隙，才填写 `faceClearance=clear`。",
         "- `evidenceFingerprint` 由系统按本视频素材、片段范围、三帧哈希和候选位生成，不得删除、替换或借用其他视频的值。",
-        "- 填写所有抽帧中下巴到贴片可见边缘的最小保守距离faceGapPixels，至少ceil(画高×3%)；遮挡、空隙不足或无法确认时检查其余原尺寸位置，不缩小。",
-        "- 左侧失败先审核右侧；两侧均无法满足净空才请求关闭授权，不得自行省略贴片。",
-        "- 账号决定贴图样式和原尺寸；位置按本视频代表帧判断，原尺寸不缩放。",
+        "- 填写所有抽帧中下巴到贴片可见边缘的最小保守距离faceGapPixels，至少ceil(画高×3%)；遮挡、空隙不足或无法确认时检查同档另一侧，再尝试下一尺寸档。缩小不能降低净空门槛。",
+        "- 70%两侧也无法满足净空才请求关闭授权，不得自行省略贴片。",
+        "- 账号决定贴图样式和100%尺寸基准；位置与缩放按本视频代表帧逐档审核，全片固定。",
         "- 填写 confidence（high/medium/low）和简短 reason；任何情况下都不要填写坐标。",
         "- 任何关闭贴片必须先取得本条用户明确同意。申请本身不是同意，Agent不得自行授权；授权绑定批次、记录、本轮任务及证据，输入变化后需重新申请。字幕继续独立保留。", "",
     ]
@@ -846,12 +892,18 @@ def _validate_proposals(payload: dict, plan: list[dict], *,
                 f"D{index} placementZone 必须选择本条任务列出的左侧或右侧候选")
         left_rejected = validate_left_first(placement_zone, raw.get("leftPlacementRejected"))
         scale_percent = raw.get("scalePercent")
-        if type(scale_percent) is not int or scale_percent not in scales:
+        if type(scale_percent) is not int or scale_percent not in scales or scale_percent not in STICKER_SCALE_PERCENTS:
             raise TeacherStickerError(f"D{index} scalePercent 必须选择任务中列出的尺寸档")
-        if scale_percent != 100:
-            raise TeacherStickerError(f"D{index} 贴片必须保持100%原尺寸")
-        if rejected_scales != scales[:scales.index(scale_percent)]:
-            raise TeacherStickerError(f"D{index} 启用贴片时rejectedScalePercents必须为空；禁止缩小")
+        preview_reference = raw.get("previewApproval")
+        if preview_reference is not None:
+            from .sticker_preview_approval import validate as validate_preview
+            candidate = next((c for c in candidates or [] if c.get("candidateId") == raw.get("candidateId")), None)
+            if (disable_task_file != "review-draft-sticker-task.json" or not plans_by_index[index].get("reviewDraft")
+                    or not candidate or candidate.get("previewApproval") != preview_reference):
+                raise TeacherStickerError("贴片预览批准必须来自本条当前草稿候选")
+            validate_preview(preview_reference, candidate, plan=plans_by_index[index])
+        if rejected_scales != ([] if preview_reference is not None else scales[:scales.index(scale_percent)]):
+            raise TeacherStickerError(f"D{index} rejectedScalePercents须按顺序列出两侧均已排除的全部更大尺寸档")
         if candidates is not None and not any(
                 candidate["placementZone"] == placement_zone
                 and candidate["scalePercent"] == scale_percent
@@ -883,6 +935,7 @@ def _validate_proposals(payload: dict, plan: list[dict], *,
             "subtitleBand": subtitle_band,
             "subtitleFaceClearance": subtitle_face_clearance,
             "confidence": confidence, "reason": reason,
+            **({"previewApproval": preview_reference} if preview_reference is not None else {}),
             **({'visibleFitReview':visible_review} if visible_review else {}),
             "visualPolicyVersion": visual_policy or POLICY_VERSION,
             **({"leftPlacementRejected": left_rejected} if left_rejected else {}),
@@ -974,10 +1027,13 @@ def artifact_is_current(batch_id: str, manifest: dict | None = None) -> bool:
                 valid = valid and placement_zone in PLACEMENT_ZONES
                 valid = valid and item.get("placementMode") == "per-clip-static"
                 valid = valid and int(item.get("positionChanges", -1)) == 0
+                valid = valid and item.get("approvedShiftDownPx", 0) == approved_position_shift(manifest)
                 placement = choose_static_placement(
                     asset, int(geometry["canvasWidth"]),
                     int(geometry["canvasHeight"]), placement_zone, face_band,
-                    scale_percent=item["scalePercent"] if policy == POLICY_VERSION else 100)
+            scale_percent=item["scalePercent"] if policy == POLICY_VERSION else 100,
+                    subtitle_band=subtitle_band,
+                    approved_shift_down_px=approved_position_shift(manifest))
                 validate_sticker_subtitle_pair(
                     placement, int(geometry["canvasWidth"]),
                     int(geometry["canvasHeight"]), subtitle_band, item.get('visibleFitReview'))
@@ -1047,13 +1103,16 @@ def apply_proposals(batch_id: str, *, dry_run: bool = False) -> dict:
         placement = choose_static_placement(
             asset, int(geometry["canvasWidth"]),
             int(geometry["canvasHeight"]), decision["placementZone"],
-            decision["faceBand"], scale_percent=decision["scalePercent"])
+            decision["faceBand"], scale_percent=decision["scalePercent"],
+            subtitle_band=decision["subtitleBand"],
+            approved_shift_down_px=approved_position_shift(manifest))
         validate_sticker_subtitle_pair(
             placement, int(geometry["canvasWidth"]),
             int(geometry["canvasHeight"]), decision["subtitleBand"], decision.get('visibleFitReview'))
         items.append({
             "index": index, "recordId": str(base.get("recordId") or ""),
             **asset, **decision, **placement,
+            "approvedShiftDownPx": approved_position_shift(manifest),
             "subtitleMarginV": subtitle_margin_v,
             "sourceIdentity": _source_identity(manifest, source),
             "canvasWidth": int(geometry["canvasWidth"]),

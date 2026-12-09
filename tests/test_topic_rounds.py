@@ -225,8 +225,10 @@ def test_record_round_keys_isolate_new_rows_and_preserve_previous_edits(
     topics.apply_proposals(batch)
     titles.prepare_task(batch)
     p=read_json(directory/titles.PROPOSALS_JSON)
+    from title_method_helpers import method_plan
     p["proposals"]=[{"topicIndex":1,"title":"专业能力来自客户案例","shortTitle":"积累客户案例","formulaId":7,
-                      "evidence":"客户案例体现专业经验","reason":"从实践案例揭示专业能力提升的关键来源"}]
+                      "evidence":"客户案例体现专业经验","reason":"从实践案例揭示专业能力提升的关键来源",
+                      "titlePlan":method_plan("客户案例体现专业经验","专业能力来自客户案例")}]
     write_json(directory/titles.PROPOSALS_JSON,p)
     titles.apply_proposals(batch)
     if not complete_receipt:

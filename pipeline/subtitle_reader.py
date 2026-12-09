@@ -66,6 +66,24 @@ def _fingerprint(value) -> str:
     return hashlib.sha256(payload).hexdigest()
 
 
+def _whole_source_partial_edit_authorization(batch_id: str, record_id: str) -> dict | None:
+    """Return a record-scoped, user-approved exception for a partial word cut."""
+    manifest = read_manifest(batch_id)
+    authorization = ((manifest.get("wholeSourcePartialEditAuthorizations") or {})
+                     .get(str(record_id)))
+    if not isinstance(authorization, dict):
+        return None
+    binding = manifest.get("renderTask") or {}
+    if binding and authorization.get("requestId") != binding.get("requestId"):
+        return None
+    source_text = str(authorization.get("sourceText") or "").strip()
+    approved_text = str(authorization.get("approvedText") or "").strip()
+    if (authorization.get("authorizedBy") != "user" or not source_text
+            or not approved_text or not authorization.get("requestId")):
+        return None
+    return authorization
+
+
 def _clock(hour: str, minute: str, second: str) -> int:
     return int(hour) * 3600 + int(minute) * 60 + int(second)
 
@@ -1017,9 +1035,19 @@ def compile_approved_plan(batch_id: str, rows: list[dict], base_plan: list[dict]
             row, aligned, utterances, clip_index=index,
             body_start_index=first_kept, locked_hook=base.get("hook"), batch_id=batch_id)
         whole_source_range = None
+        whole_source_partial_edit_authorization = None
         if whole_source_duration_ms is not None:
-            if partial_removals or unmapped_partial_deletions or highlight["hook"]:
+            if unmapped_partial_deletions or highlight["hook"]:
                 raise SubtitleReadbackError(f"D{index} 的完整口播须保留所有字幕对应的原音画和原开头")
+            if partial_removals:
+                authorization = _whole_source_partial_edit_authorization(batch_id, record_id)
+                actual_deleted_text = [str(item.get("sourceText") or "").strip()
+                                       for item in partial_removals]
+                if (not authorization or len(partial_removals) != 1
+                        or actual_deleted_text != [authorization["sourceText"]]):
+                    raise SubtitleReadbackError(
+                        f"D{index} 完整口播含未获单独授权的行内删字，拒绝删除对应原音画")
+                whole_source_partial_edit_authorization = authorization
             if (utterances[first_kept]["start_time"] < 0
                     or utterances[last_kept]["end_time"] > whole_source_duration_ms):
                 raise SubtitleReadbackError(f"D{index} 的字幕时间超出完整口播原片边界")
@@ -1070,6 +1098,7 @@ def compile_approved_plan(batch_id: str, rows: list[dict], base_plan: list[dict]
                 "textCorrectionUtteranceIndexes": text_correction_indexes,
                 "partialRemovalRanges": partial_removals,
                 "unmappedLegacyDeletions": unmapped_partial_deletions,
+                "wholeSourcePartialEditAuthorization": whole_source_partial_edit_authorization,
                 "expectedDurationMs": expected_ms,
                 "authoritativeRetime": retime_audit,
             },

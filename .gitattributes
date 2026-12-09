@@ -3,3 +3,5 @@
 /素材/**/*.jpg filter=lfs diff=lfs merge=lfs -text
 /素材/**/*.jpeg filter=lfs diff=lfs merge=lfs -text
 /素材/**/*.png filter=lfs diff=lfs merge=lfs -text
+# Keep the vendored skill bytes stable for the recorded upstream SHA256 values.
+/references/dbs-title-method/upstream/** -text

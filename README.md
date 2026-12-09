@@ -7,8 +7,10 @@ liveclip 把沙龙、直播和长视频加工成可审阅、可追溯的短视�
 ## 从这里开始
 
 - 完整业务与质量规范：[docs/LIVECLIP_WORKFLOW.md](docs/LIVECLIP_WORKFLOW.md)
+- 正式V2（新素材默认，先上传草稿再人工审阅）：[docs/FORMAL_V2_TEST.md](docs/FORMAL_V2_TEST.md)
 - AI 口播＋动态字幕新生产方向（挂起）：[docs/AI_KINETIC_VIDEO_BACKLOG.md](docs/AI_KINETIC_VIDEO_BACKLOG.md)
 - Hermes 执行说明：[HERMES.md](HERMES.md)
+- Hermes技能维护与单向同步：[references/hermes-liveclip-workflow/README.md](references/hermes-liveclip-workflow/README.md)
 - 飞书审核台配置：[docs/feishu-setup.md](docs/feishu-setup.md)
 - 项目内部 Agent 规则：[CLAUDE.md](CLAUDE.md)
 

@@ -7,6 +7,38 @@ from PIL import Image
 from pipeline.config import FFMPEG_BIN, NODE_EXE, ROOT
 
 
+def test_static_sticker_reuses_one_png_and_remains_visible_at_video_end(tmp_path):
+    """PNG EOF must neither truncate the movie nor allocate a cloned-frame queue."""
+    import io
+    video = tmp_path / 'source.mp4'
+    sticker = tmp_path / 'sticker.png'
+    output = tmp_path / 'output.mp4'
+    Image.new('RGBA', (48, 48), (0, 255, 0, 255)).save(sticker)
+    subprocess.run([str(FFMPEG_BIN), '-y', '-loglevel', 'error', '-f', 'lavfi', '-i',
+        'color=c=black:s=128x224:r=10:d=3', '-f', 'lavfi', '-i',
+        'sine=frequency=440:sample_rate=44100:duration=3', '-c:v', 'libx264',
+        '-preset', 'ultrafast', '-threads', '1', '-c:a', 'aac', '-shortest', str(video)], check=True)
+    graph = run_node("""
+      import {buildFilterGraph} from './scripts/runtime/cli/render-semantic-plan.mjs';
+      const timeline=[{kind:'body',durationMs:3000},{kind:'body',durationMs:3000}];
+      const video={width:128,height:224,fps:10,sampleRate:44100,channelLayout:'mono',reviewDraftShortSide:720};
+      const clip={reviewDraft:{},cleanup:{seamSmoothing:{audioFadeMs:0}}};
+      console.log(JSON.stringify(buildFilterGraph({timeline,outputDurationMs:6000},clip,video,null,
+        {width:48,height:48,x:0,y:400})));
+    """)
+    assert 'tpad=' not in graph and 'stop_mode=clone' not in graph
+    subprocess.run([str(FFMPEG_BIN), '-y', '-loglevel', 'error', '-filter_complex_threads', '1',
+        '-threads', '1', '-i', str(video), '-threads', '1', '-i', str(video), '-i', str(sticker),
+        '-filter_complex', graph, '-map', '[vout]', '-map', '[aout]', '-c:v', 'libx264',
+        '-preset', 'ultrafast', '-threads', '1', '-pix_fmt', 'yuv420p', '-c:a', 'aac', str(output)], check=True)
+    for at in (0.4, 5.7):
+        image_bytes = subprocess.check_output([str(FFMPEG_BIN), '-loglevel', 'error', '-ss', str(at),
+            '-i', str(output), '-frames:v', '1', '-f', 'image2pipe', '-vcodec', 'png', '-threads', '1', '-'])
+        frame = Image.open(io.BytesIO(image_bytes)).convert('RGB')
+        red, green, blue = frame.getpixel((10, 410))
+        assert green > 180 and red < 50 and blue < 50
+
+
 @pytest.mark.parametrize('flag,message', [('--formal-preview','需要当前人工终稿批准计划'),
                                         ('--plan-only','仅用于720P草稿静态预检')])
 def test_static_preview_flags_cannot_accept_unapproved_formal_input(tmp_path,flag,message):

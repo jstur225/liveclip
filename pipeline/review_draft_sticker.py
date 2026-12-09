@@ -5,6 +5,7 @@ import argparse
 from pathlib import Path
 
 from . import teacher_sticker as t
+from . import sticker_preview_approval as preview
 from . import review_draft as d
 from .core.job import job_dir, read_manifest
 from .core.utils import read_json, write_json, atomic_write
@@ -20,14 +21,19 @@ POLICY_VERSION = t.POLICY_VERSION
 MINIMUM_FACE_GAP_RATIO = t.MINIMUM_FACE_GAP_RATIO
 
 
-def approved_placement(asset, width, height, placement_zone="left-middle"):
+def approved_placement(asset, width, height, placement_zone="left-middle", *, scale_percent=100):
     """The draft consumes the same proportional placement as production."""
-    return {**t.choose_static_placement(asset, width, height, placement_zone), "scalePercent": 100}
+    return {**t.choose_static_placement(asset, width, height, placement_zone,
+                scale_percent=scale_percent), "scalePercent": scale_percent}
 
 
 def is_approved_placement(placement, width, height):
     try:
-        expected = approved_placement(placement, width, height, placement["placementZone"])
+        if placement.get("previewApproval"):
+            preview.validate(placement["previewApproval"], placement)
+            return (width, height) == (720, 1280)
+        expected = approved_placement(placement, width, height, placement["placementZone"],
+                                      scale_percent=placement.get("scalePercent", 100))
         return all(placement.get(key) == value for key, value in expected.items() if key != "faceBand")
     except (KeyError, TypeError, ValueError, t.TeacherStickerError):
         return False
@@ -56,10 +62,17 @@ def plans_for(batch_id, review_dir=None, record_ids=None, layout_file=None):
     return rows, plans, source
 
 
-def prepare(batch_id, review_dir=None, record_ids=None, layout_file=None):
+def prepare(batch_id, review_dir=None, record_ids=None, layout_file=None, approval_file=None):
     rows, plans, source = plans_for(batch_id, review_dir, record_ids, layout_file)
     manifest = read_manifest(batch_id)
     directory = job_dir(batch_id)
+    return prepare_plans(batch_id, rows, plans, source, manifest, directory,
+                         review_dir=review_dir, layout_file=layout_file, approval_file=approval_file)
+
+
+def prepare_plans(batch_id, rows, plans, source, manifest, directory, *,
+                  review_dir=None, layout_file=None, approval_file=None):
+    """Build the same visual task in an explicitly scoped revision directory."""
     video = Path(manifest["sourcePath"])
     g = t._video_geometry(video)
     width, height = round(g["canvasWidth"] * 2/3), round(g["canvasHeight"] * 2/3)
@@ -86,11 +99,19 @@ def prepare(batch_id, review_dir=None, record_ids=None, layout_file=None):
                            "path": str(path.resolve()), "sha256": t._file_sha256(path), "part": label})
         asset = t._task_asset(plan["account"], manifest)
         candidates = []
-        for zone in t.LAYOUT_POLICY["placementOrder"]:
-            placement = approved_placement(asset, width, height, zone)
-            bands = t.compatible_subtitle_bands(placement, width, height)
-            if bands:
-                candidates.append({**placement, "compatibleSubtitleBands": bands})
+        for scale_percent in t.STICKER_SCALE_PERCENTS:
+            for zone in t.LAYOUT_POLICY["placementOrder"]:
+                placement = approved_placement(asset, width, height, zone, scale_percent=scale_percent)
+                bands = t.compatible_subtitle_bands(placement, width, height)
+                if bands:
+                    candidates.append({**placement, "compatibleSubtitleBands": bands})
+        if approval_file:
+            reference = preview.make_reference(approval_file, batch_id, plan, plans, d.source_identity(batch_id))
+            if reference:
+                approved = preview.validate(reference)
+                base = approved_placement(asset, width, height, "right-middle", scale_percent=80)
+                candidates.append({**base, **approved["geometry"], "widthRatioOfShortEdge": round(approved["geometry"]["width"]/width, 4),
+                    "previewApproval": reference, "compatibleSubtitleBands": ["standard"]})
         for number, candidate in enumerate(candidates, 1):
             candidate["candidateId"] = f"C{number}"
         evidence = fingerprint({"batchId": batch_id, "index": index, "recordId": plan["recordId"],
@@ -107,7 +128,7 @@ def prepare(batch_id, review_dir=None, record_ids=None, layout_file=None):
         "inputFingerprint": fingerprint(rows), "sourceIdentity": d.source_identity(batch_id),
         "reviewDir": str(review_dir) if review_dir else None,
         "recordIds": [r["recordId"] for r in rows], "layoutFile": str(layout_file) if layout_file else None,
-        "items": items}
+        "items": items, "approvalFile": str(Path(approval_file).resolve()) if approval_file else None}
     task["taskFingerprint"] = fingerprint(task)
     write_json(directory / TASK, task)
     old_proposals = read_json(directory / PROPOSALS) if (directory / PROPOSALS).exists() else {}
@@ -117,12 +138,12 @@ def prepare(batch_id, review_dir=None, record_ids=None, layout_file=None):
             "taskFingerprint": task["taskFingerprint"], "items": []})
     lines = ["# 720P审核草稿介绍贴片逐条布局", "", "只做草稿布局，不代表人工字幕批准。每条必须查看本条前/中/后三帧，不能借用其他视频判断。",
         "共用正式版比例布局，默认靠左；仅左侧遮脸或净空不足才换右侧，须填写leftPlacementRejected的faceClearance和具体reason。人物左右位置不限制候选侧。",
-        "逐条看正文前/中/后、高光、正文入口及实际播放0.4秒/5秒/中点/片尾，覆盖片尾近脸姿态。新通用PNG已含文字四周安全留白，左侧x=0，右侧x=画宽-贴片宽，不额外加边距；大小和纵向位置均由1080P基准等比换算。禁止使用旧样式、记录专属坐标或透明边缘豁免。",
-        "每条提案必须选准确candidateId，配套placementZone、scalePercent=100、subtitleBand与其候选一致；rejectedScalePercents=[]。",
+        "逐条看正文前/中/后、高光、正文入口及实际播放0.4秒/5秒/中点/片尾，覆盖片尾近脸姿态。新通用PNG已含文字四周安全留白，左侧x=0，右侧x=画宽-贴片宽，不额外加边距；贴片底边放在字幕安全框上方的最低安全位置，各尺寸由1080P基准等比换算。禁止使用旧样式、记录专属坐标或透明边缘豁免。",
+        "按100%→90%→80%→70%逐档检查，每档先左后右，两侧均失败才缩小。贴片始终贴近安全区下沿；缩小保持底边和靠侧位置，让贴片顶边下移以避开脸部，仍完整位于字幕上方。选择最大的安全尺寸，每条提案须选准确candidateId，placementZone、scalePercent、subtitleBand须与候选一致。",
         "净空至少3%画高，720×1280至少39px；逐帧检查下巴到贴片可见边缘，将最小保守距离填写faceGapPixels。此为抽帧视觉审核，不是全帧自动检测。",
         "贴片必须在字幕上方。字幕优先standard原位；只有确有必要才用lowered底距22%，须填写subtitleAdjustment（originalPositionRejected=true、reason、previewPath、previewSha256），先核对真实ASS静态预览。",
-        "提案使用当前草稿旁路规则；evidenceFingerprint对应本条，scalePercent=100、rejectedScalePercents=[]。",
-        "没有安全贴片位须停止并请求本条关闭贴片授权；未获用户明确同意不能输出无贴片草稿，Agent不得自行同意。", ""]
+        "提案使用当前草稿旁路规则；evidenceFingerprint对应本条，rejectedScalePercents列出所有两侧均失败的更大档，如80%填[100,90]。缩小不得放宽3%画高净空。",
+        "70%两侧也没有安全贴片位才停止并请求本条关闭贴片授权，rejectedScalePercents=[100,90,80,70]；未获用户明确同意不能输出无贴片草稿，Agent不得自行同意。", ""]
     for item in items:
         lines += [f"## D{item['index']} {item['title']}", "", f"画布{width}x{height}；证据{item['evidenceFingerprint']}"]
         lines += [f"- {x['timeMs']}ms：{x['path']}" for x in item["frameEvidence"]]
@@ -140,6 +161,9 @@ def validate_current(batch_id, task, rows, plans):
     if fingerprint(body) != task["taskFingerprint"]:
         raise d.ReviewDraftError("草稿贴片任务指纹不一致")
     for item in task["items"]:
+        for candidate in item.get("candidatePlacements", []):
+            if candidate.get("previewApproval"):
+                preview.validate(candidate["previewApproval"], candidate, plans=plans, source_identity=d.source_identity(batch_id))
         for frame in item["frameEvidence"]:
             if t._file_sha256(Path(frame["path"])) != frame["sha256"]:
                 raise d.ReviewDraftError("草稿贴片视觉证据变更")
@@ -149,9 +173,12 @@ def apply(batch_id, dry_run=False):
     directory = job_dir(batch_id)
     task = read_json(directory / TASK)
     rows, plans, _ = plans_for(batch_id, task["reviewDir"], task["recordIds"], task["layoutFile"])
+    return apply_plans(batch_id, rows, plans, task, read_json(directory / PROPOSALS), directory, dry_run=dry_run)
+
+
+def apply_plans(batch_id, rows, plans, task, payload, directory, *, dry_run=False):
     validate_current(batch_id, task, rows, plans)
     by_index = {x["index"]: x for x in task["items"]}
-    payload = read_json(directory / PROPOSALS)
     raw_by_index = {x["index"]: x for x in payload["items"]}
     chosen = {}
     for index, raw in raw_by_index.items():
@@ -190,8 +217,8 @@ def apply(batch_id, dry_run=False):
     return result
 
 
-def load(batch_id, rows, plans):
-    directory = job_dir(batch_id)
+def load(batch_id, rows, plans, *, directory=None):
+    directory = Path(directory) if directory is not None else job_dir(batch_id)
     task = read_json(directory / TASK)
     validate_current(batch_id, task, rows, plans)
     layout = read_json(directory / LAYOUT)
@@ -208,8 +235,8 @@ def load(batch_id, rows, plans):
         plans, batch_id=batch_id, plan_fp=fingerprint(plans), task_fingerprint=task["taskFingerprint"],
         task_items_by_index={x["index"]: x for x in task["items"]}, subtitle_bands=DRAFT_SUBTITLE_BANDS,
         visual_policy=POLICY_VERSION, disable_authorization_dir=directory, disable_task_file=TASK)
-    if any(x.get("scalePercent") != 100 for x in layout["items"] if x.get("placementMode") != "disabled"):
-        raise d.ReviewDraftError("草稿介绍贴片必须使用用户要求的100%原尺寸")
+    if any(x.get("scalePercent") not in t.STICKER_SCALE_PERCENTS for x in layout["items"] if x.get("placementMode") != "disabled"):
+        raise d.ReviewDraftError("草稿介绍贴片须使用已审核的100%、90%、80%或70%候选")
     for item in layout["items"]:
         if item.get("placementMode") == "disabled":
             continue
@@ -248,9 +275,10 @@ if __name__ == "__main__":
     parser.add_argument("--record-id", action="append")
     parser.add_argument("--layout-file", type=Path)
     parser.add_argument("--dry-run", action="store_true")
+    parser.add_argument("--approval-file", type=Path)
     args = parser.parse_args()
     try:
-        result = prepare(args.job, args.review_dir, args.record_id, args.layout_file) if args.action == "prepare" else apply(args.job, args.dry_run)
+        result = prepare(args.job, args.review_dir, args.record_id, args.layout_file, args.approval_file) if args.action == "prepare" else apply(args.job, args.dry_run)
     except t.StickerDisableAuthorizationRequired as error:
         import json
         print(json.dumps({"status": "awaiting_user_authorization", **error.request}, ensure_ascii=False))

@@ -83,6 +83,29 @@ def prepare(batch, records, request):
     return render_tasks.prepare(batch, records, request, subtitles_approved=True)
 
 
+def test_v2_requires_uploaded_scope_before_preparing_unchanged_formal_task(production):
+    from pipeline import formal_v2 as v2, review_draft_subtitles as cleanup
+    from pipeline.topic_rounds import current_round
+    batch, directory, rows, writes, _ = production
+    manifest = job.read_manifest(batch)
+    manifest['orchestration']['workflowVersion'] = 'v2-test'
+    write_json(directory / 'manifest.json', manifest)
+    with pytest.raises(render_tasks.ProductionConflict, match='草稿上传'):
+        prepare(batch, ['r1'], 'early-formal')
+    state = {'version': 1, 'batchId': batch, 'topicRound': current_round(manifest), 'sourceIdentity': cleanup.source_identity(batch),
+             'phase': 'uploaded', 'passedRecordIds': ['r1'],
+             'uploadedOutputs': [{'recordId': 'r1', 'fileToken': 'draft-token'}]}
+    v2._save(manifest, state)
+    with pytest.raises(render_tasks.ProductionConflict, match='草稿上传'):
+        prepare(batch, ['r2'], 'unreviewed-record')
+    child = prepare(batch, ['r1'], 'reviewed-draft')['batchId']
+    result = job.read_manifest(child)
+    assert result['orchestration']['state'] == 'validating_subtitles'
+    assert 'workflowVersion' not in result['orchestration']
+    assert result['renderTask']['subtitlesApproved'] is True
+    assert rows[0]['content'].endswith('这是第1段完整内容。')
+
+
 def test_teacher_approval_runs_scoped_production_without_rewriting_selection(production):
     batch, directory, rows, writes, _ = production
     rows[0]['status'] = '老师通过'

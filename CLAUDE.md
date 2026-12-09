@@ -2,6 +2,8 @@
 
 完整业务和质量规则以 `docs/LIVECLIP_WORKFLOW.md` 为唯一总说明。Hermes 执行方式见根目录 `HERMES.md`。
 
+新素材默认正式V2，ingest不传版本参数即可；明确使用旧V1时传 `--workflow-version v1`。已有批次按原契约、无版本字段按V1兼容，不自动迁移。V2流程：现有选题及字幕复核后，自动执行现有草稿流程并上传720P审核附件，停止等老师和剪辑看视频、修改“内容”；选题与字幕人工确认后接回原1080P正式后半程。入口、断点和验收见 `docs/FORMAL_V2_TEST.md`；不自动切换旧批次，不将草稿通过视为正式终稿批准。
+
 生产统一入口是 `pipeline.workflow`：素材登记后按顺序完成转录、纠错、选题、标题、飞书推送、高光、人工等待、字幕终稿、标题排版、整批渲染、封面和结果回写。`manifest.json` 是机器状态唯一真源；飞书人工标题、字幕、账号和选题状态是内容唯一真源。
 
 开发模式：仅带 `isolatedTopics` v1 契约的新批次使用独立进程选题与逐条盲审。新登记的 `humanTopicReview=true` 批次中，AI通过项生成标题并以“待选”写入飞书，自动做字幕二次识别与纠错，再等待人工二审选题；人工“选题好了”后冻结选中集合并等待字幕终稿。主会话不得代填独立执行收据，也不运行推送后的旧高光任务。缺少新标记的历史独立批次保留原自动冻结方式。默认关闭，配置和验证见 `docs/ISOLATED_TOPIC_PIPELINE.md`；未知契约禁止回退旧流程。
@@ -22,7 +24,7 @@ Hermes 流程在字幕精修后使用受 run-id 约束的直接整批渲染；�
 | transcriber | 可用 | 抽取音频并用 SenseVoice 转录，输出简体中文和时间轴 |
 | corrector | 可用 | 通读任务包并生成纠错提案；由 `correct_agent` 校验和应用 |
 | topic-finder | 可用 | 按素材内容生成40秒以上、语义完整的候选，不设数量配额；支持整体、独立分点及相邻分点组合，合理重叠须说明差异；可选正文第5秒后的1~3句且总长≤5秒的高光；禁止生成标题 |
-| title-writer | 可用 | 读取候选和75公式，每条只生成一个正式标题；完成后组装完整飞书行 |
+| title-writer | 可用 | 读取完整DBS默认标题方法，比较受众/方向/原句，联合生成主标题与短标题并保存titlePlan；75公式辅助表达，完成后组装完整飞书行 |
 | human-selector | 可用 | 推送完整行、等待人工修改、从飞书读回标题/字幕/状态/账号；不再直接生成旧 selected-plan |
 | subtitle-reader | 可用，西安已实跑 | 把飞书人工终稿编译成唯一录制计划；允许删句，严格校验时间轴，不做语义改写 |
 | title-layout | 可用，西安D1已实跑 | 飞书终稿后决定1~2行语义分行和唯一标黄词；不输出字号，生成带指纹的布局计划 |
@@ -66,7 +68,7 @@ Hermes 流程在字幕精修后使用受 run-id 约束的直接整批渲染；�
 .\.venv-sensevoice\Scripts\python.exe -m pipeline.title_agent apply --job <batch-id>
 ```
 
-`topic_agent` 只输出内容与边界，正式应用后进入 `topic_candidates`；`title_agent` 每条只接受一个可追溯到75公式的标题，完成后才生成 `semantic-plan.json`、`feishu-rows.json` 并进入 `planned`。
+`topic_agent` 只输出内容与边界，正式应用后进入 `topic_candidates`；`title_agent` 在现有调用中执行完整DBS默认方法并代选方向，每条只交一组20字主标题和8字短标题，保存titlePlan的原话、角度及新旧比较；75公式仅辅助表达。视频描述复用最终主标题，完成后才生成 `semantic-plan.json`、`feishu-rows.json` 并进入 `planned`。方法快照与维护说明见 `references/dbs-title-method/README.md`；不新增独立传播复审或人工菜单。
 
 ## 字幕回读与录制契约
 
@@ -147,7 +149,7 @@ Hermes 流程在字幕精修后使用受 run-id 约束的直接整批渲染；�
 | `pipeline.correct_agent` | 本地纠错 Agent 任务、校验、应用和审计 | 可用 |
 | `pipeline.correction_lexicon` | 飞书纠错词表三字段读取、带上下文补词和指纹校验 | 可用 |
 | `pipeline.topic_agent` | 按内容产出的语义选题任务、完整性与合理重叠规则、候选审计 | 可用 |
-| `pipeline.title_agent` | 75公式单标题任务、证据校验、完整飞书行组装 | 可用 |
+| `pipeline.title_agent` | 完整DBS标题方法、主短标题联合生成、titlePlan与证据校验、完整飞书行组装 | 可用 |
 | `pipeline.topics_local` | 旧启发式兼容与通用飞书行函数 | 非默认入口 |
 | `pipeline.sanitize_local` | 词义替换原型 | 未纳入当前流程 |
 | `pipeline.feishu_sync` | 飞书推送；完整回读人工标题/内容/状态/账号（含清空值） | 可用 |

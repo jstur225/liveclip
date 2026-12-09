@@ -72,7 +72,7 @@ def require_passed(batch_id, plans, source):
             raise d.ReviewDraftError("草稿时长检查未回填确认；先运行pipeline.review_draft_duration --job <id> --publish")
 
 
-def _publish(batch_id, row, entry, result, schema):
+def _publish(batch_id, row, entry, result, schema, *, publication_guard=None):
     base, table, _ = d.f._target(batch_id)
     rid = row["recordId"]
     path = f"/bitable/v1/apps/{base}/tables/{table}/records/{rid}"
@@ -124,6 +124,8 @@ def _publish(batch_id, row, entry, result, schema):
             raise d.ReviewDraftError("时长审核上次写入结果未知或已被修改，保留现值，禁止盲目重写")
         if actual != state["beforeFields"]:
             raise d.ReviewDraftError("AI审核结论或意见已被其他人修改，保留现值")
+        if publication_guard:
+            publication_guard()
         state["attempted"] = True
         _save(state_path, state)
         d.f._api("PUT", path, {"fields": state["expectedFields"]})
@@ -138,7 +140,7 @@ def _publish(batch_id, row, entry, result, schema):
     return state
 
 
-def run(batch_id, review_dir=None, record_ids=None, *, publish=False):
+def run(batch_id, review_dir=None, record_ids=None, *, publish=False, publication_guard=None):
     directory = job_dir(batch_id)
     entries = {x["recordId"]: x for x in read_json(directory / c.PLAN)["items"]}
     passed, review_fp = d.review_passes(batch_id, review_dir)
@@ -175,12 +177,14 @@ def run(batch_id, review_dir=None, record_ids=None, *, publish=False):
     schema = list(d.f._selection_fields(base, table)) if publish else []
     results = []
     for row in selected:
+        if publication_guard:
+            publication_guard()
         entry = cleaned[row["recordId"]]
         plan = d.compile_plan(row, source, manifest, kept_utterance_indexes=entry["keptUtteranceIndexes"],
                               cleanup_fingerprint=entry["entryFingerprint"])
         result = assess(plan, source)
         if publish:
-            _publish(batch_id, row, entry, result, schema)
+            _publish(batch_id, row, entry, result, schema, publication_guard=publication_guard)
         results.append({"recordId": row["recordId"], "index": row["index"],
                         "entryFingerprint": entry["entryFingerprint"], **result, "published": publish})
     previous = read_json(directory / REPORT).get("items", []) if (directory / REPORT).exists() else []

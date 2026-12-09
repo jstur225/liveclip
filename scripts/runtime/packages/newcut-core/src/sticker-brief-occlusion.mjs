@@ -17,12 +17,25 @@ export function validateBriefOcclusion(sticker) {
   }
   const scope = receipt.scope;
   const frames = scope?.exceptedFrames;
+  const override = scope?.explicitThreeSampleApproval;
+  let maximum = 2;
+  if (override !== undefined) {
+    if (!override || typeof override !== "object" || Array.isArray(override)
+      || canonical(Object.keys(override).sort()) !== canonical(["authorizationContext", "frameIndices", "userReply"])
+      || !Array.isArray(frames) || frames.length !== 3
+      || canonical(override.frameIndices) !== canonical(frames.map(x => x.frameIndex).sort((a, b) => a - b))
+      || typeof override.authorizationContext !== "string" || !override.authorizationContext.trim()
+      || override.userReply !== receipt.userReply) {
+      throw new Error("三帧例外缺少准确帧编号、用户问题上下文或实际回复");
+    }
+    maximum = 3;
+  }
   if (!special || receipt.approvedBy !== "user" || receipt.decision !== "allow-brief-occlusion"
     || !String(receipt.userReply || "").trim() || !/^[a-zA-Z0-9_-]+$/.test(scope?.batchId || "")
     || scope.index !== sticker.index || scope.recordId !== sticker.recordId
     || scope.evidenceFingerprint !== sticker.evidenceFingerprint || !/^[a-f0-9]{64}$/.test(scope.taskFingerprint || "")
-    || !Number.isInteger(scope.totalSampleFrames) || !Array.isArray(frames) || frames.length < 1 || frames.length > 2
-    || scope.totalSampleFrames - frames.length < 8 || new Set(frames.map(x => x.frameIndex)).size !== frames.length
+    || !Number.isInteger(scope.totalSampleFrames) || !Array.isArray(frames) || frames.length < 1 || frames.length > maximum
+    || scope.totalSampleFrames - frames.length < 10 - maximum || new Set(frames.map(x => x.frameIndex)).size !== frames.length
     || sticker.faceGapPixelsScope !== "non-excepted-sampled-frames"
     || frames.some(x => !Number.isInteger(x.frameIndex) || x.frameIndex < 1 || x.frameIndex > scope.totalSampleFrames
       || !Number.isInteger(x.sourceTimeMs) || !Number.isInteger(x.outputTimeMs) || !/^[a-f0-9]{64}$/.test(x.sourceFrameSha256 || ""))

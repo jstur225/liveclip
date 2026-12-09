@@ -2,8 +2,8 @@
 # -*- coding: utf-8 -*-
 """本地标题 Agent：为每条语义候选生成唯一正式标题。
 
-标题 Agent 在选题候选完成后运行。它读取每条最终片段和 75 公式库，内部可以
-比较多个公式，但输出契约只允许每条一个标题。完成后才生成 semantic-plan、
+标题 Agent 在选题候选完成后运行。它读取每条最终片段和 75 公式库，在同一次
+调用内比较主标题/短标题组合，只提交一组最终文案。完成后才生成 semantic-plan、
 feishu-rows 和完整审阅稿，并把 stage 推进到 planned。
 """
 from __future__ import annotations
@@ -22,6 +22,7 @@ from .core.utils import ms_to_clock, read_json, write_json
 from .ip_profiles import profile_from_manifest
 from .publish_text_policy import (
     active_replacements,
+    build_video_description,
     load_publish_lexicon,
     record_job_policy_report,
     rewrite_generated_text,
@@ -29,6 +30,7 @@ from .publish_text_policy import (
 from .topic_agent import (ACCOUNT_FIXED_TAGS, ACCOUNTS, CANDIDATES_JSON,
                           source_fingerprint)
 from .topics_local import build_feishu_rows, material_type_from_manifest
+from . import title_method
 
 
 TASK_JSON = "title-task.json"
@@ -38,6 +40,51 @@ PLAN_JSON = "semantic-plan.json"
 FEISHU_ROWS_JSON = "feishu-rows.json"
 REVIEW_MD = "选题审阅稿.md"
 FORMULA_LIBRARY = ROOT / ".claude" / "skills" / "topic" / "dbs-xhs-title.md"
+
+# Shared by body-first review, legacy file tasks and derived-topic generation.
+# These are writing instructions within the existing call, not another gate.
+TITLE_WRITING_RULES = (
+    "任务状态：已拍好的长视频，当前切片正文和边界已锁定，不补拍、不改正文；"
+    "本流水线已授权你在同一次生成内代选方向，直接交付一组主标题与视频号短标题。",
+    "先通读完整切片，写清整段提供的故事、判断、解释或体验，再找具体受众及其处境。"
+    "面向陌生观众，区分为什么停下和为什么继续，不把内容强行改成教程。",
+    "记录输入原标题、原文强句，以及不可轻易丢失的数字、事件、经历和反差。"
+    "审核takeaway、核心观点与理由只是背景，避免把‘讲者谈/称/认为’等第三人称审核摘要直接当发布文案。",
+    "按完整DBS方法比较可兑现方向：原说法先进入比较，再逐个判断能否删去非必要行业限定、"
+    "换成观众日常说法或连接正文已出现的更广问题。每个方向写清谁在意、为什么看、正文何处兑现；"
+    "保留1～4个真正不同的方向，不把同义改写或只讲某一小段当成完整切片的新方向，不凑数。",
+    "同时比较受众关切、原素材辨识度、正文兑现与账号商业目标。原句有吸引力且能兑现时，"
+    "新标题须有明确优势才替换；只因更完整、更平稳、更抽象而改写则保留原句。",
+    "方向确定后先写自然完整的中文，再压为主标题最多20字、短标题最多8字（标点、数字、字母均计数），"
+    "简体中文、不含Emoji和D编号。短标题独立可读，同主题并保留看点，不机械截取主标题前8字。"
+    "压字数不静默丢掉选定的核心数字、冲突和主体；必要时换更简单的完整命题。",
+    "允许不影响主旨的概括、强调与次要条件省略，不默认加入‘自述/据称/认为’等审稿限定。"
+    "只在会误导核心理解、夸大交易承诺、把个案当普遍保证时补最短必要语境，保留个人说法的不确定性；"
+    "原文第一人称经历可沿用，不冒用第一人称，不虚构数字、经历、收入、疗效或因果。",
+    "写后遮住正文和另一标题，检查各自主题可懂、措辞自然、仍有继续看的理由且完整正文能兑现。"
+    "只提交最好的一组最终文案；方向示例仅存入titlePlan过程记录，不作为多条待发布标题。"
+    "视频描述由程序使用最终主标题及现有Tag组装，模型不另写描述。",
+    "75公式只作角度选定后的表达参考，不替代DBS判断；不为凑张力项数夸大。"
+    "reason用大白话说明观众为什么愿意看，不能只写‘准确概括’或‘保留讲者视角’。",
+)
+
+
+def title_writing_instructions() -> str:
+    method, _ = title_method.load_method()
+    adapter = "\n".join(f"- {rule}" for rule in TITLE_WRITING_RULES)
+    return (adapter + "\n\n以下为完整DBS默认方法原文及所需参考文件：\n" + method
+        + "\n\n## 本流水线执行约定（资料中的交互和平台默认值按此适配）\n" + adapter
+        + "\n本任务只处理同一已锁定切片的主标题、8字短标题；不用发方向菜单或等待人工，"
+          "不生成封面、口播、多平台版本，不开子任务或独立传播复审。正文证据须逐字摘录。"
+          "不输出备选发布标题；在最终proposal内增加titlePlan，记录本次实际选择依据，结构如下：\n"
+        + json.dumps(title_method.PLAN_SCHEMA, ensure_ascii=False))
+
+
+def title_generation_fingerprint() -> str:
+    payload = {"methodSource": title_method.load_method()[1], "rules": TITLE_WRITING_RULES,
+               "schema": title_method.PLAN_SCHEMA}
+    return hashlib.sha256(json.dumps(payload, ensure_ascii=False, sort_keys=True).encode("utf-8")).hexdigest()
+
 
 FORMULA_TYPES = (
     (1, 6, "认知冲突"),
@@ -63,6 +110,7 @@ class TitleLengthError(TitleProposalError):
     def __init__(self, message: str, title: str, limit: int, changes: list[dict]):
         super().__init__(message)
         self.published_length = len(title)
+        self.published_text = title
         self.limit = limit
         self.changes = changes
 
@@ -119,7 +167,7 @@ def _content_lines(utterances: list, candidate: dict) -> list[str]:
 
 def validate_title_payload(payload: dict, candidates: list, utterances: list, *,
                            batch_id: str, source_fp: str, formula_fp: str,
-                           publish_lexicon=None) -> list[dict]:
+                           publish_lexicon=None, require_method_plan=False) -> list[dict]:
     if payload.get("batchId") != batch_id:
         raise TitleProposalError("batchId 不匹配")
     if payload.get("sourceFingerprint") != source_fp:
@@ -214,6 +262,11 @@ def validate_title_payload(payload: dict, candidates: list, utterances: list, *,
             "evidence": evidence,
             "reason": reason,
         }
+        if require_method_plan or "titlePlan" in item:
+            try:
+                result["titlePlan"] = title_method.validate_plan(item.get("titlePlan"), clip_text)
+            except ValueError as error:
+                raise TitleProposalError(f"D{topic_index} {error}") from None
         if title_changes or short_title_changes:
             result["publishTextChanges"] = [*title_changes, *short_title_changes]
         results.append(result)
@@ -232,10 +285,9 @@ def prepare_review_title(batch_id, candidate, utterances, takeaway, call, *,
     formula_fp = formula_library_fingerprint()
     source_fp = source_fingerprint(utterances)
     prompt = (
-        "根据锁定的直播切片正文准备一个正式主标题（最多20字）和一个短标题（最多8字）。"
-        "标题要兑现正文已经讲出的具体收获。个人判断保留主语或适用条件，转述的说法不要包装成定律，"
-        "不许诺正文没有讲出的答案。已有标题贴合正文并符合规格时保留，否则根据正文重拟对应字段。"
-        "不得使用已占用标题。标题用简体中文，不带D编号或Emoji，不改正文。参考公式库，禁止为了公式夸大。"
+        "根据锁定的直播切片正文，在本次生成内一起优化正式主标题和视频号短标题。\n"
+        + title_writing_instructions()
+        + "\n不得使用已占用标题。"
         '返回JSON {"proposals":[{"topicIndex":编号,"title":"标题","shortTitle":"短标题",'
         '"formulaId":1到75,"evidence":"支持标题的连续正文原话","reason":"至少6字的具体理由"}]}。\n'
         + FORMULA_LIBRARY.read_text(encoding="utf-8"))
@@ -243,6 +295,9 @@ def prepare_review_title(batch_id, candidate, utterances, takeaway, call, *,
                 "body": source_rows(utterances, candidate["startUtteranceIndex"], candidate["endUtteranceIndex"]),
                 "title": candidate.get("publishTitle"), "shortTitle": candidate.get("shortTitle"),
                 "reservedTitles": list(reserved_titles)}
+    method_fp = title_generation_fingerprint()
+    material["titleMethod"] = {"version": title_method.VERSION, "fingerprint": method_fp}
+    material["account"] = candidate.get("account", [])
     if publish_lexicon is not None:
         context = "\n".join([takeaway, material["title"] or "", material["shortTitle"] or "",
                              *(row["text"] for row in material["body"])])
@@ -264,24 +319,32 @@ def prepare_review_title(batch_id, candidate, utterances, takeaway, call, *,
         try:
             title, = validate_title_payload(payload, [candidate], utterances, batch_id=batch_id,
                                             source_fp=source_fp, formula_fp=formula_fp,
-                                            publish_lexicon=publish_lexicon)
+                                            publish_lexicon=publish_lexicon, require_method_plan=True)
             if title["title"] in reserved_titles:
                 raise TitleProposalError("主标题与本批已保留标题重复")
         except TitleProposalError as error:
             if attempt:
                 raise TitleReviewOutputError(str(error), sessions) from None
             suffix = "-schema2"
-            material = {**material, "validationError": str(error)}
+            material = {**material, "validationError": str(error), "previousResult": receipt["result"]}
             prompt += "\n按校验反馈调整标题；发布词表可能使词变长，请缩短对应标题并保留原意。"
-            if isinstance(error, TitleLengthError) and error.changes:
-                suffix = "-schema2-lexicon"
+            prompt += "上一轮结果见previousResult，只修具体不合格项，保留已经选定的方向、原文数字和其他合格字段。"
+            if isinstance(error, TitleLengthError) and error.limit == 8:
+                prompt += "本次仅短标题超长，保持上一轮主标题逐字不变，只缩短shortTitle。"
+            if isinstance(error, TitleLengthError):
+                if error.changes:
+                    suffix = "-schema2-lexicon"
                 replacements = dict.fromkeys((change["recognizedTerm"], change["correctedTerm"])
                                              for change in error.changes)
                 material["publicationLength"] = {
-                    "field": error.changes[0]["field"], "actual": error.published_length, "limit": error.limit,
+                    "field": "视频号短标题" if error.limit == 8 else "标题",
+                    "actual": error.published_length, "limit": error.limit,
                     "replacements": [{"from": source, "to": target} for source, target in replacements],
                 }
+                material["publicationCharacters"] = list(error.published_text)
                 prompt += ("\n逐处应用 publicationLength 的实际替换后再数长度，中文、英文字母和标点各占1个字符。"
+                           "阿拉伯数字每一位也各占1字符，例如200占3字，不是1字；publicationCharacters已逐字拆开。"
+                           f"当前实际{error.published_length}字，上限{error.limit}字，至少删{error.published_length-error.limit}字，不能返回原超长文本。"
                            "可以概括原文重点，删掉重复词和列举，为字数留余量。evidence 从正文逐字摘录。")
             continue
         raw = payload["proposals"][0]
@@ -334,19 +397,21 @@ def prepare_task(batch_id: str) -> dict:
         "sourceFingerprint": source_fp,
         "formulaLibraryPath": str(FORMULA_LIBRARY.relative_to(ROOT)).replace("\\", "/"),
         "formulaLibraryFingerprint": formula_fp,
+        "titleMethodFingerprint": title_generation_fingerprint(),
         "publishLexiconFingerprint": publish_lexicon.fingerprint,
         "topicCount": len(candidates),
         "policy": {
             "ip": {"id": profile["id"], "name": profile["name"]},
             "output": "每条选题只输出一个最终标题和一个8字内短标题",
-            "formula": "内部匹配多个公式后只提交最合适的一个；必须标注 1~75 的公式编号",
+            "formula": "先完成DBS受众/角度/原句比较，再用75公式辅助表达，标注1~75公式编号",
+            "writing": list(TITLE_WRITING_RULES),
             "quality": [
                 "标题不超过20字（含标点）",
                 "标题必须能由片段原文支持，不虚构数字、结果或身份",
-                "保留悬念、扩大话题、击中真实痛点，至少具备两项张力",
+                "针对相关观众突出一个正文已兑现的具体看点，传播表达以writing要求为准",
                 "标题正文不带 D 编号，编号由程序统一添加",
                 "标题和短标题均不得包含Emoji",
-                "短标题根据最终标题提炼，正文不超过8字且不带D编号",
+                "短标题与最终主标题同主题，独立可读且保留看点，不机械截短；不超过8字且不带D编号",
                 "标题、短标题和主题Tag禁止输出纠错词表识别词，必须使用批准纠正词",
             ],
             "publishLexiconMappings": publish_mappings,
@@ -360,6 +425,7 @@ def prepare_task(batch_id: str) -> dict:
         "topicRoundKey": current_round(manifest)["key"],
         "sourceFingerprint": source_fp,
         "formulaLibraryFingerprint": formula_fp,
+        "titleMethodFingerprint": task["titleMethodFingerprint"],
         "publishLexiconFingerprint": publish_lexicon.fingerprint,
         "proposals": [],
     })
@@ -368,6 +434,7 @@ def prepare_task(batch_id: str) -> dict:
         f"- 选题：{len(candidates)} 条", "- 每条只提交一个最终标题，不输出备选。",
         "- 同时提交一个根据标题提炼的短标题，短标题≤8字。",
         "- 标题与短标题均禁止Emoji；标题必须匹配75公式之一并提供原文证据。", "",
+        "## 主标题与视频号短标题联合写作要求", "", title_writing_instructions(), "",
         "- 禁止重新生成以下识别词；必须使用箭头右侧批准写法：",
         *(f"  - `{item['recognizedTerm']}` → `{item['correctedTerm']}`"
           for item in publish_mappings), "",
@@ -412,13 +479,9 @@ def _final_plan(candidates: list, titles: list,
                 publish_changes.extend(changes)
         if len(set(publish_tags)) != len(publish_tags):
             raise TitleProposalError(f"D{index} 词表替换后发布Tag重复")
-        video_description = f"{title['title']}\n{' '.join(publish_tags)}"
-        if publish_lexicon is not None:
-            video_description, description_changes = rewrite_generated_text(
-                video_description, publish_lexicon, field="视频号视频描述",
-                context={"index": index})
-            if publish_changes is not None:
-                publish_changes.extend(description_changes)
+        # Both components already use their final publication spelling. A
+        # second rewrite of the assembled description can diverge from title.
+        video_description = build_video_description(title["title"], publish_tags)
         plan.append({
             "index": index,
             "title": f"D{index}｜{title['title']}",
@@ -444,6 +507,7 @@ def _final_plan(candidates: list, titles: list,
                 "formulaType": title["formulaType"],
                 "evidence": title["evidence"],
                 "reason": title["reason"],
+                **({"titlePlan": title["titlePlan"]} if "titlePlan" in title else {}),
             },
         })
     return plan
@@ -510,11 +574,14 @@ def apply_proposals(batch_id: str, proposals_path: str | None = None,
     else:
         payload = read_json(proposals_path or str(directory / PROPOSALS_JSON))
     require_current_round(manifest, candidate_payload, payload)
+    method_fp = payload.get("titleMethodFingerprint")
+    if method_fp is not None and method_fp != title_generation_fingerprint():
+        raise SystemExit("DBS标题方法在prepare后已变化，请重新prepare")
     try:
         titles = validate_title_payload(
             payload, candidates, utterances, batch_id=batch_id,
             source_fp=source_fp, formula_fp=formula_fp,
-            publish_lexicon=publish_lexicon)
+            publish_lexicon=publish_lexicon, require_method_plan=method_fp is not None)
     except TitleProposalError as ex:
         raise SystemExit(f"标题提案校验失败，未写入任何结果：{ex}") from None
     profile = profile_from_manifest(manifest)
@@ -582,7 +649,8 @@ def apply_proposals(batch_id: str, proposals_path: str | None = None,
         "topics": len(plan),
         "titles": len(titles),
         "topicMethod": "local_semantic_agent",
-        "titleMethod": "local_formula_agent_single_best",
+        "titleMethod": ("dbs_full_method_single_call" if all("titlePlan" in title for title in titles)
+                        else "local_formula_agent_single_best"),
     })
     return report
 

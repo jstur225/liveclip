@@ -26,6 +26,40 @@ def test_ai_draft_compile_does_not_create_human_approval():
     assert plan["cleanup"]["enabled"] is False
 
 
+def test_v2_publication_guard_stops_attachment_after_upload_if_paused(tmp_path, monkeypatch):
+    from pipeline import review_draft_sticker as stickers
+    row = {'recordId': 'r1', 'index': 1}
+    plan = {'index': 1, 'recordId': 'r1', 'subtitles': {},
+            'reviewDraft': {'wholeSentenceCleanup': {'entryFingerprint': 'cleanup'}}}
+    monkeypatch.setattr(d, 'job_dir', lambda *a: tmp_path)
+    monkeypatch.setattr(d, 'read_manifest', lambda *a: {'sourcePath': 'source.mp4'})
+    monkeypatch.setattr(d, 'inventory', lambda *a: ([row], 'review'))
+    monkeypatch.setattr(d, 'source_identity', lambda *a: {'source': 'immutable'})
+    monkeypatch.setattr(d, 'compile_cleaned_plans', lambda *a: [plan])
+    monkeypatch.setattr(d, 'fingerprint', lambda *a: 'cache-key')
+    monkeypatch.setattr(d.f, '_target', lambda *a: ('base', 'table', {}))
+    monkeypatch.setattr(d.f, '_selection_fields', lambda *a: [{'field_name': '审核草稿', 'type': 17}])
+    monkeypatch.setattr(stickers, 'load', lambda *a: {1: {'placementMode': 'disabled',
+        'disableAuthorization': {}, 'evidenceFingerprint': 'evidence', 'subtitleMarginV': 320,
+        'subtitleBand': 'standard'}})
+    write_json(tmp_path / 'semantic-source.json', {'result': {'utterances': []}})
+    media = {'sha256': 'same-encoded-bytes'}
+    write_json(tmp_path / 'review-drafts/D1-cache-key/render-receipt.json',
+               {'videoFile': str(tmp_path / 'cached.mp4'), 'media': media})
+    monkeypatch.setattr(d, 'probe', lambda *a: media)
+    uploads = []
+    monkeypatch.setattr(d, 'upload_media', lambda *a: uploads.append('uploaded') or 'token')
+    monkeypatch.setattr(d, 'attach', lambda *a: pytest.fail('paused job must not attach'))
+    checks = []
+    def guard():
+        checks.append(len(checks))
+        if len(checks) == 3:
+            raise d.ReviewDraftError('paused before attachment')
+    with pytest.raises(d.ReviewDraftError, match='paused'):
+        d._run('batch', publish=True, publication_guard=guard)
+    assert uploads == ['uploaded'] and len(checks) == 3
+
+
 @pytest.mark.parametrize("change", [None, "edited_body", "bad_word_times", "other_record"])
 def test_draft_compiles_audited_phrase_hook_without_weakening_source_checks(tmp_path, monkeypatch, change):
     text = "原话高光。后面还有解释。"
@@ -310,7 +344,8 @@ def test_old_right_record_exceptions_are_retired(record_id):
 
 
 @pytest.mark.parametrize("zone", ["left-middle", "right-middle"])
-def test_plan_only_generates_real_ass_without_encoding_video(tmp_path, zone):
+@pytest.mark.parametrize("scale", [100, 70])
+def test_plan_only_generates_real_ass_without_encoding_video(tmp_path, zone, scale):
     from pipeline import teacher_sticker as t, review_draft_sticker as s
     from pipeline.config import FFMPEG_BIN
     video = tmp_path / "source.mp4"
@@ -324,12 +359,16 @@ def test_plan_only_generates_real_ass_without_encoding_video(tmp_path, zone):
         step = (row["end_time"] - row["start_time"]) / len(row["text"])
         row["words"] = [{"text": char, "start_time": round(row["start_time"] + i*step),
                          "end_time": round(row["start_time"] + (i+1)*step)} for i,char in enumerate(row["text"])]
-    plan = d.compile_plan(d.view(record()), source, {})
+    long_title = "讲者谈课程价值：设计、带领与陪伴"
+    row = record()
+    row["fields"]["标题"] = "D1｜" + long_title
+    plan = d.compile_plan(d.view(row), source, {},
+        title_lines=["讲者谈课程价值：", "设计、带领与陪伴"], highlight_phrase="课程价值")
     asset = t.resolve_account_asset(["商学院商业号"])
-    plan["teacherSticker"] = {**asset, **s.approved_placement(asset, 720, 1280, zone), "canvasWidth": 720,
+    plan["teacherSticker"] = {**asset, **s.approved_placement(asset, 720, 1280, zone, scale_percent=scale), "canvasWidth": 720,
         "canvasHeight": 1280, "evidenceFingerprint": "a" * 64, "subjectPosition": "center", "faceBand": "middle",
         "faceClearance": "clear", "subtitleBand": "standard", "subtitleFaceClearance": "clear", "subtitleMarginV": 320,
-        "visualPolicyVersion": s.POLICY_VERSION, "scalePercent": 100, "faceGapPixels": 39,
+        "visualPolicyVersion": s.POLICY_VERSION, "scalePercent": scale, "faceGapPixels": 39,
         "confidence": "high", "reason": "仅生成真实字幕预检文件",
         "leftPlacementRejected": {"faceClearance": "blocked", "reason": "左侧抽帧遮住下巴"}}
     plan["reviewDraft"]["stickerRequired"] = True
@@ -347,6 +386,20 @@ def test_plan_only_generates_real_ass_without_encoding_video(tmp_path, zone):
     assert not list(output.glob("*.mp4"))
     ass = Path(resolved["subtitleFile"]).read_text(encoding="utf-8")
     assert "客户需要什么" in ass and ",320,1" in ass
+    assert len([line for line in ass.splitlines() if line.startswith("Dialogue: 1")]) == 2
+    assert resolved["titleLayout"]["lines"][0]["text"] == plan["titleLines"][0]
+    if zone == "left-middle" and scale == 100:
+        # The exact old V2 bug must fail at the real renderer, even if width
+        # measurement is disabled; valid layout above generated two ASS rows.
+        broken = {**plan, "titleLines": [long_title],
+                  "subtitles": {**plan["subtitles"], "measureTitleWidth": False}}
+        write_json(plans, [broken])
+        rejected = subprocess.run([str(NODE_EXE), str(ROOT / "scripts/newcut.mjs"), "render",
+            "--video", str(video), "--transcript", str(transcript), "--plan", str(plans),
+            "--output", str(tmp_path / "rejected-title"), "--review-draft", "720p"],
+            cwd=ROOT, capture_output=True)
+        assert rejected.returncode != 0 and "必须是2行" in rejected.stderr.decode("utf-8")
+        assert not list((tmp_path / "rejected-title").glob("*.mp4"))
     # Exercise the real draft graph with a late hook, then body from time zero.
     plan["hook"] = {"startUtteranceIndex": 1, "endUtteranceIndex": 1, "reason": "晚段原话高光"}
     write_json(plans, [plan])

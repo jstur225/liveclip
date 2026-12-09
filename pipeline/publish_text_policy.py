@@ -45,6 +45,12 @@ class PublishTextPolicyError(RuntimeError):
     """Publication copy violates the approved correction lexicon."""
 
 
+def build_video_description(final_title: str, publish_tags: list[str]) -> str:
+    """Assemble final publication fields without generating or rewriting copy."""
+    display_title = TITLE_PREFIX_RE.sub("", final_title).strip()
+    return f"{display_title}\n{' '.join(publish_tags)}".rstrip()
+
+
 def load_publish_lexicon(
         client: CorrectionLexiconClient | None = None) -> LexiconSnapshot:
     """Read the current live correction lexicon."""
@@ -216,8 +222,55 @@ def validate_publish_value(field: str, value: object) -> None:
             raise PublishTextPolicyError(f"视频号短标题替换后超过8字：{text}")
 
 
+def apply_approved_content_display_corrections(
+        text: str, corrections: list[dict], allowed_mappings: dict[str, str], *,
+        index: int = 0) -> tuple[str, list[dict]]:
+    """Apply an explicitly approved, batch-scoped spelling correction to generated transcript display copy."""
+    output = text
+    changes: list[dict] = []
+    for correction in corrections:
+        source = correction.get("recognizedTerm")
+        target = correction.get("correctedTerm")
+        expected = correction.get("occurrences")
+        context_terms = correction.get("contextTerms")
+        if (not isinstance(source, str) or not source or not isinstance(target, str) or not target
+                or allowed_mappings.get(source) != target
+                or type(expected) is not int or expected <= 0
+                or not isinstance(context_terms, list) or not context_terms
+                or any(not isinstance(term, str) or not term for term in context_terms)):
+            raise PublishTextPolicyError("批次口播显示纠正规则未获当前词表批准或结构无效")
+        actual = output.count(source)
+        if actual != expected:
+            raise PublishTextPolicyError(
+                f"D{index} 的批准显示纠正{source}数量变化：预期{expected}处，实际{actual}处")
+        lines = output.splitlines(keepends=True)
+        changed_lines = []
+        occurrences = 0
+        for line_no, line in enumerate(lines, 1):
+            count = line.count(source)
+            if not count:
+                continue
+            if not any(term.casefold() in line.casefold() for term in context_terms):
+                raise PublishTextPolicyError(
+                    f"D{index} 的批准显示纠正{source}不在指定语境中")
+            updated = line.replace(source, target)
+            lines[line_no - 1] = updated
+            occurrences += count
+            changed_lines.append({"line": line_no, "before": line.rstrip("\r\n"),
+                                  "after": updated.rstrip("\r\n")})
+        if occurrences != expected:
+            raise PublishTextPolicyError(f"D{index} 的批准显示纠正未完整应用")
+        output = "".join(lines)
+        changes.append({"index": index, "field": "内容", "recognizedTerm": source,
+                        "correctedTerm": target, "occurrences": occurrences,
+                        "contextTerms": list(context_terms), "lines": changed_lines})
+    return output, changes
+
+
 def normalize_generated_plan_rows(plan: list[dict], rows: list[dict],
-                                  snapshot: LexiconSnapshot) -> tuple[list[dict], list[dict], list[dict]]:
+                                  snapshot: LexiconSnapshot, *,
+                                  approved_content_corrections: list[dict] | None = None
+                                  ) -> tuple[list[dict], list[dict], list[dict]]:
     """Normalize all generated publishing metadata before the first Feishu push."""
     normalized_plan = copy.deepcopy(plan)
     normalized_rows = copy.deepcopy(rows)
@@ -246,11 +299,9 @@ def normalize_generated_plan_rows(plan: list[dict], rows: list[dict],
         validate_publish_value("标题", title)
         validate_publish_value("视频号短标题", short_title)
         display_title = TITLE_PREFIX_RE.sub("", title).strip()
-        description = f"{display_title}\n{' '.join(tags)}".rstrip()
-        description, description_matches = rewrite_generated_text(
-            description, snapshot, field="视频号视频描述", context={"index": index})
+        description = build_video_description(title, tags)
         changes.extend([
-            *title_matches, *short_matches, *tag_matches, *description_matches,
+            *title_matches, *short_matches, *tag_matches,
         ])
         item["title"] = title
         item["titleLines"] = [display_title]
@@ -261,6 +312,11 @@ def normalize_generated_plan_rows(plan: list[dict], rows: list[dict],
         row["shortTitle"] = short_title
         row["publishTags"] = tags
         row["videoDescription"] = description
+        if approved_content_corrections:
+            row["content"], content_changes = apply_approved_content_display_corrections(
+                str(row.get("content") or ""), approved_content_corrections,
+                snapshot.known, index=index)
+            changes.extend(content_changes)
 
     residuals = scan_publish_fields(
         normalized_rows,

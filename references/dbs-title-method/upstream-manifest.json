@@ -1,0 +1,21 @@
+{
+  "skill": "dbs-title-cover-intro",
+  "source": "C:\\Users\\Win11\\.agents\\skills\\dbs-title-cover-intro",
+  "snapshotDate": "2026-11-27",
+  "files": {
+    "SKILL.md": "12bdac4442ac1ccb8980c48c56d915c0f0fe87d54b2567e63f76ac1fe83ffce7",
+    "references/angle-development.md": "567f77dc2469e364878ffc9439356cc7a72a201e3c51fd255451e0c7ed2ee420",
+    "references/angle-discovery-fast.md": "d595dbf54b123d4a9b4954081f80badaa925878062508b6498aaea4ed99be0ea",
+    "references/angle-theory-sources.md": "c4d5513b21d8c542ee02622a250ea2e9d219ede60f3e5249976dc4328eaf6567",
+    "references/candidate-selection.md": "a82f89d8089a1966c9544990a07c348c727c8ac2b94095f6f4990695bc7bb8ea",
+    "references/cover-title.md": "f7dceb8c6eeba0c638efc794e9a07725363ff811b2b9c2eb9bd6335d6e99ba0e",
+    "references/material-selection.md": "3baceca23a267af9a0f7d12838d8c81eae402fabf0201d15303827d0d415fc22",
+    "references/module-handoff.md": "292cd7b6ae071d6dac482349aec11d1c5097c9f68700d44c1aa6e660ddaeed24",
+    "references/opening-continuity.md": "8478c1a050adedcd8b2eaba362fcc2ee37a218a26e1e88eb0b068082eb59d378",
+    "references/production-state.md": "200c7eb178a8b7ece6440e22e6c908d4c0378e6d0381d5dbeb4b2d1d0e6885a8",
+    "references/promise-check.md": "0099701647b070a0a71d2dcaf643324e0b6bd4a83600e9f28e47868a97c58c27",
+    "references/title-surfaces.md": "5345ef98788df36508c5bc40b5c71b7a7b1cc3c5c3df1a793162c9caf144ccd1",
+    "references/topic-ladder.md": "f4aec528abca080a33e82f9dafee6f12f4c3668a97f89b28f8e45348791c03d3",
+    "references/writing-rules.md": "ff4d4e2e5a03855eac8e14c805bd4efd491cb990f983296da44f41215e4df43c"
+  }
+}

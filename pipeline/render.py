@@ -383,7 +383,7 @@ def load_teacher_sticker_layout(batch_id: str, directory: Path,
                                 manifest: dict,
                                 plan: list[dict]) -> tuple[dict[int, dict], str]:
     """Load the source/account-bound fixed sticker layout for every clip."""
-    from .teacher_sticker import (ARTIFACT_NAME, TeacherStickerError,
+    from .teacher_sticker import (ARTIFACT_NAME, LAYOUT_POLICY, TeacherStickerError,
                                   validate_left_first,
                                   artifact_fingerprint,
                                   artifact_is_current)
@@ -445,7 +445,9 @@ def load_teacher_sticker_layout(batch_id: str, directory: Path,
         zone_vertical = placement_zone.rsplit("-", 1)[1]
         if layout.get("anchor") != zone_anchor:
             raise RenderGateError(f"D{index} 固定候选位与贴片横向坐标不一致")
-        if layout.get("verticalPlacement") != zone_vertical:
+        expected_vertical = ("nearchin" if zone_vertical == "nearchin"
+                             else LAYOUT_POLICY["verticalPlacement"])
+        if layout.get("verticalPlacement") != expected_vertical:
             raise RenderGateError(f"D{index} 固定候选位与贴片纵向坐标不一致")
         face_band = str(layout.get("faceBand") or "")
         if face_band not in {"upper", "middle", "lower", "unknown"}:
@@ -502,6 +504,7 @@ def apply_teacher_sticker_layout(plan: list[dict], layouts: dict[int, dict],
                     "nativeWidth", "nativeHeight", "configuredWidthRatio", "subtitleAdjustment", "visibleFitReview", "leftPlacementRejected"):
             if key in layout:
                 item["teacherSticker"][key] = copy.deepcopy(layout[key])
+        item["teacherSticker"]["approvedShiftDownPx"] = layout.get("approvedShiftDownPx", 0)
         item["teacherStickerLayoutFingerprint"] = layout_fingerprint
     return result
 
@@ -521,10 +524,27 @@ def apply_render_policy(plan: list[dict],
             item["hook"] = copy.deepcopy(highlights[int(item["index"])])
         cleanup = dict(item.get("cleanup") or {})
         whole_source = "wholeSourceRange" in item
+        whole_source_partial_authorization = (
+            (item.get("approvalAudit") or {}).get(
+                "wholeSourcePartialEditAuthorization"))
+        authorized_whole_source_partial_cut = False
         if whole_source:
-            if item.get("hook") or cleanup.get("removeSourceRangesMs") or cleanup.get("removeUtteranceRanges"):
+            partial_ranges = cleanup.get("removeSourceRangesMs") or []
+            if item.get("hook") or cleanup.get("removeUtteranceRanges"):
                 raise RenderGateError(f"D{item.get('index')} 完整口播不能含裁切或前置高光")
-            cleanup["enabled"] = False
+            if partial_ranges:
+                authorization = whole_source_partial_authorization or {}
+                source_text = str(authorization.get("sourceText") or "").strip()
+                approved_text = str(authorization.get("approvedText") or "").strip()
+                if (len(partial_ranges) != 1
+                        or str(partial_ranges[0].get("sourceText") or "").strip() != source_text
+                        or authorization.get("authorizedBy") != "user"
+                        or not source_text or not approved_text
+                        or not authorization.get("requestId")):
+                    raise RenderGateError(
+                        f"D{item.get('index')} 完整口播含未获本任务单独授权的行内删字")
+                authorized_whole_source_partial_cut = True
+            cleanup["enabled"] = authorized_whole_source_partial_cut
         existing_ranges = [
             dict(value) for value in cleanup.get("removeSourceRangesMs") or []
             if not str(value.get("reason") or "").startswith("FSMN-VAD")
@@ -561,7 +581,7 @@ def apply_render_policy(plan: list[dict],
                 "minNoSpeechMs": 1000,
                 "comparison": "strictly_greater",
                 "keepNoSpeechMs": 0,
-                "removeAudioAndVideo": not whole_source,
+                "removeAudioAndVideo": not whole_source or authorized_whole_source_partial_cut,
                 "artifactFingerprint": speech_activity_fp,
                 "rangesApplied": len(speech_ranges),
                 "removedMs": sum(
@@ -616,8 +636,15 @@ def apply_reviewed_title_size(plan: list[dict], review: dict | None) -> list[dic
     """Apply a user's approved size preview without changing captions or artwork."""
     if not review:
         return plan
-    if review.get("version") != "title-size-preview-v1" or review.get("scale") != 0.8:
-        raise RenderGateError("标题字号预览参数无效")
+    version = review.get("version")
+    if version == "title-size-preview-v1":
+        if review.get("scale") != 0.8:
+            raise RenderGateError("标题字号预览参数无效")
+    elif version == "title-hierarchy-preview-v1":
+        if review.get("scale") != 0.8 or review.get("subtitleScale") != 0.7:
+            raise RenderGateError("标题主副层级预览参数无效")
+    else:
+        raise RenderGateError("标题字号预览版本无效")
     for prefix in ("preview", "baselinePlan"):
         path = Path(str(review.get(prefix + "Path") or ""))
         if not path.is_file() or hashlib.sha256(path.read_bytes()).hexdigest() != review.get(prefix + "Sha256"):
@@ -630,8 +657,28 @@ def apply_reviewed_title_size(plan: list[dict], review: dict | None) -> list[dic
         if item.get("titleLines") != old.get("titleLines"):
             raise RenderGateError("标题文字或分行与字号预览不一致")
         subtitles = item["subtitles"]
-        subtitles["titleWidthRatio"] = 0.64
-        subtitles["titleLineFontSizes"] = [round(line["fontSize"] * 0.8) for line in old["titleLayout"]["lines"]]
+        if version == "title-size-preview-v1":
+            baseline_lines = old["titleLayout"]["lines"]
+            subtitles["titleWidthRatio"] = 0.64
+            subtitles["titleLineFontSizes"] = [round(line["fontSize"] * 0.8) for line in baseline_lines]
+        else:
+            if len(item.get("titleLines") or []) != 2:
+                raise RenderGateError("主副标题预览必须包含两行标题")
+            main_chars = len(re.sub(r"^[，。！？、；：,.!?\s]+|[，。！？、；：,.!?\s]+$", "", str(item["titleLines"][0])))
+            subtitle_chars = len(re.sub(r"^[，。！？、；：,.!?\s]+|[，。！？、；：,.!?\s]+$", "", str(item["titleLines"][1])))
+            if main_chars < 1 or subtitle_chars < 1:
+                raise RenderGateError("主副标题预览包含空标题行")
+            main_ratio = float(review.get("mainWidthRatio", 0.64))
+            if not 0.4 <= main_ratio <= 0.8:
+                raise RenderGateError("主标题预览宽度比例无效")
+            ratios = [main_ratio, round(main_ratio * review["subtitleScale"] * subtitle_chars / main_chars, 4)]
+            subtitles["titleWidthRatio"] = ratios[0]
+            subtitles["titleLineWidthRatios"] = ratios
+        if "titleMarginV" in review:
+            margin = review["titleMarginV"]
+            if type(margin) is not int or margin < 0:
+                raise RenderGateError("标题预览确认的顶部位置参数无效")
+            subtitles["titleMarginV"] = margin
         item["titleSizeReview"] = copy.deepcopy(review)
     return result
 

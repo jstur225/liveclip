@@ -134,16 +134,11 @@ def _load_approved(batch_id: str) -> tuple:
     return directory, approved, fingerprint
 
 
-def prepare_task(batch_id: str) -> dict:
-    manifest = read_manifest(batch_id)
-    if manifest.get("stage") not in {"subtitle_approved", "layout_ready"}:
-        raise TitleLayoutError(
-            f"批次 {batch_id} 当前 stage={manifest.get('stage')}，"
-            "标题布局只允许在 subtitle_approved/layout_ready 生成")
-    directory, approved, approved_fp = _load_approved(batch_id)
-    geometry = _video_geometry(manifest)
+def build_layout_task(plan: list[dict], *, batch_id: str, plan_fp: str,
+                      geometry: dict, fingerprint_field="approvedPlanFingerprint") -> dict:
+    """Shared semantic layout instructions for formal and unapproved drafts."""
     items = []
-    for item in approved:
+    for item in plan:
         title = str(item.get("title") or "").strip()
         items.append({
             "index": int(item["index"]),
@@ -155,10 +150,10 @@ def prepare_task(batch_id: str) -> dict:
             "keywords": list(item.get("keywords") or []),
             "titleAudit": copy.deepcopy(item.get("titleAudit") or {}),
         })
-    task = {
+    return {
         "version": 1,
         "batchId": batch_id,
-        "approvedPlanFingerprint": approved_fp,
+        fingerprint_field: plan_fp,
         "policyVersion": POLICY_VERSION,
         "videoGeometry": geometry,
         "instructions": {
@@ -175,6 +170,18 @@ def prepare_task(batch_id: str) -> dict:
         "items": items,
         "generatedAt": time.strftime("%Y-%m-%d %H:%M:%S"),
     }
+
+
+def prepare_task(batch_id: str) -> dict:
+    manifest = read_manifest(batch_id)
+    if manifest.get("stage") not in {"subtitle_approved", "layout_ready"}:
+        raise TitleLayoutError(
+            f"批次 {batch_id} 当前 stage={manifest.get('stage')}，"
+            "标题布局只允许在 subtitle_approved/layout_ready 生成")
+    directory, approved, approved_fp = _load_approved(batch_id)
+    geometry = _video_geometry(manifest)
+    task = build_layout_task(approved, batch_id=batch_id, plan_fp=approved_fp, geometry=geometry)
+    items = task["items"]
     existing_by_index = {}
     existing_path = directory / SELECTION_JSON
     if existing_path.exists():
@@ -218,10 +225,11 @@ def prepare_task(batch_id: str) -> dict:
 
 def validate_layout_payload(payload: dict, approved: list[dict], *,
                             batch_id: str, approved_fp: str,
-                            max_lines: int = 2) -> list[dict]:
+                            max_lines: int = 2,
+                            fingerprint_field="approvedPlanFingerprint") -> list[dict]:
     if payload.get("batchId") != batch_id:
         raise TitleLayoutError("标题布局 batchId 不匹配")
-    if payload.get("approvedPlanFingerprint") != approved_fp:
+    if payload.get(fingerprint_field) != approved_fp:
         raise TitleLayoutError("标题布局对应的飞书终稿已经变化")
     if payload.get("policyVersion") != POLICY_VERSION:
         raise TitleLayoutError("标题布局策略版本已经变化，请重新生成任务")

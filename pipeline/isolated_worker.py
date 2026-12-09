@@ -5,6 +5,7 @@ import contextlib
 import io
 import json
 import os
+import platform
 import sys
 from pathlib import Path
 import time
@@ -41,6 +42,17 @@ def parse_result(text: str) -> dict:
     return value
 
 
+def _disable_windows_wmi_probe() -> None:
+    """Use platform's local Windows fallback inside this worker process.
+
+    Newer Python versions may block on the optional WMI probe during Hermes
+    imports. Disabling that provider preserves platform's own OS/version
+    detection through sys.getwindowsversion and the registry.
+    """
+    if sys.platform == "win32" and hasattr(platform, "_wmi"):
+        platform._wmi = None
+
+
 def execute(request: dict) -> dict:
     started = time.monotonic()
     diagnostic = Path(request["diagnosticDirectory"]) if request.get("diagnosticDirectory") else None
@@ -51,6 +63,7 @@ def execute(request: dict) -> dict:
                 "sessionId": request["sessionId"], "pid": os.getpid(), "stage": name,
                 "seconds": round(time.monotonic() - started, 2)}), encoding="utf-8")
     stage("load_hermes_environment")
+    _disable_windows_wmi_probe()
     sys.path.insert(0, request["hermesRepo"])
     from hermes_cli.env_loader import load_hermes_dotenv
     load_hermes_dotenv()

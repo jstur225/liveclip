@@ -18,17 +18,23 @@ def node_result(source):
 @pytest.mark.parametrize("account", list(t.ASSET_BY_ACCOUNT))
 @pytest.mark.parametrize("canvas", [(1080, 1920), (1920, 1080)])
 @pytest.mark.parametrize("zone", ["left-middle", "right-middle"])
-def test_formal_and_draft_share_proportional_geometry_and_node_contract(account, canvas, zone):
+@pytest.mark.parametrize("scale", [100, 90, 80, 70])
+def test_formal_and_draft_share_proportional_geometry_and_node_contract(account, canvas, zone, scale):
     asset = t.resolve_account_asset([account])
     width, height = canvas
-    formal = t.choose_static_placement(asset, width, height, zone)
+    formal = t.choose_static_placement(asset, width, height, zone, scale_percent=scale)
     small_width, small_height = round(width * 2 / 3), round(height * 2 / 3)
-    small = draft.approved_placement(asset, small_width, small_height, zone)
+    small = draft.approved_placement(asset, small_width, small_height, zone, scale_percent=scale)
     for key in ("x", "y", "width", "height"):
         assert abs(small[key] - formal[key] * 2 / 3) <= 1
     for placement, w, h in ((formal, width, height), (small, small_width, small_height)):
         t.validate_sticker_subtitle_pair(placement, w, h, "standard")
-        sticker = {**asset, **placement, "scalePercent": 100,
+        original = t.choose_static_placement(asset, w, h, zone)
+        assert placement['y'] + placement['height'] == original['y'] + original['height']
+        if scale < 100:
+            assert placement['y'] > original['y']
+            assert placement['width'] < original['width']
+        sticker = {**asset, **placement, "scalePercent": scale,
                    "visualPolicyVersion": t.POLICY_VERSION, "canvasWidth": w, "canvasHeight": h,
                    "faceGapPixels": t.minimum_face_gap_pixels(h), "subtitleBand": "standard",
                    "subtitleMarginV": t.subtitle_margin_for_band(h, "standard"),
@@ -92,7 +98,8 @@ def test_encoder_rejects_drift_stale_policy_and_unreviewed_right_side(mutation):
     assert node_result(script) is True
 
 
-def test_draft_prepare_apply_load_has_both_sides_and_keeps_right_clearance_evidence(tmp_path, monkeypatch):
+@pytest.mark.parametrize("scale", [100, 90, 80, 70])
+def test_draft_prepare_apply_load_has_both_sides_and_keeps_right_clearance_evidence(tmp_path, monkeypatch, scale):
     from pipeline import review_draft as d
     from pipeline.core.utils import read_json, write_json
     video = tmp_path / "source.mp4"
@@ -119,22 +126,33 @@ def test_draft_prepare_apply_load_has_both_sides_and_keeps_right_clearance_evide
     task = draft.prepare("batch")
     assert len(task["items"][0]["frameEvidence"]) == 10
     candidates = task["items"][0]["candidatePlacements"]
-    assert [c["placementZone"] for c in candidates] == ["left-middle", "right-middle"]
+    assert [(c["scalePercent"], c["placementZone"]) for c in candidates] == [
+        (s, z) for s in t.STICKER_SCALE_PERCENTS for z in ["left-middle", "right-middle"]]
     assert candidates[0]["x"] == 0 and candidates[1]["x"] == 467
     proposal = read_json(tmp_path / draft.PROPOSALS)
     assert proposal["items"] == []
-    proposal["items"] = [{"index": 1, "candidateId": "C2", "placementZone": "right-middle",
-        "scalePercent": 100, "evidenceFingerprint": task["items"][0]["evidenceFingerprint"],
+    selected = next(c for c in candidates if c['scalePercent'] == scale and c['placementZone'] == 'right-middle')
+    rejected = list(t.STICKER_SCALE_PERCENTS[:t.STICKER_SCALE_PERCENTS.index(scale)])
+    proposal["items"] = [{"index": 1, "candidateId": selected['candidateId'], "placementZone": "right-middle",
+        "scalePercent": scale, "rejectedScalePercents": rejected, "evidenceFingerprint": task["items"][0]["evidenceFingerprint"],
         "subjectPosition": "left", "faceBand": "middle", "faceClearance": "clear", "faceGapPixels": 39,
         "subtitleBand": "standard", "subtitleFaceClearance": "clear", "confidence": "high",
         "reason": "左侧片尾遮脸，右侧十帧净空均达标",
         "leftPlacementRejected": {"faceClearance": "blocked", "reason": "左侧片尾抽帧遮住下巴"}}]
     write_json(tmp_path / draft.PROPOSALS, proposal)
+    if scale < 100:
+        proposal['items'][0]['rejectedScalePercents'] = []
+        write_json(tmp_path / draft.PROPOSALS, proposal)
+        with pytest.raises(t.TeacherStickerError, match='rejectedScalePercents'):
+            draft.apply('batch', dry_run=True)
+        proposal['items'][0]['rejectedScalePercents'] = rejected
+        write_json(tmp_path / draft.PROPOSALS, proposal)
     draft.apply("batch", dry_run=True)
     assert not (tmp_path / draft.LAYOUT).exists()
     draft.apply("batch")
     item = draft.load("batch", rows, plans)[1]
-    assert item["x"] == 467 and item["leftPlacementRejected"] == proposal["items"][0]["leftPlacementRejected"]
+    assert item["x"] == selected['x'] and item['scalePercent'] == scale
+    assert item["leftPlacementRejected"] == proposal["items"][0]["leftPlacementRejected"]
     modified = read_json(tmp_path / draft.LAYOUT)
     modified["items"][0]["x"] -= 8
     modified["layoutFingerprint"] = t._fingerprint(modified["items"])

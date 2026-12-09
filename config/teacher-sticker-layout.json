@@ -1,7 +1,9 @@
 {
-  "policyVersion": "teacher-sticker-left-first-proportional-v13",
+  "policyVersion": "teacher-sticker-left-first-lower-safe-band-v15",
+  "scalePercents": [100, 90, 80, 70],
   "referenceShortEdge": 1080,
-  "middleTopRatio": 0.5208333333333334,
+  "verticalAnchor": "safe-bottom-edge",
+  "verticalPlacement": "lower",
   "safeTopRatio": 0.4,
   "safeBottomRatio": 0.69,
   "defaultHorizontalMarginRatio": 0.05,

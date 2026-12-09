@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import { validatePreviewApproval, verifyPreviewAss, verifyPreviewSource } from "../packages/newcut-core/src/sticker-preview-approval.mjs";
 import { execFile } from "node:child_process";
 import { createHash } from "node:crypto";
 import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
@@ -472,10 +473,12 @@ function assFilter(assPath) {
   return `ass='${escapeFilterPath(assPath)}':fontsdir='${escapeFilterPath(BUNDLED_FONT_DIR)}'`;
 }
 
-async function resolveTeacherSticker(clip, video) {
+async function resolveTeacherSticker(clip, video, assPath, sourcePath) {
   const value = clip.teacherSticker;
   if (!value) return null;
   await verifyBriefOcclusionFile(value, PROJECT_ROOT);
+  const previewFit = validatePreviewApproval(value, clip);
+  if (previewFit) { verifyPreviewAss(value, assPath); verifyPreviewSource(value, sourcePath); }
   if (value.placementMode !== "per-clip-static" || Number(value.positionChanges) !== 0) {
     throw new Error(`切片 ${clip.index} 的老师介绍贴片必须全程固定且零位置变化`);
   }
@@ -495,8 +498,10 @@ async function resolveTeacherSticker(clip, video) {
     throw new Error(`切片 ${clip.index} 的老师介绍贴片缺少逐视频固定候选位`);
   }
   const [zoneSide, zoneVertical] = value.placementZone.split("-");
+  const expectedVerticalPlacement = zoneVertical === "nearchin"
+    ? "nearchin" : STICKER_LAYOUT_POLICY.verticalPlacement;
   if (value.anchor !== `${zoneSide}-middle`
-    || value.verticalPlacement !== zoneVertical) {
+    || value.verticalPlacement !== expectedVerticalPlacement) {
     throw new Error(`切片 ${clip.index} 的逐视频固定候选位与实际贴片位置不一致`);
   }
   validateStickerLeftFirst(value);
@@ -575,11 +580,11 @@ async function resolveTeacherSticker(clip, video) {
   if (clip.reviewDraft?.stickerRequired && !matchesApprovedDraftStickerStyle(value)) {
     throw new Error(`切片 ${clip.index} 的贴片不符合当前素材布局，请重新预检`);
   }
-  if (!visibleFit && Math.max(fields.y, subtitleTop)
+  if (!visibleFit && !previewFit && Math.max(fields.y, subtitleTop)
     < Math.min(fields.y + fields.height, subtitleBottom)) {
     throw new Error(`切片 ${clip.index} 的贴片与字幕纵向安全带相交`);
   }
-  if (!visibleFit && subtitleTop < fields.y + fields.height) {
+  if (!visibleFit && !previewFit && subtitleTop < fields.y + fields.height) {
     throw new Error(`切片 ${clip.index} 的字幕安全带必须完整位于贴片下方`);
   }
   return { ...value, ...fields, resolvedPath: assetPath };
@@ -638,7 +643,7 @@ async function measureRenderedTitleLine(clip, video, lineText, fontSize, measure
 }
 
 async function resolveMeasuredTitleLayout(clip, video, measureDir, indexLabel) {
-  if (titleDisabled(clip.title) || clip.subtitles?.measureTitleWidth === false) return null;
+  if (titleDisabled(clip.title)) return null;
   const title = String(clip.title || clip.coreViewpoint || "").trim();
   const titleLines = Array.isArray(clip.titleLines)
     ? clip.titleLines.map(line => String(line || "").trim()).filter(Boolean)
@@ -646,6 +651,12 @@ async function resolveMeasuredTitleLayout(clip, video, measureDir, indexLabel) {
   if (!titleLines.length || titleLines.length > 2 || titleLines.join("") !== title) {
     throw new Error(`切片 ${clip.index} 缺少可还原飞书标题的1~2行语义布局`);
   }
+  const visibleTitleLength = Array.from(title.replace(/[\s，。！？、；：,.!?;:‘’“”'"()\[\]【】《》…—~·]+/gu, "")).length;
+  const requiredLines = video.width >= video.height || visibleTitleLength <= 8 ? 1 : 2;
+  if (titleLines.length !== requiredLines) {
+    throw new Error(`切片 ${clip.index} 标题有${visibleTitleLength}个有效字符，当前画幅必须是${requiredLines}行；请先完成标题布局`);
+  }
+  if (clip.subtitles?.measureTitleWidth === false) return null;
   const ratio = Number(clip.subtitles?.titleWidthRatio || 0.8);
   const targetWidth = video.width * ratio;
   const probeFontSize = Math.round(100 * Math.min(video.width, video.height) / 1080);
@@ -657,14 +668,22 @@ async function resolveMeasuredTitleLayout(clip, video, measureDir, indexLabel) {
   );
   const tolerancePx = Math.max(6, Math.round(video.width * 0.01));
   const reviewedSizes = clip.subtitles?.titleLineFontSizes;
+  const reviewedRatios = clip.subtitles?.titleLineWidthRatios;
   if (reviewedSizes !== undefined && (!clip.titleSizeReview || !Array.isArray(reviewedSizes)
     || reviewedSizes.length !== titleLines.length
     || reviewedSizes.some(size => !Number.isInteger(size) || size < 1 || size > maxFontSize))) {
     throw new Error("已确认的逐行标题字号参数无效");
   }
+  if (reviewedRatios !== undefined && (!clip.titleSizeReview || !Array.isArray(reviewedRatios)
+    || reviewedRatios.length !== titleLines.length
+    || reviewedRatios.some(value => !Number.isFinite(Number(value))
+      || Number(value) <= 0 || Number(value) > 0.8))) {
+    throw new Error("已确认的逐行标题宽度参数无效");
+  }
   const measuredLines = [];
   for (let lineIndex = 0; lineIndex < titleLines.length; lineIndex += 1) {
     const lineText = titleLines[lineIndex];
+    const lineTargetWidth = video.width * Number(reviewedRatios?.[lineIndex] ?? ratio);
     const measurePath = join(
       measureDir, `title-measure-${indexLabel}-${lineIndex + 1}.ass`);
     let fontSize = reviewedSizes?.[lineIndex] ?? probeFontSize;
@@ -673,19 +692,19 @@ async function resolveMeasuredTitleLayout(clip, video, measureDir, indexLabel) {
     // 每一行独立做最多四轮比例校准，不能用最长行的字号反推另一行。
     for (let iteration = 0; iteration < 4; iteration += 1) {
       if (reviewedSizes) break;
-      if (Math.abs(measured.width - targetWidth) <= 2) break;
+      if (Math.abs(measured.width - lineTargetWidth) <= 2) break;
       const next = Math.max(1, Math.min(
         maxFontSize,
-        Math.round(fontSize * targetWidth / measured.width),
+        Math.round(fontSize * lineTargetWidth / measured.width),
       ));
       if (next === fontSize) break;
       fontSize = next;
       measured = await measureRenderedTitleLine(
         clip, video, lineText, fontSize, measurePath);
     }
-    if (Math.abs(measured.width - targetWidth) > tolerancePx) {
+    if (Math.abs(measured.width - lineTargetWidth) > tolerancePx) {
       throw new Error(
-        `切片 ${clip.index} 标题第${lineIndex + 1}行实测宽度 ${measured.width}px，未达到目标 ${Math.round(targetWidth)}±${tolerancePx}px`,
+        `切片 ${clip.index} 标题第${lineIndex + 1}行实测宽度 ${measured.width}px，未达到目标 ${Math.round(lineTargetWidth)}±${tolerancePx}px`,
       );
     }
     measuredLines.push({
@@ -694,7 +713,7 @@ async function resolveMeasuredTitleLayout(clip, video, measureDir, indexLabel) {
       measuredWidth: measured.width,
       measuredHeight: measured.height,
       measureCanvasWidth: measured.measureCanvasWidth,
-      targetWidth: Math.round(targetWidth),
+      targetWidth: Math.round(lineTargetWidth),
       measuredRatio: Number((measured.width / video.width).toFixed(4)),
       measureFile: measurePath,
     });
@@ -721,6 +740,7 @@ async function resolveMeasuredTitleLayout(clip, video, measureDir, indexLabel) {
     highlightPhrase: String(clip.titleHighlightPhrase || ""),
     targetWidth: Math.round(targetWidth),
     targetRatio: ratio,
+    targetLineRatios: reviewedRatios || titleLines.map(() => ratio),
     tolerancePx,
   };
 }
@@ -919,14 +939,14 @@ export function buildFilterGraph(editPlan, clip, video, assPath, teacherSticker 
   filters.push(`[vcat]${clip.reviewDraft ? "" : scaleFilter + ","}fps=${video.fps.toFixed(3)}[vscaled]`);
   let videoLabel = "vscaled";
   if (teacherSticker) {
-    const stickerDuration = Math.ceil(editPlan.outputDurationMs / 1000) + 1;
+    // Decode one PNG frame and let overlay retain it. Expanding the still into
+    // a full-duration tpad/fps stream can queue thousands of RGBA frames while
+    // interleave/concat is waiting for other inputs (observed OOM on input #29).
     filters.push(
-      `[${draftInputs.size}:v]scale=${teacherSticker.width}:${teacherSticker.height},format=rgba,`
-      + `tpad=stop_mode=clone:stop_duration=${stickerDuration},`
-      + `fps=${video.fps.toFixed(3)}[teachersticker]`,
+      `[${draftInputs.size}:v]scale=${teacherSticker.width}:${teacherSticker.height},format=rgba[teachersticker]`,
     );
     filters.push(
-      `[${videoLabel}][teachersticker]overlay=x=${teacherSticker.x}:y=${teacherSticker.y}:eof_action=pass:shortest=1[vsticker]`,
+      `[${videoLabel}][teachersticker]overlay=x=${teacherSticker.x}:y=${teacherSticker.y}:eof_action=repeat:repeatlast=1[vsticker]`,
     );
     videoLabel = "vsticker";
   }
@@ -1156,7 +1176,7 @@ async function renderPlan(temporaryAssDir) {
     const outputName = `${indexLabel}_${displayName(clip.feishuTitle || clip.title)}`;
     const videoFile = join(outputDir, `${outputName}.mp4`);
     await writeFile(assPath, ass, "utf-8");
-    const teacherSticker = await resolveTeacherSticker(clip, clipVideo);
+    const teacherSticker = await resolveTeacherSticker(clip, clipVideo, assPath, videoPath);
     if (!planOnly) {
       await render(
         clipMedia.path, videoFile, clip, editPlan, clipVideo,

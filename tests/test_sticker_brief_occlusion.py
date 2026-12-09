@@ -69,3 +69,30 @@ def test_node_contract_checks_cross_language_scope_and_record(approved):
     source+='x.recordId="other";let rejected=false;try{validateBriefOcclusion(x)}catch{rejected=true}if(!rejected)throw Error("foreign exception accepted");'
     result=subprocess.run([str(NODE_EXE),'--input-type=module','--eval',source],cwd=ROOT,capture_output=True,text=True)
     assert result.returncode==0,result.stderr
+
+
+def test_three_samples_require_a_separate_exact_user_reply_and_match_node(approved):
+    folder,item,receipt,context=approved
+    reply={'decision':'allow-brief-occlusion','userReply':'放右侧吧，偶尔的挡脸，偶尔几帧是没有关系的',
+        'approvedSampleFrameIndices':[2,4,7],
+        'authorizationContext':'本条右侧第2、4、7帧触及面颊，用户明确选择仍放右侧。'}
+    three=brief.record(folder,batch_id='batch',item=item,task_fingerprint='b'*64,
+        frame_indices=[2,4,7],reply=reply)
+    assert brief.validate(three,**context)==three
+    sticker={'index':7,'recordId':'rec7','evidenceFingerprint':'a'*64,'faceClearance':brief.CLEARANCE,
+        'briefOcclusionAuthorization':three,'faceGapPixelsScope':'non-excepted-sampled-frames'}
+    source="import {validateBriefOcclusion} from './scripts/runtime/packages/newcut-core/src/sticker-brief-occlusion.mjs';"
+    source+='const x='+json.dumps(sticker,ensure_ascii=False)+';'
+    source+='if(!validateBriefOcclusion(x))throw Error("explicit three-sample reply rejected");'
+    source+='delete x.briefOcclusionAuthorization.scope.explicitThreeSampleApproval;'
+    source+='let rejected=false;try{validateBriefOcclusion(x)}catch{rejected=true}if(!rejected)throw Error("unqualified three samples accepted");'
+    result=subprocess.run([str(NODE_EXE),'--input-type=module','--eval',source],cwd=ROOT,capture_output=True,text=True)
+    assert result.returncode==0,result.stderr
+    for key in ('approvedSampleFrameIndices','authorizationContext'):
+        bad={k:v for k,v in reply.items() if k!=key}
+        with pytest.raises(ValueError):brief.record(folder,batch_id='batch',item=item,
+            task_fingerprint='b'*64,frame_indices=[2,4,7],reply=bad)
+    other={**context,'record_id':'other'}
+    with pytest.raises(ValueError):brief.validate(three,**other)
+    with pytest.raises(ValueError):brief.record(folder,batch_id='batch',item=item,
+        task_fingerprint='b'*64,frame_indices=[1,2,4,7],reply=reply)

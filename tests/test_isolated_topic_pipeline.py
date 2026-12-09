@@ -4,6 +4,7 @@ import sys
 from urllib.parse import parse_qs, urlsplit
 
 import pytest
+from title_method_helpers import method_plan
 
 import pipeline.config as config
 import pipeline.core.job as jobs
@@ -40,6 +41,9 @@ def candidate(index=1, start=0, end=3):
 
 
 def receipt(session, result):
+    for proposal in result.get("proposals", []):
+        if "shortTitle" in proposal:
+            proposal.setdefault("titlePlan", method_plan(proposal["evidence"], proposal["title"]))
     return {"sessionId": session, "executionPolicy": "fresh-hermes-no-tools-v1", "result": result}
 
 
@@ -339,6 +343,7 @@ def test_derived_rerun_decides_from_body_before_titles_and_rechecks_pending_rows
             assert material["account"] == ["商学院商业号"]
             result = five_dimension_judgment(material)
         elif task.startswith("title-"):
+            assert titles.title_writing_instructions() in instructions
             result = {"proposals": [{"topicIndex": 1, "title": "团队分工先明确责任", "shortTitle": "明确分工",
                 "formulaId": 61, "evidence": "团队分工", "reason": "标题呈现原文实际提供的办法"}]}
         else:
@@ -352,6 +357,8 @@ def test_derived_rerun_decides_from_body_before_titles_and_rechecks_pending_rows
     assert rechecked == [[1]]
     assert result["subtitleRecheckStatus"] == "complete"
     rows = read_json(jobs.job_dir(derived) / "feishu-rows.json")["rows"]
+    assert rows[0]["shortTitle"] == "明确分工"
+    assert rows[0]["videoDescription"].splitlines()[0] == rows[0]["title"].split("｜", 1)[1]
     assert rows[0]["status"] == "待选" and rows[0]["productionProgress"] == "待老师选题"
     assert rows[0]["progressNote"] == (
         "AI结论：要；原因：目标受众能独立理解且获得执行办法；本轮仅选题审核，未启动制作。")
@@ -1024,7 +1031,8 @@ def test_reviewed_plan_push_and_freeze_need_no_human_selection(batch, monkeypatc
     titles.prepare_task(batch_id)
     payload = read_json(directory / titles.PROPOSALS_JSON)
     payload["proposals"] = [{"topicIndex": 1, "title": "团队分工的执行关键", "shortTitle": "团队执行关键",
-        "formulaId": 7, "evidence": "团队分工", "reason": "正文指出团队分工落实到执行责任的关键"}]
+        "formulaId": 7, "evidence": "团队分工", "reason": "正文指出团队分工落实到执行责任的关键",
+        "titlePlan": method_plan("团队分工")}]
     write_json(directory / titles.PROPOSALS_JSON, payload)
     titles.apply_proposals(batch_id)
     review.require_plan_review(batch_id)
@@ -1069,7 +1077,8 @@ def test_human_review_waits_after_automatic_pending_subtitle_check(batch, monkey
     titles.prepare_task(batch_id)
     payload = read_json(directory / titles.PROPOSALS_JSON)
     payload['proposals'] = [{'topicIndex': 1, 'title': '团队分工的执行关键', 'shortTitle': '团队执行关键',
-        'formulaId': 7, 'evidence': '团队分工', 'reason': '正文指出团队分工落实到执行责任的关键'}]
+        'formulaId': 7, 'evidence': '团队分工', 'reason': '正文指出团队分工落实到执行责任的关键',
+        'titlePlan': method_plan('团队分工')}]
     write_json(directory / titles.PROPOSALS_JSON, payload)
     titles.apply_proposals(batch_id)
     review.require_plan_review(batch_id)
@@ -1129,7 +1138,9 @@ def test_only_new_ingest_snapshots_enabled_policy(tmp_path, monkeypatch):
     assert producer.enabled(manifest)
     assert producer.five_dimension_review(manifest["isolatedTopics"])
     from pipeline.review_draft import enabled as draft_enabled
-    assert draft_enabled(manifest)
+    from pipeline.formal_v2 import enabled as v2_enabled
+    assert v2_enabled(manifest)
+    assert not draft_enabled(manifest)  # V2 uses its version contract, not the legacy sidecar flag.
 
 
 def test_review_schema_is_additive_and_idempotent(monkeypatch):
@@ -1286,6 +1297,7 @@ def test_feishu_incomplete_page_cannot_be_treated_as_empty_batch(monkeypatch):
 
 
 def test_freeze_keeps_uncertain_review_visible_instead_of_discarding_it(monkeypatch):
+    monkeypatch.setattr(feishu, "read_manifest", lambda *a: {"batchId": "batch", "orchestration": {}})
     before = [
         {"index": 1, "recordId": "r1", "status": "选中", "aiReviewVerdict": "通过"},
         {"index": 2, "recordId": "r2", "status": "待选", "aiReviewVerdict": "需人工判断"},

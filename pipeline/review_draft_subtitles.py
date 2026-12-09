@@ -169,7 +169,7 @@ def current_task(batch_id):
     return task, rows
 
 
-def apply(batch_id, *, publish=False):
+def apply(batch_id, *, publish=False, publication_guard=None):
     directory = job_dir(batch_id)
     task, rows = current_task(batch_id)
     by_id = {r["recordId"]: r for r in rows}
@@ -199,17 +199,19 @@ def apply(batch_id, *, publish=False):
     merged.update({x["recordId"]: x for x in entries})
     write_json(directory / PLAN, {"version": 1, "batchId": batch_id, "policyVersion": POLICY, "items": list(merged.values())})
     if publish:
-        publish_entries(batch_id, rows, entries)
+        publish_entries(batch_id, rows, entries, publication_guard=publication_guard)
     return {"records": len(entries), "removedSentences": sum(len(x["removedSentences"]) for x in entries), "published": publish}
 
 
-def publish_entries(batch_id, rows, entries):
+def publish_entries(batch_id, rows, entries, *, publication_guard=None):
     base, table, _ = d.f._target(batch_id)
     schema = list(d.f._selection_fields(base, table))
     if not any(x["field_name"] == FIELD and x["type"] == 1 for x in schema):
         raise d.ReviewDraftError("请先在目标表新增文本字段“草稿字幕”；不写入原内容字段")
     by_id = {r["recordId"]: r for r in rows}
     for entry in entries:
+        if publication_guard:
+            publication_guard()
         rid = entry["recordId"]
         path = f"/bitable/v1/apps/{base}/tables/{table}/records/{rid}"
         before = d.view(d.f._api("GET", path)["record"])
@@ -222,6 +224,8 @@ def publish_entries(batch_id, rows, entries):
                 raise d.ReviewDraftError("草稿字幕已被其他人修改，保留现值，不覆盖")
             if state.get("attempted"):
                 raise d.ReviewDraftError("草稿字幕上次写入结果未知，须核对，禁止盲目重写")
+            if publication_guard:
+                publication_guard()
             write_json(state_path, {"attempted": True, "recordId": rid, "entryFingerprint": entry["entryFingerprint"]})
             d.f._api("PUT", path, {"fields": {FIELD: entry["draftContent"]}})
         after = d.view(d.f._api("GET", path)["record"])

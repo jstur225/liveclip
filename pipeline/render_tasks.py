@@ -138,6 +138,11 @@ def prepare(batch_id, wanted, request_id, *, subtitles_approved=False, dry_run=F
                 raise ProductionConflict("同一 request-id 不能改变重渲染方式")
             return prepared_result(child, reused=True, dry_run=dry_run)
         orch = _orchestration(parent)
+        from .formal_v2 import require_uploaded
+        try:
+            require_uploaded(parent, wanted)
+        except (OSError, KeyError, ValueError, RuntimeError) as error:
+            raise ProductionConflict(str(error)) from error
         if (parent.get("stage") not in {"awaiting_selection", "selected", "subtitle_approved",
                                          "layout_ready", "rendered", "cover_generated", "completed"}
                 or parent.get("status") != "ok"
@@ -156,6 +161,13 @@ def prepare(batch_id, wanted, request_id, *, subtitles_approved=False, dry_run=F
         source_result = json.loads(contents["semantic-source.json"])["result"]
         utterances = source_result["utterances"]
         whole_source = (parent.get("isolatedTopics") or {}).get("wholeSource") is True
+        whole_source_partial_authorizations = (
+            parent.get("wholeSourcePartialEditAuthorizations") or {})
+        for record_id in wanted:
+            authorization = whole_source_partial_authorizations.get(record_id)
+            if authorization and authorization.get("requestId") != request_id:
+                raise ProductionConflict(
+                    f"{record_id} 的完整口播删字授权绑定了其他 request-id")
         whole_source_duration_ms = (
             (source_result.get("sourceProvenance") or {}).get("mediaDurationMs", 0)
             if whole_source else None
@@ -197,6 +209,12 @@ def prepare(batch_id, wanted, request_id, *, subtitles_approved=False, dry_run=F
             child["ipProfile"] = copy.deepcopy(parent["ipProfile"])
         if whole_source:
             child["isolatedTopics"] = {"wholeSource": True}
+        selected_partial_authorizations = {
+            record_id: copy.deepcopy(whole_source_partial_authorizations[record_id])
+            for record_id in wanted if record_id in whole_source_partial_authorizations
+        }
+        if selected_partial_authorizations:
+            child["wholeSourcePartialEditAuthorizations"] = selected_partial_authorizations
         for name in ("durationMs", "mediaDurationMs", "sourceRange", "durationValidation"):
             if name in (parent.get("artifacts") or {}):
                 child["artifacts"][name] = copy.deepcopy(parent["artifacts"][name])

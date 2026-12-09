@@ -751,7 +751,9 @@ def cmd_push(batch_id: str, replace: bool = False) -> int:
     publish_lexicon = load_publish_lexicon()
     try:
         plan, rows, publish_changes = normalize_generated_plan_rows(
-            plan, rows, publish_lexicon)
+            plan, rows, publish_lexicon,
+            approved_content_corrections=((manifest or {}).get(
+                "publicationDisplayCorrections") or {}).get("changes", []))
     except PublishTextPolicyError as error:
         raise SystemExit(f"发布文案校验失败，未写入飞书：{error}") from None
     write_json(plan_path, plan)
@@ -999,6 +1001,9 @@ def freeze_selection(batch_id: str, *, include_records=False):
                       if is_selected_status(row.get("status")) and row.get("recordId") not in protected)
     if not selected:
         raise FeishuError("没有任何已选中选题，不能冻结批次")
+    from .formal_v2 import require_uploaded
+    require_uploaded(read_manifest(batch_id), [str(row.get("recordId") or "") for row in rows
+                     if int(row["index"]) in selected and row.get("recordId") not in protected])
     updates = []
     for row in rows:
         is_selected = int(row["index"]) in selected

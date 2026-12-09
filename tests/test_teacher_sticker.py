@@ -210,7 +210,8 @@ def test_landscape_placements_stay_inside_middle_safe_band():
         assert placement["positionChanges"] == 0
 
 
-def test_prepare_and_apply_write_adaptive_static_layout(isolated_jobs, monkeypatch):
+@pytest.mark.parametrize("scale", [100, 90, 80, 70])
+def test_prepare_and_apply_write_adaptive_static_layout(isolated_jobs, monkeypatch, scale):
     source = isolated_jobs.parent / "source.mp4"
     source.write_bytes(b"video")
     manifest = job_state.create_job(str(source))
@@ -249,9 +250,10 @@ def test_prepare_and_apply_write_adaptive_static_layout(isolated_jobs, monkeypat
             if candidate["scalePercent"] == 100} == {
         "left-middle", "right-middle"}
     assert all("standard" in candidate["compatibleSubtitleBands"] for candidate in candidates)
-    assert list(dict.fromkeys(candidate["scalePercent"] for candidate in candidates)) == [100]
+    assert list(dict.fromkeys(candidate["scalePercent"] for candidate in candidates)) == [100, 90, 80, 70]
     proposals = read_json(directory / sticker.PROPOSALS_JSON)
     assert proposals["taskFingerprint"] == sticker._fingerprint(task)
+    rejected = list(sticker.STICKER_SCALE_PERCENTS[:sticker.STICKER_SCALE_PERCENTS.index(scale)])
     proposals["items"] = [
         {"index": 1, "evidenceFingerprint": task["items"][0]["evidenceFingerprint"],
          "subjectPosition": "left", "confidence": "high",
@@ -265,17 +267,17 @@ def test_prepare_and_apply_write_adaptive_static_layout(isolated_jobs, monkeypat
          "subjectPosition": "right", "confidence": "high",
          "faceBand": "upper", "faceClearance": "clear", "faceGapPixels": 58,
          "placementZone": "left-middle",
-         "scalePercent": 100, "rejectedScalePercents": [],
+         "scalePercent": scale, "rejectedScalePercents": rejected,
          "subtitleBand": "standard", "subtitleFaceClearance": "clear",
          "reason": "人物持续位于右侧上部，贴片与脸部有明显空隙"},
     ]
     write_json(directory / sticker.PROPOSALS_JSON, proposals)
 
-    proposals["items"][1]["rejectedScalePercents"] = [100]
+    proposals["items"][1]["rejectedScalePercents"] = [100, 90, 80, 70]
     write_json(directory / sticker.PROPOSALS_JSON, proposals)
     with pytest.raises(sticker.TeacherStickerError, match="rejectedScalePercents"):
         sticker.apply_proposals(batch_id, dry_run=True)
-    proposals["items"][1]["rejectedScalePercents"] = []
+    proposals["items"][1]["rejectedScalePercents"] = rejected
     proposals["items"][0]["subtitleBand"] = "high"
     write_json(directory / sticker.PROPOSALS_JSON, proposals)
     with pytest.raises(sticker.TeacherStickerError, match="subtitleBand"):
@@ -294,7 +296,8 @@ def test_prepare_and_apply_write_adaptive_static_layout(isolated_jobs, monkeypat
         "positionChanges": 0}
     assert [item["anchor"] for item in payload["items"]] == [
         "right-middle", "left-middle"]
-    assert [item["width"] for item in payload["items"]] == [380, 390]
+    assert [item["width"] for item in payload["items"]] == [380, round(390 * scale / 100)]
+    assert payload['items'][1]['scalePercent'] == scale
     assert all(item["placementMode"] == "per-clip-static"
                and item["positionChanges"] == 0 for item in payload["items"])
     assert sticker.artifact_is_current(batch_id)

@@ -492,8 +492,10 @@ def eligible_topic_indexes(batch_id: str | None, report: dict) -> set[int]:
 
 def require_plan_review(batch_id: str) -> None:
     from .review_presentation import ROW_FIELDS, presentation
+    from .publish_text_policy import apply_approved_content_display_corrections
     from .isolated_topics import human_review_required
-    expected_status = "待选" if human_review_required(read_manifest(batch_id)) else "选中"
+    manifest = read_manifest(batch_id)
+    expected_status = "待选" if human_review_required(manifest) else "选中"
     report = load_report(batch_id)
     controller_admitted = controller_selection(batch_id, report)
     if controller_admitted:
@@ -504,6 +506,17 @@ def require_plan_review(batch_id: str) -> None:
     plan = read_json(directory / "semantic-plan.json")
     rows = read_json(directory / "feishu-rows.json")["rows"]
     utterances = read_json(directory / "semantic-source.json")["result"]["utterances"]
+    approved_display_corrections = (manifest.get("publicationDisplayCorrections") or {}).get(
+        "changes", [])
+    lexicon_path = directory / "correction-audit-lexicon.json"
+    if lexicon_path.exists():
+        lexicon = read_json(lexicon_path)
+        allowed_display_mappings = {
+            item["recognizedTerm"]: item["correctedTerm"]
+            for item in lexicon.get("knownCorrections", [])
+        }
+    else:
+        allowed_display_mappings = {}
     if (not approved or len(plan) != len(approved) or len(rows) != len(approved)
             or {item["index"] for item in plan} != set(approved)
             or {item["index"] for item in rows} != set(approved)):
@@ -518,9 +531,15 @@ def require_plan_review(batch_id: str) -> None:
         expected_body = "\n".join(
             f"[{ms_to_clock(u['start_time'], with_ms=False)}] {u['text']}"
             for u in utterances[candidate["startUtteranceIndex"]:candidate["endUtteranceIndex"] + 1])
+        display_body = expected_body
+        if approved_display_corrections:
+            display_body, _ = apply_approved_content_display_corrections(
+                expected_body, approved_display_corrections, allowed_display_mappings,
+                index=row["index"])
         already_selected = (controller_admitted and row.get("status") == "选中"
                             and row.get("recordId") == controller_admitted["recordId"])
-        if ((row.get("status") != expected_status and not already_selected) or row.get("content") != expected_body
+        if ((row.get("status") != expected_status and not already_selected)
+                or row.get("content") not in {expected_body, display_body}
                 or row.get("highlightContent") != locked_highlight(candidate, utterances)):
             raise IsolatedAgentError("飞书待推送内容或开头与审核版本不一致")
         display = presentation(decisions[row["index"]], report, utterances)
@@ -546,13 +565,15 @@ def run(batch_id: str, *, execute=run_task, prepare_candidate=None, binary=False
     budget = int(policy.get("requestBytes", 24000))
     if execute is run_task:
         def execute(folder, task_id, prompt, material):
+            from .title_method import request_budget
+            task_budget = request_budget(material, budget)
             try:
-                return run_task(folder, task_id, prompt, material, max_input_bytes=budget)
+                return run_task(folder, task_id, prompt, material, max_input_bytes=task_budget)
             except IsolatedAgentError as error:
                 if not body_first or "JSONDecodeError" not in str(error):
                     raise
                 return run_task(folder, task_id + "-format2", prompt + "\n只返回一个有效的JSON对象。",
-                                material, max_input_bytes=budget)
+                                material, max_input_bytes=task_budget)
     if manifest.get("stage") != "topic_candidates":
         raise IsolatedAgentError("独立审核要求 stage=topic_candidates")
     producer_sessions = set(audit["generationSessionIds"])

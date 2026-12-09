@@ -133,6 +133,7 @@ def test_progress_update_skips_legacy_row_without_index(monkeypatch):
 
 @pytest.mark.parametrize('selected_status', ['选中', '老师通过'])
 def test_freeze_selection_preserves_pending(monkeypatch, selected_status):
+    monkeypatch.setattr(feishu, "read_manifest", lambda *a: {"batchId": "b1", "orchestration": {}})
     before = [
         {"index": 1, "recordId": "r1", "status": selected_status},
         {"index": 2, "recordId": "r2", "status": "待选"},

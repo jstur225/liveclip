@@ -127,6 +127,21 @@ def test_publish_is_idempotent_and_only_writes_draft_subtitles(draft_job):
     assert '公屏' not in rec['fields']['草稿字幕'] and '下单' not in rec['fields']['草稿字幕']
 
 
+def test_v2_pause_before_cleanup_write_does_not_poison_publication_resume(draft_job):
+    folder, rec, source, task, item, raw, writes = draft_job
+    entry = {**item, **c.compile_decisions(item, raw), 'sourceIdentity': {'semanticSha256': 'source'}, 'entryFingerprint': 'entry'}
+    checks = []
+    def guard():
+        checks.append(1)
+        if len(checks) == 2:
+            raise d.ReviewDraftError('paused')
+    with pytest.raises(d.ReviewDraftError, match='paused'):
+        c.publish_entries('batch', [d.view(rec)], [entry], publication_guard=guard)
+    assert writes == []
+    c.publish_entries('batch', [d.view(rec)], [entry])
+    assert len(writes) == 1
+
+
 def test_edited_draft_subtitles_are_not_overwritten(draft_job):
     folder, rec, source, task, item, raw, writes = draft_job
     entry = {**item, **c.compile_decisions(item, raw), 'sourceIdentity': {'semanticSha256': 'source'}, 'entryFingerprint': 'entry'}

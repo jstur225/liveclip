@@ -103,6 +103,21 @@ def test_publishes_both_fields_preserves_original_review_and_media_and_is_idempo
     assert len(writes) == 1
 
 
+def test_v2_pause_before_duration_write_preserves_retry(runtime):
+    folder, rec, source, writes, api, prepare, schema = runtime
+    prepare()
+    checks = []
+    def guard():
+        checks.append(1)
+        if len(checks) == 2:
+            raise d.ReviewDraftError('paused')
+    with pytest.raises(d.ReviewDraftError, match='paused'):
+        duration.run('batch', record_ids=['rec1'], publish=True, publication_guard=guard)
+    assert writes == []
+    duration.run('batch', record_ids=['rec1'], publish=True)
+    assert len(writes) == 1
+
+
 def test_short_clip_is_rejected_and_stops_before_sticker_extraction(runtime, monkeypatch):
     from pipeline import review_draft_sticker as sticker
     folder, rec, source, writes, api, prepare, schema = runtime

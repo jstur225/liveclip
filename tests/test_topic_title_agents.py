@@ -1,6 +1,7 @@
 import json
 
 import pytest
+from title_method_helpers import method_plan
 
 import pipeline.title_agent as title_module
 import pipeline.topic_agent as topic_module
@@ -444,6 +445,50 @@ def test_title_agent_rewrites_publish_terms_before_length_validation():
     assert checked[0]["shortTitle"] == "Xuan学方法"
 
 
+def test_review_title_optimizes_both_fields_in_one_existing_call():
+    calls = []
+    original = {**candidate(), "publishTitle": "讲者谈私域团队和成交方法", "shortTitle": "私域团队"}
+    def call(task, instructions, material):
+        calls.append(task)
+        # The body-review summary remains background; the writing task must
+        # explicitly address both audience appeal and faithful attribution.
+        assert material["takeaway"].startswith("讲者认为")
+        assert "陌生观众" in instructions and "不机械截取" in instructions
+        assert "第三人称审核摘要" in instructions and "不确定性" in instructions
+        assert "只提交最好的一组" in instructions and "不输出备选" in instructions
+        assert material["reservedTitles"] == ["已经占用的标题"]
+        return {"sessionId": "one-title-session", "result": {"proposals": [{
+            "topicIndex": 1, "title": "私域成交靠什么？", "shortTitle": "私域成交关键",
+            "formulaId": 7, "evidence": "私域团队和成交方法",
+            "reason": "面向私域经营者，突出团队分工与成交的具体关系",
+            "titlePlan": method_plan("私域团队和成交方法", "私域成交靠什么？")}]}}
+    effective, sessions = title_module.prepare_review_title("b1", original, utterances(),
+        "讲者认为团队分工影响成交", call, reserved_titles=["已经占用的标题"])
+    assert calls == ["unique-title-0001"] and sessions == ["one-title-session"]
+    assert effective["publishTitle"] == "私域成交靠什么？"
+    assert effective["shortTitle"] == "私域成交关键"
+    plan, = title_module._final_plan([effective], [effective["titleAudit"]])
+    assert plan["videoDescription"].splitlines()[0] == effective["publishTitle"]
+    assert plan["shortTitle"] == effective["shortTitle"]
+    assert original["publishTitle"] == "讲者谈私域团队和成交方法"
+
+
+def test_final_description_does_not_rewrite_already_final_title_again():
+    snapshot = build_snapshot([
+        ("1", "玄学", "Xuan学", ""), ("2", "Xuan学", "另一写法", ""),
+    ], fetched_at="test")
+    payload = {"batchId": "b1", "sourceFingerprint": "source", "formulaLibraryFingerprint": "formula",
+        "publishLexiconFingerprint": snapshot.fingerprint, "proposals": [{
+            "topicIndex": 1, "title": "玄学方法有什么用", "shortTitle": "玄学方法",
+            "formulaId": 7, "evidence": "私域团队和成交方法", "reason": "从观众实际用途切入解释正文观点"}]}
+    titles = validate_title_payload(payload, [candidate()], utterances(), batch_id="b1",
+        source_fp="source", formula_fp="formula", publish_lexicon=snapshot)
+    plan, = title_module._final_plan([candidate()], titles, publish_lexicon=snapshot)
+    assert plan["title"] == "D1｜Xuan学方法有什么用"
+    assert plan["videoDescription"].splitlines()[0] == titles[0]["title"]
+    assert "另一写法" not in plan["videoDescription"]
+
+
 @pytest.mark.parametrize("legacy_target", [None, 30])
 def test_two_agent_file_flow_only_builds_feishu_rows_after_title(tmp_path, monkeypatch, legacy_target):
     directory = tmp_path / "b1"
@@ -513,6 +558,9 @@ def test_two_agent_file_flow_only_builds_feishu_rows_after_title(tmp_path, monke
     assert task["policy"]["agentScope"].startswith("只判断内容价值")
 
     title_task = title_module.prepare_task("b1")
+    instructions = (directory / title_module.TASK_MD).read_text(encoding="utf-8")
+    assert title_module.title_writing_instructions() in instructions
+    assert title_task["policy"]["writing"] == list(title_module.TITLE_WRITING_RULES)
     title_path = directory / title_module.PROPOSALS_JSON
     title_payload = json.loads(title_path.read_text(encoding="utf-8"))
     title_payload["proposals"] = [{
@@ -522,6 +570,7 @@ def test_two_agent_file_flow_only_builds_feishu_rows_after_title(tmp_path, monke
         "formulaId": 7,
         "evidence": "私域团队和成交方法",
         "reason": "内容揭示团队分工背后的成交原因，匹配好奇缺口公式",
+        "titlePlan": method_plan("私域团队和成交方法", "私域成交的真正关键"),
     }]
     title_path.write_text(
         json.dumps(title_payload, ensure_ascii=False), encoding="utf-8")

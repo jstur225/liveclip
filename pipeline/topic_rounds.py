@@ -117,6 +117,8 @@ def prepare_reselection(batch_id: str, request_id: str, reason: str,
     orchestration = manifest.get("orchestration") or {}
     if not request_id.strip() or not reason.strip():
         raise ReselectionConflict("重选需要稳定 request-id 和老师重选要求，重试沿用同一编号")
+    if (directory / ".formal-v2-drafts.lock").exists():
+        raise ReselectionConflict("正式V2草稿仍在执行，先停止并等待原进程退出，再切换选题轮次")
     accepted = orchestration.get("reselectRequests") or {}
     if request_id in accepted:
         return {"duplicate": True, "round": current_round(manifest),

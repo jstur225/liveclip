@@ -424,6 +424,9 @@ def test_cloud_progress_mapping_covers_every_production_state():
     assert workflow.CLOUD_PROGRESS_BY_STATE == {
         "waiting_topic_review": "待老师选题",
         "rendering_review_drafts": "待老师选题",
+        "preparing_review_drafts": "待老师选题",
+        "planning_review_draft_stickers": "待老师选题",
+        "planning_review_draft_titles": "待老师选题",
         "waiting_subtitle_edit": "待真人剪辑审字幕",
         "validating_subtitles": "终稿校验中",
         "laying_out_titles": "标题排版中",
@@ -479,6 +482,7 @@ def test_new_ingest_does_not_enable_experimental_review_drafts(isolated_jobs, mo
     action = workflow.ingest(str(source), json.dumps({"messageId": "sidecar-opt-in", "materialType": "直播素材"}))
     manifest = job_state.read_manifest(action["batchId"])
     assert "reviewDraft" not in manifest["isolatedTopics"]
+    assert manifest["orchestration"]["workflowVersion"] == "v2-test"
 
 
 def test_layout_ready_detects_no_speech_before_hermes_render(

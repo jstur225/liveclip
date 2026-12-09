@@ -68,7 +68,7 @@ def _execute_task(directory: Path, task_id: str, instructions: str, material: di
             "executionPolicy": "fresh-hermes-no-tools-v1", "errorType": error_type,
             "seconds": round(time.monotonic() - started, 2), **(extra or {})})
     # The model gets no filesystem tools; an empty cwd also prevents project prompt discovery.
-    with tempfile.TemporaryDirectory(prefix="liveclip-agent-") as scratch:
+    with tempfile.TemporaryDirectory(prefix="liveclip-agent-", ignore_cleanup_errors=True) as scratch:
         try:
             process = subprocess.run(
                 [hermes_python, str(worker)], input=json.dumps(request, ensure_ascii=False),

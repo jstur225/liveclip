@@ -21,7 +21,10 @@ from .isolated_topics import POLICY, run as generate, source_rows, human_review_
 from .topic_review import load_report, locked_highlight, run as review
 from .review_presentation import presentation, brief_acceptance_reason, brief_rejection_reason
 from .title_agent import (FORMULA_LIBRARY, formula_library_fingerprint,
-                          TitleProposalError, validate_title_payload, build_publish_tags)
+                          TitleProposalError, validate_title_payload, build_publish_tags,
+                          title_writing_instructions, title_generation_fingerprint)
+from .publish_text_policy import build_video_description
+from . import title_method
 from .topic_agent import source_fingerprint
 from .source_display import source_from_manifest
 
@@ -81,11 +84,12 @@ def execute_batch(batch_id: str, *, publish=False, execute=run_task) -> dict:
         # Fixed branding tags are not semantic evidence for the new generation.
         material = {key: value for key, value in material.items() if key != "fixedTags"}
         started = time.monotonic()
+        task_budget = title_method.request_budget(material, 76000)
         path = folder / "isolated-tasks" / (task_id + ".json")
         cached = path.exists()
         print(f"[任务] {task_id} {'恢复收据' if cached else '新进程'}", flush=True)
         try:
-            result = execute(folder, task_id, instructions, material, max_input_bytes=76000)
+            result = execute(folder, task_id, instructions, material, max_input_bytes=task_budget)
         except IsolatedAgentError as error:
             if "JSONDecodeError" not in str(error):
                 raise
@@ -94,7 +98,7 @@ def execute_batch(batch_id: str, *, publish=False, execute=run_task) -> dict:
                 write_json(stats_path, stats)
             result = execute(folder, task_id + "-format2", instructions +
                 "\n上次输出未构成合法JSON；本次只输出一个完整可解析JSON对象，不要代码围栏，不要解释。",
-                material, max_input_bytes=76000)
+                material, max_input_bytes=task_budget)
         with stats_lock:
             previous = stats["tasks"].get(task_id) or {}
             if previous.get("sessionId") == result["sessionId"]:
@@ -117,12 +121,13 @@ def execute_batch(batch_id: str, *, publish=False, execute=run_task) -> dict:
 
     def title(candidate, prefix, isolated_call):
         number = candidate["topicIndex"]
-        instructions = ("为当前完整切片准备一个真实可发布的中文标题，20字以内，无Emoji，不加编号；"
-            "另准备8字以内短标题。只使用原文能兑现的内容，不虚构数字、疗效、收入或因果。"
+        instructions = ("为当前完整切片一起准备主标题和视频号短标题。\n"
+            + title_writing_instructions() + "\n"
             "参考公式库选择合适公式，禁止为了公式夸大。返回JSON对象含proposals数组，只有一条："
             '{"topicIndex":编号,"title":"标题","shortTitle":"短标题","formulaId":1到75,'
             '"evidence":"片段连续原话摘录","reason":"至少6字的采用理由"}。\n公式库：\n' + formula)
         material = {"topicIndex": number, "account": candidate["account"],
+            "titleMethod": {"version": title_method.VERSION, "fingerprint": title_generation_fingerprint()},
             "body": source_rows(utterances, candidate["startUtteranceIndex"], candidate["endUtteranceIndex"])}
         if candidate.get("repairDirective"):
             material["repairInstruction"] = candidate["repairDirective"]
@@ -131,7 +136,7 @@ def execute_batch(batch_id: str, *, publish=False, execute=run_task) -> dict:
             payload = {**receipt["result"], "batchId": batch_id, "sourceFingerprint": source_fingerprint(utterances),
                        "formulaLibraryFingerprint": formula_fp}
             return validate_title_payload(payload, [candidate], utterances, batch_id=batch_id,
-                source_fp=source_fingerprint(utterances), formula_fp=formula_fp)[0]
+                source_fp=source_fingerprint(utterances), formula_fp=formula_fp, require_method_plan=True)[0]
         try:
             checked = validate_title(receipt)
         except TitleProposalError as error:
@@ -164,7 +169,8 @@ def execute_batch(batch_id: str, *, publish=False, execute=run_task) -> dict:
         rows.append({"batchId": batch_id, "index": item["topicIndex"],
             "title": f"D{item['topicIndex']}｜{display_title}",
             "shortTitle": candidate.get("shortTitle", ""),
-            "videoDescription": display_title + "\n" + " ".join(build_publish_tags(candidate, manifest["ipProfile"])),
+            "videoDescription": build_video_description(
+                display_title, build_publish_tags(candidate, manifest["ipProfile"])),
             "coreViewpoint": candidate["coreViewpoint"], "account": candidate["account"],
             "content": "\n".join(f"[{ms_to_clock(u['start_time'], with_ms=False)}] {u['text']}" for u in utterances[a:b+1]),
             "uRange": f"U{a:04d} - U{b:04d}",

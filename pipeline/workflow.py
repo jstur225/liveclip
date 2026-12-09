@@ -31,6 +31,7 @@ from .render_tasks import is_task, ProductionConflict
 from .selection_status import is_selected_status
 
 SCHEMA_VERSION = 1
+DEFAULT_WORKFLOW_VERSION = "v2-test"
 LOCK_STALE_SECONDS = 2 * 60 * 60
 ACTIONS = {"command", "agent_task", "wait_human", "complete", "incident"}
 MATERIAL_TYPES = ("现场素材", "口播素材", "直播素材")
@@ -42,6 +43,9 @@ STATE_LABELS = {
     "pushing_feishu": "推送飞书中", "selecting_highlights": "高光审核中",
     "waiting_topic_review": "等待老师选题",
     "rendering_review_drafts": "生成720P审核草稿",
+    "preparing_review_drafts": "正式V2草稿清理及时长检查中",
+    "planning_review_draft_stickers": "正式V2草稿视觉预检中",
+    "planning_review_draft_titles": "正式V2草稿标题布局中",
     "waiting_subtitle_edit": "等待真人剪辑精修字幕",
     "validating_subtitles": "终稿校验中", "laying_out_titles": "标题排版中",
     "detecting_pauses": "无语音停顿检测中",
@@ -59,6 +63,9 @@ STATE_LABELS = {
 CLOUD_PROGRESS_BY_STATE = {
     "waiting_topic_review": "待老师选题",
     "rendering_review_drafts": "待老师选题",
+    "preparing_review_drafts": "待老师选题",
+    "planning_review_draft_stickers": "待老师选题",
+    "planning_review_draft_titles": "待老师选题",
     "waiting_subtitle_edit": "待真人剪辑审字幕",
     "validating_subtitles": "终稿校验中",
     "laying_out_titles": "标题排版中",
@@ -389,7 +396,14 @@ def _agent(batch_id: str, state: str, step: str, module: str,
     )
 
 
-def ingest(source: str, origin: str = "", ip_id: str = "") -> dict:
+def ingest(source: str, origin: str = "", ip_id: str = "", *,
+           workflow_version: str = DEFAULT_WORKFLOW_VERSION,
+           whole_source: bool = False) -> dict:
+    if workflow_version not in {"v1", "v2-test"}:
+        raise WorkflowError("工作流版本须为v1或v2-test")
+    isolated_enabled = os.environ.get("LIVECLIP_ISOLATED_TOPICS_ENABLED", "false").strip().lower() == "true"
+    if whole_source and not isolated_enabled:
+        raise WorkflowError("完整口播选题要求启用独立选题流程；未登记批次")
     path = Path(source).expanduser().resolve()
     if not path.exists():
         raise WorkflowError(f"素材路径不存在：{path}")
@@ -423,13 +437,16 @@ def ingest(source: str, origin: str = "", ip_id: str = "") -> dict:
         "state": "transcribing", "origin": parsed_origin,
         "sourceFingerprint": _source_fingerprint(path),
     })
+    orchestration["workflowVersion"] = workflow_version
     from .xingzuo_cover import POLICY
     cover_policy = {**POLICY, "enabled": bool(ip_profile["coverEnabled"])}
     _save(batch_id, orchestration, cover_pipeline=cover_policy)
-    if os.environ.get("LIVECLIP_ISOLATED_TOPICS_ENABLED", "false").strip().lower() == "true":
+    if isolated_enabled:
         from .isolated_topics import POLICY as isolated_policy
         from .subtitle_adjudication import POLICY_KEY as adjudication_key
         new_policy = {**isolated_policy, adjudication_key: True}
+        if whole_source:
+            new_policy["wholeSource"] = True
         update_manifest(batch_id, isolated_topics=new_policy)
         from .subtitle_recheck import POLICY as subtitle_policy
         update_manifest(batch_id, subtitle_recheck=dict(subtitle_policy))
@@ -679,9 +696,14 @@ def next_action(batch_id: str) -> dict:
                 sys.executable, "-m", "pipeline.feishu_sync", "push", "--job", batch_id], background=True)
             return _set_action(batch_id, orchestration, "pushing_feishu", action)
         active_retest = (orchestration.get("retest") or {}).get("active")
+        from .formal_v2 import enabled as formal_v2_enabled, load_state as v2_state
+        v2_started = (stage == "awaiting_selection" and not active_retest
+                      and not orchestration.get("selectedIndexes")
+                      and formal_v2_enabled(manifest) and v2_state(manifest) is not None)
         from .subtitle_recheck import (enabled as recheck_enabled, artifact_is_current as recheck_current,
                                       publication_is_current as recheck_published)
         if (stage == "awaiting_selection" and not active_retest
+                and not v2_started
                 and not orchestration.get("selectedIndexes") and recheck_enabled(manifest)
                 and (not recheck_current(batch_id) or (feishu_configured() and not recheck_published(batch_id)))):
             argv = [sys.executable, "-m", "pipeline.subtitle_recheck", "--job", batch_id]
@@ -693,7 +715,16 @@ def next_action(batch_id: str) -> dict:
                 f"批次 {batch_id} 正在对通过选题做{activity}，疑点写入选题表。", background=True)
             return _set_action(batch_id, orchestration, "rechecking_subtitles", action)
         from .isolated_topics import enabled as isolated_enabled, human_review_required
-        # Experimental review drafts are an explicit sidecar, never a main-route step.
+        # V1 keeps drafts as a sidecar. V2 explicitly embeds them before review.
+        if (stage == "awaiting_selection" and not active_retest
+                and formal_v2_enabled(manifest) and not orchestration.get("selectedIndexes")):
+            if not isolated_enabled(manifest) and not (directory / "highlight-selection-audit.json").exists():
+                action = _agent(batch_id, "selecting_highlights", "highlights",
+                                "pipeline.highlight_agent", "highlight-task.md", "highlight-proposals.json")
+            else:
+                from .formal_v2 import next_action as draft_next
+                action = draft_next(batch_id, manifest)
+            return _set_action(batch_id, orchestration, action["state"], action)
         if (stage == "awaiting_selection" and not active_retest
                 and human_review_required(manifest) and orchestration.get("pendingSelectionSignal")
                 and not orchestration.get("selectedIndexes")):
@@ -929,6 +960,9 @@ def _local_freeze(batch_id: str) -> list[int]:
                       if is_selected_status(row.get("status")))
     if not selected:
         raise WorkflowError("没有任何已选中选题，不能冻结批次")
+    from .formal_v2 import require_uploaded
+    require_uploaded(read_manifest(batch_id), [str(row.get("recordId") or "") for row in data["rows"]
+                     if int(row["index"]) in selected])
     for row in data["rows"]:
         if int(row["index"]) in selected:
             row["productionProgress"] = "待真人剪辑审字幕"
@@ -979,6 +1013,13 @@ def signal(batch_id: str, event: str, event_id: str = "", *, record_ids=None, re
                     batch_id, orchestration, "duplicate_signal",
                     f"批次 {batch_id} 的老师选题早已冻结，本次重复信号未再次操作飞书。",
                     duplicate=True, semanticDuplicate=True, event=event)
+            from .formal_v2 import enabled as formal_v2_enabled, require_uploaded
+            if formal_v2_enabled(manifest):
+                try:
+                    require_uploaded(manifest)
+                except (OSError, KeyError, ValueError, RuntimeError) as error:
+                    return _ignore_signal(batch_id, orchestration, event, event_id,
+                                          str(error), state_before)
             allowed_states = {"waiting_topic_review", "selecting_highlights"}
             # Accept a selection signal from a legacy draft state without requiring a draft.
             allowed_states.add("rendering_review_drafts")
@@ -990,7 +1031,9 @@ def signal(batch_id: str, event: str, event_id: str = "", *, record_ids=None, re
                     "当前不在等待老师选题节点", state_before)
             from .subtitle_recheck import (enabled as recheck_enabled, artifact_is_current as recheck_current,
                                           publication_is_current as recheck_published)
-            if recheck_enabled(manifest) and (not recheck_current(batch_id)
+            # V2's uploaded receipt follows the original upstream review. Human
+            # edits now belong to formal readback, not another AI/draft cycle.
+            if not formal_v2_enabled(manifest) and recheck_enabled(manifest) and (not recheck_current(batch_id)
                     or (feishu_configured() and not recheck_published(batch_id))):
                 if human_review:
                     orchestration["pendingSelectionSignal"] = {"eventId": event_id or None, "at": _now()}
@@ -1089,6 +1132,7 @@ def status(batch_id: str) -> dict:
         "state": orchestration["state"], "stateLabel": STATE_LABELS.get(orchestration["state"]),
         "stage": manifest.get("stage"), "status": manifest.get("status"),
         "topicRound": current_round(manifest),
+        "workflowVersion": orchestration.get("workflowVersion", "v1"),
         "reselectPending": (job_dir(batch_id) / ".reselect-pending.json").exists(),
         "closure": manifest.get("closure"),
         "statusReview": orchestration.get("statusReview"),
@@ -1913,6 +1957,10 @@ def main() -> int:
     p.add_argument("--source", required=True)
     p.add_argument("--origin", default="")
     p.add_argument("--ip", default="", help="IP ID 或老师名称；默认陈安逸老师")
+    p.add_argument("--workflow-version", choices=("v1", "v2-test"), default=DEFAULT_WORKFLOW_VERSION,
+                   help="新素材默认正式V2，先生成并上传草稿；显式v1保留原流程，旧批次按原版本续跑")
+    p.add_argument("--whole-source", action="store_true",
+                   help="每个源视频生成恰好一个完整口播选题，保留首句至末句且不改写")
     p.add_argument("--json", action="store_true")
     for name in ("next", "status", "retry", "reconcile", "writeback", "rounds"):
         item = sub.add_parser(name)
@@ -1995,7 +2043,9 @@ def main() -> int:
     args = parser.parse_args()
     try:
         if args.command == "ingest":
-            result = ingest(args.source, args.origin, args.ip)
+            result = ingest(args.source, args.origin, args.ip,
+                            workflow_version=args.workflow_version,
+                            whole_source=args.whole_source)
         elif args.command == "preflight":
             result = preflight()
         elif args.command == "next":

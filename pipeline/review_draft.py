@@ -215,7 +215,7 @@ def compile_plan(row, source, manifest, *, title_lines=None, highlight_phrase=No
             "subtitles": {"fontSize": 85, "maxLines": 1, "maxCharsPerLine": 13}}
 
 
-def compile_cleaned_plans(batch_id, rows, source, manifest, layouts=None):
+def compile_cleaned_plans(batch_id, rows, source, manifest, layouts=None, *, require_title_layout=True):
     from .review_draft_subtitles import load
     entries = load(batch_id, rows, source)
     layouts = layouts or {}
@@ -224,8 +224,22 @@ def compile_cleaned_plans(batch_id, rows, source, manifest, layouts=None):
         highlight_phrase=layouts.get(str(row["index"]), {}).get("titleHighlightPhrase"),
         kept_utterance_indexes=entries[row["recordId"]]["keptUtteranceIndexes"],
         cleanup_fingerprint=entries[row["recordId"]]["entryFingerprint"]) for row in rows]
+    # Match the native renderer's existing per-clip title position parameter.
+    # Explicit static preflight can move a title upward without changing its
+    # text, measured width, subtitle band, sticker or media timeline.
+    for plan in plans:
+        layout = layouts.get(str(plan["index"]), {})
+        if "titleMarginV" in layout:
+            margin = layout["titleMarginV"]
+            if type(margin) is not int or margin == 0 or not -30 <= margin <= 105:
+                raise ReviewDraftError("草稿标题纵向位置须为-30至105的非零整数，并经真实ASS静态预检")
+            plan["subtitles"]["titleMarginV"] = margin
     from .review_draft_duration import require_passed
     require_passed(batch_id, plans, source)
+    from .formal_v2 import enabled as v2_enabled
+    if require_title_layout and v2_enabled(manifest):
+        from .review_draft_title_layout import apply_to_plans
+        plans = apply_to_plans(batch_id, plans, manifest)
     # Drafts use independently cleaned subtitles directly. Formal subtitle
     # recognition remains in its own workflow; no draft ASR receipt is required.
     return plans
@@ -273,7 +287,9 @@ def source_identity(batch_id):
             "stickerGeometrySha256": hashlib.sha256((ROOT / "scripts/runtime/packages/newcut-core/src/sticker-layout.mjs").read_bytes()).hexdigest(),
             "renderContractsSha256": hashlib.sha256((ROOT / "scripts/runtime/packages/newcut-core/src/contracts.mjs").read_bytes()).hexdigest(),
             "briefOcclusionContractSha256": hashlib.sha256((ROOT / "scripts/runtime/packages/newcut-core/src/sticker-brief-occlusion.mjs").read_bytes()).hexdigest(),
-            "briefOcclusionValidatorSha256": hashlib.sha256((ROOT / "pipeline/sticker_brief_occlusion.py").read_bytes()).hexdigest()}
+            "briefOcclusionValidatorSha256": hashlib.sha256((ROOT / "pipeline/sticker_brief_occlusion.py").read_bytes()).hexdigest(),
+            "previewApprovalValidatorSha256": hashlib.sha256((ROOT / "pipeline/sticker_preview_approval.py").read_bytes()).hexdigest(),
+            "previewApprovalContractSha256": hashlib.sha256((ROOT / "scripts/runtime/packages/newcut-core/src/sticker-preview-approval.mjs").read_bytes()).hexdigest()}
 
 
 def probe(path):
@@ -435,7 +451,8 @@ def serial_draft_lock(batch_id):
             path.unlink()
 
 
-def _run(batch_id, *, review_dir=None, record_ids=None, layout_file=None, publish=False, replace_previous=False):
+def _run(batch_id, *, review_dir=None, record_ids=None, layout_file=None, publish=False, replace_previous=False,
+         publication_guard=None):
     rows, review_fp = inventory(batch_id, review_dir, record_ids)
     base, table, _ = f._target(batch_id)
     schema = list(f._selection_fields(base, table))
@@ -475,6 +492,8 @@ def _run(batch_id, *, review_dir=None, record_ids=None, layout_file=None, publis
               "reviewFingerprint": review_fp, "sourceIdentity": identity, "outputs": [], "complete": False,
               "subtitleCleanupFingerprints": {p["recordId"]: p["reviewDraft"]["wholeSentenceCleanup"]["entryFingerprint"] for p in plans}}
     for row, plan in zip(rows, plans):
+        if publication_guard:
+            publication_guard()
         key = fingerprint({"row": row, "plan": plan, "source": identity, "policy": POLICY})[:20]
         work = job_dir(batch_id) / "review-drafts" / f"D{row['index']}-{key}"
         work.mkdir(parents=True, exist_ok=True)
@@ -501,9 +520,13 @@ def _run(batch_id, *, review_dir=None, record_ids=None, layout_file=None, publis
             write_json(receipt, {"videoFile": str(video), "media": media, "humanSubtitlesApproved": False})
         entry = {"recordId": row["recordId"], "index": row["index"], "videoFile": str(video), "media": media}
         if publish:
+            if publication_guard:
+                publication_guard()
             if identity != source_identity(batch_id):
                 raise ReviewDraftError("渲染后源文件变化")
             token = upload_media(video, base, work / "upload-state.json")
+            if publication_guard:
+                publication_guard()
             attach(batch_id, row, token, field, work / "attachment-state.json", replacements.get(row["recordId"], []))
             entry["fileToken"] = token
             entry["replacedFileTokens"] = replacements.get(row["recordId"], [])

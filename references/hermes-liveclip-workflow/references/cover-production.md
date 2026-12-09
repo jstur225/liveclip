@@ -1,0 +1,11 @@
+# 当前封面流程
+
+唯一正式入口为pipeline.xingzuo_cover contract v1，设计、提示词和视觉规则读取配置的外部xingzuo-cover Skill。写真按本批IP目录与哈希选择，不跨老师借图，不调用旧CP-01/SH-01、cover_selector或手工模板链推进正式状态。
+
+首次、分组制作和重渲染在成片路径回写后逐条原生回读“封面”。已有附件保留，空字段才进入本次缺失集合；挂载前再读，别人已补上的保留。没有有效契约的历史批次可能cover_pipeline_paused；已completed旧批次不因规则更新自动补跑。草稿不生成正式封面。
+
+只执行控制器给的方案/审核/生产步骤，读取真实任务及外部Skill。每条付费生成最多三次；超时或状态未知查询已存task-id，不重新提交。前两次视觉失败须有具体原因并修改提示词；第三次独立版式审核仍失败返回layout_review_required等人工，不统一写成带警告自动上传。版式通过后其他视觉告警按当前程序accepted_after_max_attempts处理；技术损坏、解码/比例/哈希失败始终不上传。
+
+cover_planning使用普通提案命令；cover_production使用runnerCommand、原生record-qa和finalizeCommand，不寻找不存在的prepare/dry-run/apply或手工覆盖生产状态。post-success后next；遇wait_human若返回syncCommand先执行一次再等人。
+
+写回只使用完成报告的JPG uploadPath与真实来源信息，沿用已保存token并回读。用户明确要求改已完成封面时走当前Skill的修订机制，按准确recordId保留修订审计，不重新驱动已完成主批次next，也不将一条替换许可扩大到全批。无制作批次的独立封面请求先核对当前外部Skill入口，不照搬历史临时运行脚本。
