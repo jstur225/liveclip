@@ -23,6 +23,7 @@ import argparse
 from http.client import IncompleteRead
 import inspect
 import json
+import os
 from pathlib import PurePosixPath, PureWindowsPath
 import sys
 import time
@@ -138,22 +139,30 @@ class FeishuError(RuntimeError):
 class FeishuApiError(FeishuError):
     """A structured Feishu response error whose code can drive safe retries."""
 
-    def __init__(self, message: str, code: int | str | None = None, *, http_status: int | None = None):
+    def __init__(self, message: str, code: int | str | None = None, *,
+                 http_status: int | None = None, transient: bool = False):
         super().__init__(message)
         self.code = code
         self.http_status = http_status
+        self.transient = transient
 
 
 class FeishuTransportError(FeishuError):
-    def __init__(self, message: str, *, transient: bool):
+    def __init__(self, message: str, *, transient: bool,
+                 permission_denied: bool = False):
         super().__init__(message)
         self.transient = transient
+        self.permission_denied = permission_denied
 
 
 READ_RETRY_CODES = {1254001, 1254607}
 SERVER_FAILURE_HTTP_STATUSES = {500, 502, 503, 504}
 READ_RETRY_HTTP_STATUSES = SERVER_FAILURE_HTTP_STATUSES | {429}
-READ_RETRY_DELAYS = (5.0, 15.0, 30.0)
+# A read now has a ~65s worst-case budget (4 x 12s plus 2s/5s/10s backoff),
+# down from ~170s. Operators can tune the per-attempt timeout if needed.
+READ_TIMEOUT_SECONDS = max(3, int(os.environ.get("FEISHU_READ_TIMEOUT_SECONDS", "12")))
+WRITE_TIMEOUT_SECONDS = max(5, int(os.environ.get("FEISHU_WRITE_TIMEOUT_SECONDS", "30")))
+READ_RETRY_DELAYS = (2.0, 5.0, 10.0)
 
 
 _token_cache = {"token": None, "expire_at": 0.0}
@@ -179,10 +188,10 @@ def _tenant_token() -> str:
     return _token_cache["token"]
 
 
-def _open(req):
+def _open(req, *, timeout: int):
     """Send once. A lost response can follow an already committed write."""
     try:
-        with urllib.request.urlopen(req, timeout=30) as resp:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
             result = json.loads(resp.read().decode("utf-8"))
             if not isinstance(result, dict):
                 raise ValueError("response is not a JSON object")
@@ -198,8 +207,14 @@ def _open(req):
     except (OSError, ValueError, IncompleteRead) as ex:
         reason = ex.reason if isinstance(ex, urllib.error.URLError) else ex
         transient = isinstance(reason, (TimeoutError, ConnectionError, IncompleteRead))
-        raise FeishuTransportError(f"飞书请求未收到有效响应（{type(reason).__name__}）",
-                                  transient=transient) from None
+        if isinstance(reason, PermissionError):
+            message = ("本机执行环境拒绝了飞书网络连接（PermissionError）；"
+                       "请求未到达飞书，请在允许网络访问的执行环境中重试。")
+        else:
+            message = f"飞书请求未收到有效响应（{type(reason).__name__}）"
+        raise FeishuTransportError(message,
+                                  transient=transient,
+                                  permission_denied=isinstance(reason, PermissionError)) from None
 
 
 def _request_json(req, *, retry_read: bool):
@@ -207,9 +222,13 @@ def _request_json(req, *, retry_read: bool):
     for attempt in range(len(delays) + 1):
         can_retry = attempt < len(delays)
         try:
-            result = _open(req)
+            result = _open(
+                req, timeout=READ_TIMEOUT_SECONDS if retry_read
+                else WRITE_TIMEOUT_SECONDS)
         except FeishuTransportError as error:
             if not retry_read:
+                if error.permission_denied:
+                    raise
                 raise FeishuError(f"飞书写入结果未知，需先核对远端记录。{error}") from None
             if not error.transient:
                 raise
@@ -219,8 +238,13 @@ def _request_json(req, *, retry_read: bool):
             if not retry_read and error.http_status in SERVER_FAILURE_HTTP_STATUSES:
                 raise FeishuApiError(f"飞书写入结果未知，需先核对远端记录。{error}",
                                      error.code, http_status=error.http_status) from None
-            if not can_retry or (error.code not in READ_RETRY_CODES
-                                 and error.http_status not in READ_RETRY_HTTP_STATUSES):
+            retryable = (error.code in READ_RETRY_CODES
+                         or error.http_status in READ_RETRY_HTTP_STATUSES)
+            if not can_retry or not retryable:
+                if retry_read and retryable:
+                    raise FeishuApiError(
+                        f"{error}，已重试 {attempt} 次", error.code,
+                        http_status=error.http_status, transient=True) from None
                 raise
         else:
             if not can_retry or result.get("code") not in READ_RETRY_CODES:
@@ -243,7 +267,11 @@ def _api(verb: str, path: str, body: dict = None):
     if code == 0:
         return result.get("data", {})
     hint = KNOWN_ERRORS.get(code, "")
-    raise FeishuApiError(f"飞书 {verb} {path} 失败：{code} {result.get('msg')} {hint}", code)
+    transient = (method == "GET" and (
+        code in READ_RETRY_CODES
+        or result.get("http_status") in READ_RETRY_HTTP_STATUSES))
+    raise FeishuApiError(f"飞书 {verb} {path} 失败：{code} {result.get('msg')} {hint}",
+                         code, transient=transient)
 
 
 def _target(batch_id: str | None = None) -> tuple[str, str, dict]:

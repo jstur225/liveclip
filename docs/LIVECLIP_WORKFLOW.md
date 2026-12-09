@@ -443,6 +443,12 @@ jobs/<batch-id>/incidents/<incident-id>/
 
 诊断包含 batch-id、run-id、失败步骤、脱敏命令、退出码、日志尾部、输入指纹、已有产物、安全重试记录、复现命令和恢复判断。状态进入 `needs_codex`。只有 `retrySafe=true` 才能调用 `workflow retry`；否则把诊断目录交给 Codex。
 
+飞书只读请求使用有界退避：默认每次最多等待12秒，间隔2/5/10秒，单个请求最多约65秒；可通过 `FEISHU_READ_TIMEOUT_SECONDS` 调整单次读取时限。可重试的只读请求耗尽后进入 `wait_human / retry_queue`，不创建 Codex 事故；稍后执行 `workflow retry --job <batch-id> --json` 会返回从现有断点继续的命令。写请求超时仍保留“远端结果未知”保护，不自动重发。
+
+本机 `PermissionError` 表示当前执行环境拒绝联网、请求尚未到达飞书；流程返回 `wait_human / network_permission`，应在允许网络访问的执行环境中重跑，不登记服务故障。错误的 batch-id 返回 `unknown_job`，不会新建空目录或诊断包。`resolve-incident` 使用过期编号时只回显当前活动诊断编号，不创建新的诊断记录。
+
+正式渲染成功并发布路径后，本地状态立即从 `rendering` 切到 `planning_covers`，再继续封面检查和回写。若进程在状态切换前中断，后续 `reconcile` 会根据已提交的 `stage=rendered` 恢复该状态，避免视频已产出但进度仍显示“渲染中”。
+
 ### 已应用候选的语义事故修订（Codex 专用）
 
 候选已经进入 `topic_candidates` 后，普通 `topic_agent apply` 仍拒绝回退重跑。尚无标题内容、发布行或下游产物，且当前 `needs_codex` 事故的失败步骤为 `topics` 时，Codex 可使用 `topic_agent revise` 修订该阶段的候选。先保存独立修订提案文件，完整复核原文和全部候选，再传入当前事故编号及原 `topic-candidates.json` 的 SHA256：

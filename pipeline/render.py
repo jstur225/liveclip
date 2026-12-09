@@ -30,7 +30,7 @@ from .approved_audio import (
     verified_speech_islands,
 )
 from .config import FFPROBE_BIN, NODE_EXE, ROOT, ensure_utf8_stdout
-from .core.job import advance_stage, job_dir, read_manifest
+from .core.job import advance_stage, job_dir, read_manifest, update_manifest
 from .core.utils import read_json, run_cmd, write_json
 from .publish_text_policy import (
     PublishTextPolicyError,
@@ -1393,6 +1393,13 @@ def _main() -> int:
             "rendered": len(plan),
             "sampleApproval": "sample-approval.json" if (directory / "sample-approval.json").exists() else None,
         })
+        current_manifest = read_manifest(args.job)
+        current_orchestration = current_manifest.get("orchestration") or {}
+        if current_orchestration.get("state") == "rendering":
+            current_orchestration["state"] = "planning_covers"
+            current_orchestration["updatedAt"] = time.strftime("%Y-%m-%d %H:%M:%S")
+            update_manifest(args.job, orchestration=current_orchestration,
+                            status="ok", error=None)
         print(f"[完成] {len(plan)} 条成片（{report['durationSec']}s）→ {publish_dir}")
         return 0
 

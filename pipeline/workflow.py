@@ -242,6 +242,45 @@ def _save(batch_id: str, orchestration: dict, **kwargs) -> dict:
     return update_manifest(batch_id, orchestration=orchestration, **kwargs)
 
 
+def mark_render_complete(batch_id: str) -> bool:
+    """Move a published render out of the rendering state before cloud follow-up."""
+    with workflow_lock(batch_id):
+        manifest = read_manifest(batch_id)
+        if manifest.get("stage") != "rendered":
+            return False
+        orchestration = _orchestration(manifest)
+        if orchestration.get("state") != "rendering":
+            return False
+        orchestration["state"] = "planning_covers"
+        _save(batch_id, orchestration, status="ok", error=None)
+        return True
+
+
+def _defer_transient_feishu_error(batch_id: str, step: str,
+                                  error: Exception) -> dict | None:
+    """Queue an exhausted, read-only Feishu retry instead of opening an incident."""
+    directory = job_dir(batch_id)
+    if not (directory / "manifest.json").is_file():
+        return None
+    with workflow_lock(batch_id):
+        manifest = read_manifest(batch_id)
+        orchestration = _orchestration(manifest)
+        if orchestration["state"] in {"needs_codex", "paused", "archived", "completed"}:
+            return None
+        deferred = {
+            "step": step,
+            "kind": "transient",
+            "reason": str(error),
+            "at": _now(),
+        }
+        orchestration["deferredStep"] = deferred
+        _save(batch_id, orchestration)
+        return _result(
+            "wait_human", batch_id, orchestration["state"], "feishu_retry_queue",
+            f"飞书只读请求暂时失败，已重试后进入可恢复等待，不创建 Codex 事故：{error}",
+            waitingFor="retry_queue", deferredStep=deferred)
+
+
 @contextmanager
 def workflow_lock(batch_id: str, *, lock_name=".workflow.lock", recover_stale=True):
     """Cross-process lock with bounded stale-lock recovery."""
@@ -588,6 +627,11 @@ def _validate_transcription_duration(manifest: dict, directory: Path) -> None:
 
 
 def next_action(batch_id: str) -> dict:
+    if not (job_dir(batch_id) / "manifest.json").is_file():
+        return _result(
+            "wait_human", batch_id, "inspection", "unknown_job",
+            f"找不到批次 {batch_id}（jobs/ 下无 manifest.json）；未创建空任务或诊断包。",
+            ok=False, waitingFor="controller")
     with workflow_lock(batch_id):
         manifest = read_manifest(batch_id)
         orchestration = _orchestration(manifest)
@@ -1137,14 +1181,14 @@ def status(batch_id: str) -> dict:
         "closure": manifest.get("closure"),
         "statusReview": orchestration.get("statusReview"),
         "totalTopics": len(rows), "selected": len(selected),
-        "waitingFor": {
+        "waitingFor": ("retry_queue" if orchestration.get("deferredStep") else {
             "waiting_topic_review": "teacher", "waiting_subtitle_edit": "human_editor",
             "cover_pipeline_paused": "controller",
             "layout_review_required": "controller",
             "selecting_covers": "controller", "paused": "controller",
             "needs_codex": "codex",
             "pending_review": "controller",
-        }.get(orchestration["state"]),
+        }.get(orchestration["state"])),
         "incidentId": orchestration.get("incidentId"),
         "deferredStep": orchestration.get("deferredStep"),
         "replyText": (f"批次 {batch_id}：{STATE_LABELS.get(orchestration['state'], orchestration['state'])}；"
@@ -1268,7 +1312,9 @@ def retry(batch_id: str) -> dict:
             orchestration.pop("deferredStep")
             _save(batch_id, orchestration)
             return _result("command", batch_id, orchestration["state"], "retry",
-                           "已解除挂起，请从现有断点继续。")
+                           "已解除挂起，正在从现有断点继续。",
+                           command={"argv": [sys.executable, "-m", "pipeline.workflow",
+                                             "next", "--job", batch_id, "--json"]})
         if orchestration["state"] != "needs_codex" or not incident_id:
             raise WorkflowError("当前没有可重试的异常")
         incident = read_json(job_dir(batch_id) / "incidents" / incident_id / "incident.json")
@@ -1739,6 +1785,11 @@ def _writeback(batch_id: str) -> dict:
 def reconcile(batch_id: str) -> dict:
     """Push only machine-owned progress fields; never overwrite human content."""
     manifest = read_manifest(batch_id)
+    if (manifest.get("stage") == "rendered"
+            and _orchestration(manifest).get("state") == "rendering"
+            and not (job_dir(batch_id) / ".render.lock").exists()):
+        mark_render_complete(batch_id)
+        manifest = read_manifest(batch_id)
     orchestration = _orchestration(manifest)
     if (job_dir(batch_id) / ".reselect-pending.json").exists():
         return _result("wait_human", batch_id, orchestration["state"], "reselect_pending",
@@ -2106,6 +2157,42 @@ def main() -> int:
         if args.command == "defer-step":
             return _emit(_result("wait_human", args.job, "inspection", "defer_conflict",
                                  str(error), ok=False, waitingFor="controller"), args.json)
+        if args.command == "resolve-incident" and getattr(args, "job", None):
+            try:
+                manifest = read_manifest(args.job)
+                orchestration = _orchestration(manifest)
+                current_id = orchestration.get("incidentId")
+                reply = str(error)
+                if current_id:
+                    reply += f"。当前活动诊断编号为 {current_id}；未创建新诊断。"
+                return _emit(_result(
+                    "wait_human", args.job, orchestration["state"],
+                    "incident_id_mismatch", reply, ok=False,
+                    activeIncidentId=current_id, waitingFor="controller"), args.json)
+            except Exception:
+                pass
+        if getattr(args, "job", None) and not (job_dir(args.job) / "manifest.json").is_file():
+            return _emit(_result(
+                "wait_human", args.job, "inspection", "unknown_job",
+                f"找不到批次 {args.job}（jobs/ 下无 manifest.json）；未创建诊断包。",
+                ok=False, waitingFor="controller"), args.json)
+        try:
+            from .feishu_sync import FeishuApiError, FeishuTransportError
+            if (isinstance(error, FeishuTransportError)
+                    and error.permission_denied):
+                manifest = read_manifest(args.job)
+                state = _orchestration(manifest)["state"]
+                return _emit(_result(
+                    "wait_human", args.job, state, "network_permission",
+                    str(error), ok=False, waitingFor="network_permission"), args.json)
+            if (args.command in {"next", "reconcile"}
+                    and ((isinstance(error, FeishuTransportError) and error.transient)
+                         or (isinstance(error, FeishuApiError) and error.transient)):
+                deferred = _defer_transient_feishu_error(args.job, args.command, error)
+                if deferred is not None:
+                    return _emit(deferred, args.json)
+        except Exception:
+            pass
         if args.command not in {
                 "ingest", "incident", "prepare-retest", "prepare-fresh-retest", "prepare-single-render",
                 "prepare-render", "cancel-render", "render-tasks"
