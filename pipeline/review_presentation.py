@@ -90,6 +90,7 @@ def presentation(item: dict, report: dict, utterances: list) -> dict:
     if item.get("bodyReview"):
         body = item["bodyReview"]
         body_dimensions = body.get("dimensions")
+        evidence_first = "entryEvidence" in body
         reason = body["reason"] if item["decision"] == "pass" else brief_rejection_reason(item)
         lines = ["原因：" + reason]
         if body_dimensions:
@@ -97,6 +98,8 @@ def presentation(item: dict, report: dict, utterances: list) -> dict:
                       "payoff": "观看收获", "accountFit": "账号匹配"}
             ratings = [f"{label}{LEVEL_LABELS[body_dimensions[key]['level']]}" for key, label in labels.items()]
             lines.append("初筛评级为" + "、".join(ratings))
+        if evidence_first and body["audience"].strip():
+            lines.append("观众：" + body["audience"])
         if item["review"]["dimensions"]["payoff"]["level"] in {"medium", "strong"}:
             lines.append("收获：" + body["takeaway"])
         if item["decision"] == "pass":
@@ -105,7 +108,10 @@ def presentation(item: dict, report: dict, utterances: list) -> dict:
         evidence = body["evidence"][0]
         stamp = ms_to_clock(utterances[evidence["index"]]["start_time"], with_ms=False)
         lines.append(f"依据：[{stamp}] {evidence['quote']}")
-        if item.get("repairHistory"):
+        repairs = item.get("repairHistory") or []
+        if any(step.get("kind") == "body_boundary" for step in repairs):
+            lines.append("正文：已调整切口并独立复审")
+        if any(step.get("kind") == "opening_selection" for step in repairs):
             lines.append("高光：已换成片内原话，正文范围保持原样")
         return {"aiReviewVerdict": verdict_label(item), "aiReviewOpinion": "\n".join(lines)}
     review = item["review"]

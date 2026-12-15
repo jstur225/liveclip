@@ -18,7 +18,7 @@ AUDIT_JSON = "topic-generation-audit.json"
 SOURCE_WINDOW_OVERLAP_S = 600
 POLICY = {"version": 1, "enabled": True, "backend": "fresh-hermes-no-tools-v1",
           "storyFirst": True, "openingSearch": True, "binaryDecisions": True, "humanTopicReview": True,
-          "bodyFirstReview": True, "fiveDimensionReview": True,
+          "bodyFirstReview": True, "evidenceFirstReview": True,
           "sourceWindowBytes": 60000, "requestBytes": 76000}
 STORY_INSTRUCTIONS = """你先为直播原文识别完整故事或完整论述，不制作短切片、不写标题。
 找出背景或问题、展开、结果或结论所在的连续范围。超过6分钟的完整故事也记录其范围，供下一步识别可独立成立的分点。
@@ -39,6 +39,20 @@ selectionReason, overlapReason(与前面候选有重叠时说明差异), hook(nu
 总长不超过5秒的startUtteranceIndex/endUtteranceIndex/reason对象)。
 只返回 {"proposals": [...], "noCandidatesReason": "..."}。
 完整性要求：\n""" + "\n".join(SEMANTIC_COMPLETENESS_RULES)
+EVIDENCE_FIRST_GENERATION = f"""正文时长为{DURATION_RANGE}（含两端）。先找观众值得看的那个点，再决定起止。
+结合storyMap看完整故事，也要看故事内外的问答、具体判断、例子、经历、反差、演示讲解和局部发现。
+先问谁会在什么处境下关心、正文已经给出什么、哪句原话兑现；按这三个答案为当前看点定连续范围，
+需要背景、过程或结果时保留它们。普通寒暄、复述和下一话题不用纳入边界。原开头慢时先试另一自然切口，
+但不能移走关键条件、否定或转折。短问答可以直接给答案，不为了显得有节奏强加展开，不填五维评级。
+selectionReason 写清具体观众和看完所得；openingReason 和 closingReason 解释切口依据。仍严格执行本任务的时长、
+连续原话、账号和去重规则。正文候选只填 hook=null，标题与高光由后续阶段处理。不输出推荐排序或备选档位。
+只使用所给全局U编号，不能跳接、改写或编造原话。相同范围或只换措辞的选题只留一条。
+覆盖较短片段达到60%时，overlapReason说明与此前候选在核心意思、范围和观看收获上的差异。
+每条包含 topicIndex（从1连续）、startUtteranceIndex、endUtteranceIndex、coreViewpoint（事实性工作名称）、
+account（任务允许的一个账号组成的数组）、aiTags（两个2～4字的相关主题词，不填固定Tag）、
+keywords（2～6个确实出现在正文的原词）、openingReason、closingReason、completenessReason、selectionReason、overlapReason、hook。
+仅返回JSON对象，包含 proposals 数组和 noCandidatesReason；无合格选题时返回空数组及具体原因，不凑数。
+完整性要求：\n""" + "\n".join(SEMANTIC_COMPLETENESS_RULES)
 
 
 def enabled(manifest: dict) -> bool:
@@ -48,6 +62,10 @@ def enabled(manifest: dict) -> bool:
             raise IsolatedAgentError("不支持的独立选题契约，禁止回退旧会话执行")
         if "humanTopicReview" in policy and type(policy["humanTopicReview"]) is not bool:
             raise IsolatedAgentError("人工二审策略必须为布尔值")
+        if ("evidenceFirstReview" in policy and (type(policy["evidenceFirstReview"]) is not bool
+                or (policy["evidenceFirstReview"] and (policy.get("bodyFirstReview") is not True
+                                                      or policy.get("fiveDimensionReview") is True)))):
+            raise IsolatedAgentError("选题证据策略要求正文优先，不能同时启用五维放行")
         return True
     return False
 
@@ -60,6 +78,10 @@ def human_review_required(manifest: dict) -> bool:
 def five_dimension_review(policy: dict) -> bool:
     return (policy.get("bodyFirstReview") is True and policy.get("fiveDimensionReview") is True
             and policy.get("wholeSource") is not True)
+
+
+def evidence_first_review(policy: dict) -> bool:
+    return policy.get("evidenceFirstReview") is True and policy.get("wholeSource") is not True
 
 
 def source_rows(utterances: list, start: int, end: int) -> list:
@@ -228,8 +250,9 @@ def run(batch_id: str, *, execute=run_task) -> dict:
             return base_execute(folder, f"{task_id}-r{round_number:04d}", prompt, material)
     windows = source_windows(utterances, max_bytes=int(
         (manifest.get("isolatedTopics") or {}).get("sourceWindowBytes", 16000)))
-    generation_prompt = INSTRUCTIONS
-    if five_dimension_review(manifest["isolatedTopics"]):
+    evidence_first = evidence_first_review(manifest["isolatedTopics"])
+    generation_prompt = EVIDENCE_FIRST_GENERATION if evidence_first else INSTRUCTIONS
+    if not evidence_first and five_dimension_review(manifest["isolatedTopics"]):
         generation_prompt += "\n本阶段只选正文边界，hook 一律返回 null。片头高光由审核通过后的会话处理。"
     for number, (start, end) in enumerate(windows, 1):
         print(f"[独立选题] 窗口 {number}/{len(windows)}，U{start}~U{end}", flush=True)
@@ -263,6 +286,8 @@ def run(batch_id: str, *, execute=run_task) -> dict:
             first, last = item.get("startUtteranceIndex"), item.get("endUtteranceIndex")
             if type(first) is not int or type(last) is not int or not start <= first <= last <= end:
                 raise TopicProposalError("窗口候选的 U 编号无效或越过实际提供的原文")
+            if evidence_first and item.get("hook") is not None:
+                raise TopicProposalError("正文选题阶段 hook 必须为 null")
             # Numbering is assigned globally after the windows are merged.
             validate_topic_payload({"batchId": batch_id, "sourceFingerprint": task["sourceFingerprint"],
                                     "proposals": [{**item, "topicIndex": 1}]}, utterances,
