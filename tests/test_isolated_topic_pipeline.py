@@ -19,6 +19,8 @@ from pipeline.review_presentation import REVIEW_FIELDS, ROW_FIELDS, presentation
 from pipeline.correction_lexicon import build_snapshot
 from pipeline.core.utils import read_json, write_json
 
+FIVE_DIMENSION_POLICY = {**producer.POLICY, "evidenceFirstReview": False, "fiveDimensionReview": True}
+
 
 def source(count=8, step=19000):
     rows = []
@@ -69,6 +71,13 @@ def five_dimension_judgment(material):
     return {"complete": result["complete"], "faithful": result["faithful"],
             "takeaway": "明确执行责任", "reason": result["summary"], "evidence": result["evidence"],
             "dimensions": {key: result["dimensions"][key] for key in review.CORE_DIMENSIONS}}
+
+
+def evidence_judgment(material, **overrides):
+    quote = {"index": material["body"][0]["index"], "quote": "团队分工"}
+    return {"complete": True, "faithful": True, "audience": "刚接手团队、需要分派执行责任的负责人",
+            "hasPayoff": True, "takeaway": "明确执行责任", "reason": "目标受众能独立理解且获得执行办法",
+            "evidence": [quote], "entryEvidence": quote, "decision": "pass", "repair": None, **overrides}
 
 
 @pytest.mark.parametrize("summary, expected", [
@@ -200,7 +209,7 @@ def test_story_first_preserves_long_whole_and_distinct_independent_point(batch):
 def test_opening_search_finds_source_hook_without_shortening_complete_body(batch):
     batch_id, _ = batch
     generate(batch)
-    jobs.update_manifest(batch_id, isolated_topics={**producer.POLICY, "storyFirst": False, "bodyFirstReview": False})
+    jobs.update_manifest(batch_id, isolated_topics={**FIVE_DIMENSION_POLICY, "storyFirst": False, "bodyFirstReview": False})
     calls = []
     def execute(_, task, prompt, material):
         calls.append(task)
@@ -230,7 +239,7 @@ def test_opening_search_finds_source_hook_without_shortening_complete_body(batch
 def test_all_opening_options_weak_rejects_without_changing_story_or_human_gate(batch):
     batch_id, _ = batch
     generate(batch)
-    jobs.update_manifest(batch_id, isolated_topics={**producer.POLICY, "storyFirst": False, "bodyFirstReview": False})
+    jobs.update_manifest(batch_id, isolated_topics={**FIVE_DIMENSION_POLICY, "storyFirst": False, "bodyFirstReview": False})
     def execute(_, task, prompt, material):
         assert not task.startswith("repair-")
         if "hooks-" in task or "hookfinal-" in task:
@@ -336,12 +345,12 @@ def test_derived_rerun_decides_from_body_before_titles_and_rechecks_pending_rows
             result = {"stories": [{"startUtteranceIndex": 0, "endUtteranceIndex": 3,
                 "summary": "团队分工的完整论述", "complete": True, "reason": "对象、展开和收束齐备"}]}
         elif task.startswith("topics-"):
-            assert "hook 一律返回 null" in instructions
+            assert "正文候选只填 hook=null" in instructions
             result = {"proposals": [candidate()]}
         elif task.startswith("body-"):
-            assert set(material) == {"body", "context", "account", "accountPositioning"}
+            assert set(material) == {"body", "context", "sourceOpening", "account", "accountPositioning"}
             assert material["account"] == ["商学院商业号"]
-            result = five_dimension_judgment(material)
+            result = evidence_judgment(material)
         elif task.startswith("title-"):
             assert titles.title_writing_instructions() in instructions
             result = {"proposals": [{"topicIndex": 1, "title": "团队分工先明确责任", "shortTitle": "明确分工",
@@ -372,7 +381,7 @@ def test_body_first_weak_opening_still_reaches_reviewed_title_and_pending_select
     proposed = {**candidate(), "hook": {"startUtteranceIndex": 1, "endUtteranceIndex": 1,
                                        "reason": "旧提案推荐的原话高光"}}
     producer.run(batch_id, execute=lambda *_: receipt("producer", {"proposals": [proposed]}))
-    jobs.update_manifest(batch_id, isolated_topics=dict(producer.POLICY))
+    jobs.update_manifest(batch_id, isolated_topics=dict(FIVE_DIMENSION_POLICY))
     lexicon = build_snapshot([("lex-1", "她", "Ta")])
     monkeypatch.setattr(titles, "load_publish_lexicon", lambda: lexicon)
     monkeypatch.setattr(config, "CORRECTION_LEXICON_BASE_TOKEN", "base-offline")
@@ -437,7 +446,7 @@ def test_body_first_weak_opening_still_reaches_reviewed_title_and_pending_select
 def test_five_dimension_gate_skips_title_and_opening_for_failed_body(batch, dimension, level):
     batch_id, _ = batch
     generate(batch)
-    jobs.update_manifest(batch_id, isolated_topics=dict(producer.POLICY))
+    jobs.update_manifest(batch_id, isolated_topics=dict(FIVE_DIMENSION_POLICY))
 
     def execute(_, task, prompt, material):
         assert task == "body-0001"
@@ -477,7 +486,7 @@ def test_review_rule_versions_preserve_historical_reports(batch):
 def test_five_dimension_v2_report_can_be_read_without_becoming_strict_review(batch):
     batch_id, directory = batch
     generate(batch)
-    jobs.update_manifest(batch_id, isolated_topics={**producer.POLICY, "openingSearch": False})
+    jobs.update_manifest(batch_id, isolated_topics={**FIVE_DIMENSION_POLICY, "openingSearch": False})
 
     def execute(_, task, prompt, material):
         if task.startswith("body-"):
@@ -509,11 +518,102 @@ def test_binary_review_rejects_uncertain_quality_without_human_handoff():
     assert review.validate_result(result, material, binary=True) == "repair"
 
 
+def test_evidence_review_repairs_cut_once_and_passes_without_five_scores(batch, monkeypatch):
+    batch_id, directory = batch
+    monkeypatch.setattr(titles, "load_publish_lexicon", lambda: build_snapshot([], fetched_at="test"))
+    jobs.update_manifest(batch_id, isolated_topics={**producer.POLICY,
+        "storyFirst": False, "openingSearch": False})
+    generate(batch)
+    calls = []
+
+    def execute(_, task, prompt, material):
+        calls.append(task)
+        if task == "body-0001":
+            assert "不评级" in prompt
+            assert [row["index"] for row in material["context"]] == [4, 5, 6, 7]
+            result = evidence_judgment(material, complete=False, decision="repair", repair={
+                "startUtteranceIndex": 1, "endUtteranceIndex": 4,
+                "keywords": ["团队分工", "成交方法"],
+                "openingReason": "第二句开始说明怎么分工", "closingReason": "第五句交代执行责任",
+                "completenessReason": "保留对象、具体办法和必要结尾", "reason": "去掉寒暄，补齐结尾"})
+            result["evidence"][0]["index"] = 2
+        elif task == "body-recut-0001":
+            assert "只能返回pass或reject" in prompt
+            assert [row["index"] for row in material["body"]] == [1, 2, 3, 4]
+            result = evidence_judgment(material)
+        elif task == "title-0001":
+            result = {"proposals": [{"topicIndex": 1, "title": "团队分工先明确责任",
+                "shortTitle": "明确分工", "formulaId": 61, "evidence": "团队分工",
+                "reason": "标题对应原文的执行责任"}]}
+        else:
+            assert task == "open-0001"
+            result = {**judgment(material), "level": "weak"}
+        return receipt("evidence-" + task, result)
+
+    report = review.run(batch_id, execute=execute)
+    item, = review.load_report(batch_id)["items"]
+    assert calls == ["body-0001", "body-recut-0001", "title-0001", "open-0001"]
+    assert item["decision"] == "pass"
+    assert "dimensions" not in item["bodyReview"]
+    assert report["approvedCandidates"][0]["startUtteranceIndex"] == 1
+    assert report["approvedCandidates"][0]["endUtteranceIndex"] == 4
+    assert item["repairHistory"][0]["kind"] == "body_boundary"
+    opinion = presentation(item, report, source())["aiReviewOpinion"]
+    assert "已调整切口" in opinion and "初筛评级" not in opinion
+    titles.apply_proposals(batch_id)
+    row, = read_json(directory / "feishu-rows.json")["rows"]
+    assert row["status"] == "待选" and row["uRange"] == "U0001 - U0004"
+
+    item["repairHistory"][0]["afterRange"] = [0, 3]
+    write_json(directory / review.REPORT_JSON, {**report, "items": [item]})
+    with pytest.raises(transport.IsolatedAgentError, match="改切范围与审核记录不一致"):
+        review.load_report(batch_id)
+
+
+@pytest.mark.parametrize("missing", [{"hasPayoff": False}, {"audience": ""}, {"entryEvidence": None}])
+def test_evidence_review_does_not_package_content_missing_core_evidence(batch, missing):
+    batch_id, _ = batch
+    jobs.update_manifest(batch_id, isolated_topics={**producer.POLICY, "storyFirst": False})
+    generate(batch)
+
+    def execute(_, task, _prompt, material):
+        assert task == "body-0001"
+        return receipt(task, evidence_judgment(material, decision="reject", **missing))
+
+    review.run(batch_id, execute=execute)
+    assert review.load_report(batch_id)["counts"] == {"pass": 0, "reject": 1, "needs_human": 0}
+
+
+def test_evidence_review_presents_later_source_quote_for_opening_comparison(batch):
+    batch_id, _ = batch
+    jobs.update_manifest(batch_id, isolated_topics={**producer.POLICY, "storyFirst": False})
+    generate(batch)
+
+    def execute(_, task, _prompt, material):
+        if task == "body-0001":
+            result = evidence_judgment(material, entryEvidence={"index": 3, "quote": "成交方法"})
+        elif task == "title-0001":
+            result = {"proposals": [{"topicIndex": 1, "title": "团队分工先明确责任",
+                "shortTitle": "明确分工", "formulaId": 61, "evidence": "团队分工", "reason": "标题对应执行责任"}]}
+        elif task.startswith("pick-hooks-"):
+            result = {"choices": [material["options"][0]["id"]], "reason": "用原话建立入口"}
+        elif task == "pick-option-0001-01":
+            assert material["opening"][0]["text"] == "成交方法"
+            result = {**judgment(material), "evidence": [{"index": 3, "quote": "成交方法"}]}
+        else:
+            result = {**judgment(material), "level": "weak"}
+        return receipt(task, result)
+
+    review.run(batch_id, execute=execute)
+    item, = review.load_report(batch_id)["items"]
+    assert item["decision"] == "pass" and item["effectiveCandidate"]["hook"]["quote"] == "成交方法"
+
+
 def test_body_first_invalid_title_only_holds_that_candidate(batch, monkeypatch):
     batch_id, directory = batch
     other = {**candidate(index=2, start=4, end=7), "coreViewpoint": "把成交方法落实到执行步骤"}
     producer.run(batch_id, execute=lambda *_: receipt("producer", {"proposals": [candidate(), other]}))
-    jobs.update_manifest(batch_id, isolated_topics={**producer.POLICY, "fiveDimensionReview": False,
+    jobs.update_manifest(batch_id, isolated_topics={**producer.POLICY, "evidenceFirstReview": False,
                                                         "openingSearch": False})
     lexicon = build_snapshot([("lex-1", "她", "Ta")])
     monkeypatch.setattr(titles, "load_publish_lexicon", lambda: lexicon)
@@ -1136,7 +1236,8 @@ def test_only_new_ingest_snapshots_enabled_policy(tmp_path, monkeypatch):
     result = workflow.ingest(str(media))
     manifest = jobs.read_manifest(result["batchId"])
     assert producer.enabled(manifest)
-    assert producer.five_dimension_review(manifest["isolatedTopics"])
+    assert producer.evidence_first_review(manifest["isolatedTopics"])
+    assert not producer.five_dimension_review(manifest["isolatedTopics"])
     from pipeline.review_draft import enabled as draft_enabled
     from pipeline.formal_v2 import enabled as v2_enabled
     assert v2_enabled(manifest)
