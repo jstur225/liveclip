@@ -30,8 +30,8 @@ python -m pipeline.review_draft_revision publish --job <batch> --request-id <req
 
 layout提案为数组，每项填写index、lines、highlightPhrase和reason，不改标题文字。视觉提案及机器约束与原review_draft_sticker相同，但文件位于本次修订目录；prepare/apply/load共用同一个实现。预览可使用dry-run的暂拟贴片决定，不写布局批准结果；正式render要求已完成本次视觉apply。
 
-模型达到原有格式重试上限后，不追加隐藏模型重试。Codex可在本次titles.json提案中做必要字数/语义排版校正，但必须保留worker原始收据及编辑前副本，用editorCorrection/editorCorrections记录操作者、原文、改文和原因；校正后的三个字段仍通过同一字数、原话、titlePlan及字段一致性校验。不能修改旧字幕清理指纹或伪称编辑后文案来自原模型。数值等值写法、语义切点等整理不能改变数字的量级、条件或正文事实。
+模型达到原有格式重试上限后，不追加隐藏模型重试。Codex或已授权Hermes可在本次titles.json提案中做必要字数/语义排版校正，但必须保留worker原始收据及编辑前副本，用editorCorrection/editorCorrections记录操作者、原文、改文和原因；校正后的三个字段仍通过同一字数、原话、titlePlan及字段一致性校验。不能修改旧字幕清理指纹或伪称编辑后文案来自原模型。数值等值写法、语义切点等整理不能改变数字的量级、条件或正文事实。
 
 visual-qa.json必须绑定requestFingerprint与renderReportFingerprint，passed=true；items覆盖所有recordId，每项绑定真实mediaSha256及至少四个不同路径的输出帧（path、sha256，建议记录播放时间）。发布前再次校验媒体与帧文件，不接受单纯“子Agent说完成”。
 
-发布报告在修订目录保存，新旧文案、原附件快照及每条上传/挂载状态均可审计。全部完成后由Codex使用原有resolve-incident入口记录处理结果，恢复到V2视频人工审核节点，执行其返回的reconcile同步机器进度及批次镜像，并回读确认其他字段不变；机器制作进度与人工选题状态分开记录。不自动确认选题、字幕或开始1080P正式制作。
+发布报告在修订目录保存，新旧文案、原附件快照及每条上传/挂载状态均可审计。全部完成后由实际修复者使用原有resolve-incident入口记录处理结果（Hermes须加--resolved-by Hermes），恢复到V2视频人工审核节点，执行其返回的reconcile同步机器进度及批次镜像，并回读确认其他字段不变；机器制作进度与人工选题状态分开记录。不自动确认选题、字幕或开始1080P正式制作。

@@ -66,6 +66,8 @@ def judgment(material, **overrides):
 
 def five_dimension_judgment(material):
     result = judgment(material)
+    for key in ("audience", "sustained"):
+        result["dimensions"][key]["level"] = "strong"
     return {"complete": result["complete"], "faithful": result["faithful"],
             "takeaway": "明确执行责任", "reason": result["summary"], "evidence": result["evidence"],
             "dimensions": {key: result["dimensions"][key] for key in review.CORE_DIMENSIONS}}
@@ -451,6 +453,60 @@ def test_five_dimension_gate_skips_title_and_opening_for_failed_body(batch, dime
     assert "此项原话依据不足" in presentation(item, report, source())["aiReviewOpinion"]
 
 
+@pytest.mark.parametrize("strong_count", [0, 1])
+def test_five_dimension_gate_rejects_fewer_than_two_strong_before_production(batch, strong_count):
+    batch_id, _ = batch
+    generate(batch)
+    jobs.update_manifest(batch_id, isolated_topics=dict(producer.POLICY))
+    calls = []
+
+    def execute(_, task, prompt, material):
+        calls.append(task)
+        assert "其中至少2项为 strong" in prompt
+        result = five_dimension_judgment(material)
+        for index, key in enumerate(review.CORE_DIMENSIONS):
+            result["dimensions"][key]["level"] = "strong" if index < strong_count else "medium"
+        # The program must enforce the threshold even if the model says pass.
+        result["decision"] = "pass"
+        return receipt(task, result)
+
+    report = review.run(batch_id, execute=execute)
+    item, = review.load_report(batch_id)["items"]
+    assert calls == ["body-0001"]
+    assert item["decision"] == "reject" and not report["approvedCandidates"]
+    assert f"仅有{strong_count}项为强" in presentation(item, report, source())["aiReviewOpinion"]
+
+
+@pytest.mark.parametrize("strong_keys", [
+    (left, right) for index, left in enumerate(review.CORE_DIMENSIONS)
+    for right in review.CORE_DIMENSIONS[index + 1:]
+])
+def test_five_dimension_gate_accepts_any_two_strong(strong_keys):
+    material = review.blind_material(candidate(), source())
+    result = five_dimension_judgment(material)
+    for key in review.CORE_DIMENSIONS:
+        result["dimensions"][key]["level"] = "strong" if key in strong_keys else "medium"
+    assert review._body_verdict(result, material["body"], five_dimensions=True) == "pass"
+
+
+@pytest.mark.parametrize("field", ["complete", "faithful"])
+def test_two_strong_do_not_replace_completeness_and_faithfulness(field):
+    material = review.blind_material(candidate(), source())
+    result = five_dimension_judgment(material)
+    result[field] = False
+    assert review._body_verdict(result, material["body"], five_dimensions=True) == "reject"
+
+
+@pytest.mark.parametrize("dimension", review.CORE_DIMENSIONS)
+@pytest.mark.parametrize("level", ["weak", "unknown"])
+def test_four_strong_cannot_compensate_for_a_failed_dimension(dimension, level):
+    material = review.blind_material(candidate(), source())
+    result = five_dimension_judgment(material)
+    for key in review.CORE_DIMENSIONS:
+        result["dimensions"][key]["level"] = level if key == dimension else "strong"
+    assert review._body_verdict(result, material["body"], five_dimensions=True) == "reject"
+
+
 def test_review_rule_versions_preserve_historical_reports(batch):
     batch_id, directory = batch
     generate(batch)
@@ -474,7 +530,8 @@ def test_review_rule_versions_preserve_historical_reports(batch):
         review.load_report(batch_id)
 
 
-def test_five_dimension_v2_report_can_be_read_without_becoming_strict_review(batch):
+@pytest.mark.parametrize("version", [2, 3])
+def test_five_dimension_historical_report_keeps_all_medium_threshold(batch, version):
     batch_id, directory = batch
     generate(batch)
     jobs.update_manifest(batch_id, isolated_topics={**producer.POLICY, "openingSearch": False})
@@ -491,13 +548,23 @@ def test_five_dimension_v2_report_can_be_read_without_becoming_strict_review(bat
         return receipt("versioned-five-" + task, result)
 
     report = review.run(batch_id, execute=execute)
-    report.update(reviewRulesVersion=2,
-                  rulesFingerprint=review.VERSION_TWO_RULES_FINGERPRINTS["fiveDimension"])
+    item, = report["items"]
+    for key in review.CORE_DIMENSIONS:
+        item["bodyReview"]["dimensions"][key]["level"] = "medium"
+    item["review"] = review._body_presentation(item["bodyReview"], item["openingAssessment"],
+                                               five_dimensions=True)
+    fingerprints = (review.VERSION_TWO_RULES_FINGERPRINTS if version == 2
+                    else review.VERSION_THREE_RULES_FINGERPRINTS)
+    report.update(reviewRulesVersion=version, rulesFingerprint=fingerprints["fiveDimension"])
     write_json(directory / review.REPORT_JSON, report)
     assert review.load_report(batch_id)["counts"]["pass"] == 1
     report["reviewRulesVersion"] = review.REVIEW_RULES_VERSION
     write_json(directory / review.REPORT_JSON, report)
     with pytest.raises(transport.IsolatedAgentError, match="审核报告过期"):
+        review.load_report(batch_id)
+    report["rulesFingerprint"] = review.FIVE_DIMENSION_RULES_FP
+    write_json(directory / review.REPORT_JSON, report)
+    with pytest.raises(transport.IsolatedAgentError, match="审核决定不符合"):
         review.load_report(batch_id)
 
 

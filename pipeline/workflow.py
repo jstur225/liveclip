@@ -56,7 +56,7 @@ STATE_LABELS = {
     "layout_review_required": "封面版式待人工处理",
     "completed": "已完成", "archived": "已归档·不再制作",
     "paused": "已停止", "pending_review": "历史批次待业务确认",
-    "needs_codex": "需 Codex 处理",
+    "needs_codex": "异常待修复",
     "production_conflict": "制作请求待处理", "inspection": "只读查看",
 }
 
@@ -1277,7 +1277,8 @@ def create_incident(batch_id: str, step: str, message: str, command: str = "",
 def _incident_result(batch_id: str, incident_id: str | None, step: str = "unknown") -> dict:
     return _result(
         "incident", batch_id, "needs_codex", step,
-        f"批次 {batch_id} 卡在 {step}，流程已停止且未修改脚本。诊断编号 {incident_id}，请交给 Codex 处理。",
+        f"批次 {batch_id} 在 {step} 出现异常，已保存诊断 {incident_id}。"
+        "可先自行排查和局部修复，验证后审计恢复；无法解决再交总控/Codex。",
         incidentId=incident_id,
         incidentPath=str(job_dir(batch_id) / "incidents" / str(incident_id)))
 
@@ -1319,7 +1320,7 @@ def retry(batch_id: str) -> dict:
             raise WorkflowError("当前没有可重试的异常")
         incident = read_json(job_dir(batch_id) / "incidents" / incident_id / "incident.json")
         if not incident.get("retrySafe"):
-            raise WorkflowError("该异常未标记为安全重试，必须交给 Codex")
+            raise WorkflowError("该异常未标记为安全重试；先诊断修复，再通过 resolve-incident 审计恢复，必要时交总控/Codex")
         orchestration["state"] = incident.get("resumeState") or "ingested"
         orchestration["incidentId"] = None
         _save(batch_id, orchestration, status="ok", error=None)
@@ -1598,8 +1599,11 @@ def _trusted_incident_resume_state(batch_id: str, incident: dict) -> tuple[str, 
         current = previous
 
 
-def resolve_incident(batch_id: str, incident_id: str, resolution: str) -> dict:
-    """Codex-only audited recovery; never guesses a state or removes evidence."""
+def resolve_incident(batch_id: str, incident_id: str, resolution: str, *,
+                     resolved_by: str = "Codex") -> dict:
+    """Audited recovery by the controller or authorized Hermes operator."""
+    if resolved_by not in {"Codex", "Hermes"} or not resolution.strip():
+        raise WorkflowError("请提供实际修复者（Codex/Hermes）和非空修复验证结论")
     with workflow_lock(batch_id):
         manifest = read_manifest(batch_id)
         orchestration = _orchestration(manifest)
@@ -1628,7 +1632,7 @@ def resolve_incident(batch_id: str, incident_id: str, resolution: str) -> dict:
             and resume_state == "rendering"
         )
         if orchestration["state"] != "needs_codex" and not stale_completed:
-            raise WorkflowError("当前状态不是可恢复的 Codex 诊断断点")
+            raise WorkflowError("当前状态不是可恢复的诊断断点")
         orchestration["state"] = resume_state
         orchestration["incidentId"] = None
         if orchestration.get("selectedIndexes"):
@@ -1644,7 +1648,7 @@ def resolve_incident(batch_id: str, incident_id: str, resolution: str) -> dict:
                 "eventId": None, "at": _now(), "recovered": True,
             })
         incident["resolvedAt"] = _now()
-        incident["resolvedBy"] = "Codex"
+        incident["resolvedBy"] = resolved_by
         incident["resolution"] = resolution
         incident["resolvedState"] = resume_state
         incident["resumeStateSourceIncident"] = resume_source
@@ -1653,7 +1657,7 @@ def resolve_incident(batch_id: str, incident_id: str, resolution: str) -> dict:
         with handoff.open("a", encoding="utf-8") as handle:
             handle.write(
                 f"\n\n## 处理结果\n\n- 时间：`{incident['resolvedAt']}`\n"
-                f"- 恢复状态：`{resume_state}`\n- 结论：{resolution}\n")
+                f"- 修复者：`{resolved_by}`\n- 恢复状态：`{resume_state}`\n- 结论：{resolution}\n")
         _save(batch_id, orchestration, status="ok", error=None)
         return _result(
             "command", batch_id, resume_state, "incident_resolved",
@@ -2051,6 +2055,7 @@ def main() -> int:
     ri.add_argument("--job", required=True)
     ri.add_argument("--incident-id", required=True)
     ri.add_argument("--resolution", required=True)
+    ri.add_argument("--resolved-by", choices=("Codex", "Hermes"), default="Codex")
     ri.add_argument("--json", action="store_true")
     pr = sub.add_parser(
         "prepare-retest", help="兼容入口：创建独立的单记录重渲染任务，保留原批次及旧成片")
@@ -2114,7 +2119,8 @@ def main() -> int:
             result = create_incident(args.job, args.step, args.message, args.failed_command,
                                      args.exit_code, args.retry_safe)
         elif args.command == "resolve-incident":
-            result = resolve_incident(args.job, args.incident_id, args.resolution)
+            result = resolve_incident(args.job, args.incident_id, args.resolution,
+                                      resolved_by=args.resolved_by)
         elif args.command == "prepare-retest":
             result = prepare_record_retest(args.job, args.record_id, args.request_id,
                                             subtitles_approved=args.subtitles_approved,
@@ -2187,7 +2193,7 @@ def main() -> int:
                     str(error), ok=False, waitingFor="network_permission"), args.json)
             if (args.command in {"next", "reconcile"}
                     and ((isinstance(error, FeishuTransportError) and error.transient)
-                         or (isinstance(error, FeishuApiError) and error.transient)):
+                         or (isinstance(error, FeishuApiError) and error.transient))):
                 deferred = _defer_transient_feishu_error(args.job, args.command, error)
                 if deferred is not None:
                     return _emit(deferred, args.json)

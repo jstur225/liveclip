@@ -148,14 +148,28 @@ def _validate(result, material):
     return result["decisions"]
 
 
+def _compact_evidence(material):
+    if input_bytes(RULES, material) <= MAX_INPUT_BYTES:
+        return material
+    columns = {}
+    packed = {'columns': columns, **material}
+    for key, rows in material.items():
+        if isinstance(rows, list) and rows and all(isinstance(r, dict) and r for r in rows):
+            keys = list(rows[0])
+            if all(set(row) == set(keys) for row in rows):
+                columns[key] = keys
+                packed[key] = [[row[k] for k in keys] for row in rows]
+    return packed
+
+
 def _request(directory, label, material, execute):
     task = f"subtitle-{label}-{fingerprint({'rules': RULES, 'material': material})[:28]}"
-    receipt = execute(directory, task, RULES, material)
+    receipt = execute(directory, task, RULES, _compact_evidence(material))
     try:
         decisions = _validate(receipt["result"], material)
     except IsolatedAgentError as error:
         revised = {**material, "validationError": str(error), "previousResult": receipt["result"]}
-        receipt = execute(directory, task + "-schema2", RULES, revised)
+        receipt = execute(directory, task + "-schema2", RULES, _compact_evidence(revised))
         decisions = _validate(receipt["result"], material)
     _verify_names(directory, task, material, decisions, execute, receipt.get("sessionId"))
     return decisions
@@ -503,7 +517,11 @@ def adjudicate(directory: Path, label: str, current: list, first: list, secondar
 def _replace(text, corrections):
     for edit in sorted(corrections, key=lambda item: item["start"], reverse=True):
         assert text[edit["start"]:edit["end"]] == edit["before"]
-        text = text[:edit["start"]] + edit["after"] + text[edit["end"]:]
+        suffix = text[edit["end"]:]
+        replacement = edit["after"]
+        if replacement.endswith("，") and suffix.startswith("，"):
+            replacement = replacement[:-1]
+        text = text[:edit["start"]] + replacement + suffix
     return text
 
 

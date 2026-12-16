@@ -389,6 +389,10 @@ def prepare_task(batch_id: str, *, target_count: int | None = None,
             } for index in range(start, end)],
         })
     whole_source = (manifest.get("isolatedTopics") or {}).get("wholeSource") is True
+    topic_policy = manifest.get("isolatedTopics") or {}
+    defer_hook = (topic_policy.get("bodyFirstReview") is True
+                  and topic_policy.get("fiveDimensionReview") is True
+                  and not whole_source)
     task = {
         "version": 2,
         "batchId": batch_id,
@@ -418,16 +422,24 @@ def prepare_task(batch_id: str, *, target_count: int | None = None,
                     profile.get("accountStrategy") == "fixed" else
                     "每条必须且只能选择一个发布账号：" +
                     "、".join(profile["accounts"])),
-                "aiTags": "每条恰好填写两个与选题内容相关的主题Tag；每个2~4字、优先2字、避免敏感词；不要填写三个固定Tag",
+                "aiTags": "每条恰好填写两个与选题内容相关的主题Tag；每个2~4字、优先2字、避免敏感词；不要填写当前IP配置的固定Tag",
             },
         },
         "surfaceQuality": surface_quality,
         "windows": windows,
     }
+    if defer_hook:
+        task["policy"]["hook"] = [
+            "本阶段只选正文边界，hook 必须为 null；正文独立审核通过后再处理实际开头和可选高光",
+        ]
     if whole_source:
         task["policy"]["duration"] = {"policy": "正文覆盖首句至末句，时长按原文"}
         task["policy"]["candidateCount"] = "每条素材恰好一个选题"
-        task["policy"]["hook"] = ["沿用原开头，hook 必须为空"]
+        task["policy"]["semanticCompleteness"] = [
+            "正文从首句连续覆盖到末句，保留全部分点、背景、收束及原有结尾",
+            "不拆分、不删句、不改写、不重排，时长按原片，不套普通切片60～360秒门槛",
+        ]
+        task["policy"]["hook"] = ["沿用原开头，hook 必须为 null，不加高光"]
     write_json(directory / TASK_JSON, task)
     write_json(directory / PROPOSALS_JSON, {
         "version": 2,
@@ -445,7 +457,7 @@ def prepare_task(batch_id: str, *, target_count: int | None = None,
         "- 正文覆盖首句至末句，时长按原文。" if whole_source else f"- 正文时长硬门槛：{DURATION_RANGE}",
         "- 只定内容和边界；禁止生成标题，标题由下一阶段 Agent 完成。",
         "- 每条必须说明开头、结尾、语义完整性和入选理由。",
-        *(f"- {rule}" for rule in SEMANTIC_COMPLETENESS_RULES if not whole_source),
+        *(f"- {rule}" for rule in task["policy"]["semanticCompleteness"]),
         f"- 重叠：{OVERLAP_POLICY}",
         "- 没有合格候选时填写 noCandidatesReason 并停止；不得为了让流程继续而凑数。",
         ((f"- 发布账号固定为“{profile['accounts'][0]}”，禁止填写其他账号；"
@@ -457,7 +469,7 @@ def prepare_task(batch_id: str, *, target_count: int | None = None,
         f"- 疑似句中错断 {len(surface_quality['suspiciousInternalStops'])} 句，待选题后的字幕复核。",
         f"- 相邻完全复述待人工复核：{len(surface_quality['exactAdjacentRepeats'])} 处；"
         "不得自动删除真实口语。", "",
-        f"- {task['policy']['hook'][0]}" if whole_source else
+        f"- {task['policy']['hook'][0]}" if whole_source or defer_hook else
         "- 高光可为空；如选择，只能取正文第5秒后的连续1~3句，且实际时长不得超过5秒。", "",
     ]
     for window in windows:

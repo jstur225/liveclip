@@ -189,6 +189,10 @@ Python prepare/apply/load及Node计划与编码同时核验同一凭证、准确
 
 ### 选题与标题
 
+本节为当前选题、审核与标题规则的统一口径。普通新切片正文60～360秒（含两端），不设优先时长或数量配额；当前 `bodyFirstReview=true` 且 `fiveDimensionReview=true` 时选题阶段 `hook=null`，先独立审核正文完整、忠实及五项评级，通过后再处理标题和实际开头。实际开头弱且找不到合适高光时保留原开头进入待选，不反过来淘汰已通过正文。用户明确要求完整口播且契约带 `wholeSource=true` 时，每个源视频恰好一条、首句至末句全部保留、不拆分、不删句、不改写、不加高光，时长按原片，不套普通切片门槛。旧时长和先审开头等规则只用于对应历史契约；不修改既有批次、人工记录或审核收据来套用新规则。
+
+五维放行门槛（2026-12-15，审核规则版本4）：正文完整且忠实原意，受众、开头潜力、持续观看、观看收获、账号匹配五项全部至少中等，并且其中至少2项为强，才可通过。两项强可以来自任意两项，其余项不得为弱或未知；全中等或仅1项强直接淘汰，不能靠抬高评级凑数。提示词、程序放行及报告回读执行同一门槛。历史版本1～3的审核报告按原规则读取，不自动重审、改写记录；重新执行五维审核采用当前规则。
+
 AI淘汰统一规则（2026-11-26）：选题审核淘汰，以及去口水后有效正文不足60000毫秒淘汰，均将“AI审核结论”设为“淘汰”、“状态”设为“AI弃选”，并写明原因。选题淘汰首次写入及已有记录重试均同步AI弃选，不覆盖标题、内容或账号；需人工判断不等于淘汰，保留其原状态。人工决定不要时仍使用“弃选”。AI弃选不进入制作，统计和字幕回读按未选中处理。选题写入前按需补齐状态单选选项，保留已有选项；时长检查要求表中已存在该选项。不自动扫描或批量改写历史记录，历史范围须显式调用对应入口。
 
 选题 Agent 判断内容价值和自然边界，不写标题。先识别完整故事或论述，再判断其中是否有可独立成立、观看价值不同的分点；保留背景、展开和收束，符合时长的完整故事按实际长度保留，整体超过6分钟时只选能独立成立的分点或相邻分点组合。选题数量由实际合格内容决定，不设固定条数、最低配额或按素材时长折算的配额；兼容参数 `--target-count` 已废弃并忽略。没有合格候选时填写 `noCandidatesReason` 并停止，不得凑数；空候选不会推进标题环节。新选题单条正文1～6分钟（含两端），1分钟是下限而非目标，正文不能跨越不连续语境拼接；允许片内不超过5秒的连续原话高光前置再接回正文。每条必须且只能选择一个当前 IP 允许的发布账号；红莲老师固定为“塔罗卡牌号”，菲一老师固定为“四柱八字号”，不得填写其他 IP 的账号。每条另提交两个与正文、核心观点和关键词相关的主题 Tag。每个 AI Tag 限 2～4 字并优先使用 2 字词，必须低敏感、易传播；禁用“佛学”等敏感表达，避免把完整标题短语直接作为 Tag。
@@ -305,7 +309,7 @@ AI淘汰统一规则（2026-11-26）：选题审核淘汰，以及去口水后�
 
 检测产物必须绑定源素材指纹、模型、阈值和策略，并记录全部语音区间、无语音删除区间及预计删除总时长。缺失、陈旧或指纹不一致时禁止渲染；Hermes 应按普通命令失败生成 incident，不得退回旧的字词间隔算法。
 
-无语音检测通过后、正式渲染前，控制器在原teacher_sticker_layout步骤运行 `pipeline.teacher_sticker prepare`。正式版与草稿共用v14比例布局：100%→90%→80%→70%逐档审核，每档先左后右，两侧均失败才缩小；换侧绑定leftPlacementRejected，rejectedScalePercents记录已排除的更大档。通用PNG自带文字留白，直接贴左右画面边缘，缩小保持底边且完整位于字幕上方。3%脸部净空、字幕原位优先及全部候选失败后的关闭授权要求见上文统一规则。审核者逐条查看代表帧，提案依次dry-run和apply；渲染前Python、Node契约和实际编码共同核对版本、比例坐标与换侧理由。
+无语音检测通过后、正式渲染前，控制器在原teacher_sticker_layout步骤运行 `pipeline.teacher_sticker prepare`。正式版与草稿共用当前v15比例布局：100%→90%→80%→70%逐档审核，每档先左后右，两侧均失败才缩小；换侧绑定leftPlacementRejected，rejectedScalePercents记录已排除的更大档。通用PNG自带文字留白，直接贴左右画面边缘，缩小保持底边且完整位于字幕上方。3%脸部净空、字幕原位优先及全部候选失败后的关闭授权要求见上文统一规则。审核者逐条查看代表帧，提案依次dry-run和apply；渲染前Python、Node契约和实际编码共同核对版本、比例坐标与换侧理由。
 
 近景素材在用户明确要求必须带老师贴片时，设置 `teacherStickerRequired=true`；明确要求字幕原位时，同时设置 `subtitleLocked=true`。字幕保持原位置和字号，按至少3%画高的下巴净空找位置；普通left-middle/right-middle候选仍可按100%→70%逐档缩小。菲一1080×1920另有仅限100%原尺寸的 `left-nearchin/right-nearchin` 候选（x=12/638、y=1120、430×252）。该特殊候选必须逐视频检查真实预览，绑定原PNG可见边缘（alpha≥16）、本条人工终稿真实ASS字形图及文件SHA：可见贴片底边必须高于字幕字形上沿至少5px。只对通过真实边缘检查的布局替代保守矩形判断，不能将该证据用于缩小后的特殊候选；未经用户单独授权不得关闭贴片，不得下移已锁定字幕或跳过避脸检查。此特殊候选不适用于审核草稿。
 
@@ -313,7 +317,7 @@ AI淘汰统一规则（2026-11-26）：选题审核淘汰，以及去口水后�
 
 商学院商业号、研究院星座号默认共用 `assets/teacher-stickers/universal-8c656b732d76fa54.png`，原文件为 `素材/陈安逸老师素材/介绍贴片/通用贴片.png`，404×370 RGBA，SHA256=`8c656b732d76fa5441248ee3a1662f11425e7ccd467d0ded88f4f56b6e45d6ed`。assetId保留business/astrology显示尺寸家族。位置和比例仅以共享v15配置及上文统一规则为准，不按账号或历史记录另设位置。红莲、菲一老师保留各自专属素材。
 
-用户只为指定记录更换贴片时，在制作子任务的 `renderTask.teacherStickerAsset` 绑定用户原话、IP、准确 `recordIds`、受控 `assets/teacher-stickers/` PNG路径、SHA256及原生尺寸。新绘图用 `variantId` 区分，编码器的 `assetId` 仍保留账号原显示尺寸家族；该单次更换不改变尺寸基准和其他批次默认素材。避脸缩放按共享v14候选逐档审核，不能在素材绑定里任意改比例。必须重新准备、查看并应用本条布局。
+用户只为指定记录更换贴片时，在制作子任务的 `renderTask.teacherStickerAsset` 绑定用户原话、IP、准确 `recordIds`、受控 `assets/teacher-stickers/` PNG路径、SHA256及原生尺寸。新绘图用 `variantId` 区分，编码器的 `assetId` 仍保留账号原显示尺寸家族；该单次更换不改变尺寸基准和其他批次默认素材。避脸缩放按共享当前v15候选逐档审核，不能在素材绑定里任意改比例。必须重新准备、查看并应用本条布局。
 
 正式静态排版检查可对已批准计划显式使用 `scripts/newcut.mjs render ... --formal-preview true`，仅接受全部条目具有 `strictHumanBoundaries=true` 和非空 `approvedSubtitles` 的正式计划。它输出真实1080P ASS和编辑计划，标记 `previewOnly=true/videoFile=null`，不生成MP4，不代替实际编码或验收；草稿 `--plan-only true` 仍限720P。正式与草稿编码均逐段seek并先缩放至交付画布，视频按计划全局PTS组合，音频按样本边界单独拼接，避免晚高光缓存原始4K帧及逐段音画补齐造成的累计时差；批准切点、字幕映射和原有淡入淡出规则不变。
 
@@ -426,9 +430,11 @@ writeback 只上传完成报告中的 JPG `uploadPath`。挂载新附件前再�
 
 已发布成片使用 `out/YYYY-MM-DD/<batch-id>/` 按批次创建日期和批次号两级隔离；日期取自不可变的 batch-id，而不是补跑日期。单条重测使用其下独立 `<retest-id>/`，禁止从其他批次或旧重测目录枚举、覆盖或回填未在本轮计划中的文件。
 
-## 10. 异常与 Codex 交接
+## 10. 自主排障、审计恢复与总控交接
 
-Hermes 不修改脚本。外部命令非零退出时：
+总控主要在Codex维护业务规则；Hermes是已授权的流水线使用者，可自行诊断并修复与当前故障直接相关的实现、技术配置和执行说明，补齐项目已声明依赖，验证后继续，无需剪辑逐次批准。修复不能改变业务规则、人工批准、源指纹或有效质量门槛。详细操作见[自主排障](../references/hermes-liveclip-workflow/references/self-repair.md)。
+
+提案格式错误、任务过期和可恢复环境问题先修正、prepare或重试；写入结果未知先回读，不盲重发。修改前保存原样备份和已有Git差异，修复原因、改动及相关验证结果留在`jobs/<batch-id>/repairs/`。一个故障不阻塞其他独立任务。确需保存事故断点时：
 
 ```text
 .\liveclip.ps1 incident --job <batch-id> --step <步骤> --message <摘要> --command <脱敏命令> --exit-code <退出码> --json
@@ -441,7 +447,7 @@ jobs/<batch-id>/incidents/<incident-id>/
   logs/
 ```
 
-诊断包含 batch-id、run-id、失败步骤、脱敏命令、退出码、日志尾部、输入指纹、已有产物、安全重试记录、复现命令和恢复判断。状态进入 `needs_codex`。只有 `retrySafe=true` 才能调用 `workflow retry`；否则把诊断目录交给 Codex。
+诊断包含 batch-id、run-id、失败步骤、脱敏命令、退出码、日志尾部、输入指纹、已有产物、安全重试记录、复现命令和恢复判断。状态进入兼容名`needs_codex`，只暂停受影响的生产动作，不禁止诊断和局部修复。`retrySafe=true`时可用`workflow retry`；其他事故由Hermes修复并验证后使用`resolve-incident --resolved-by Hermes --resolution <原因、修复记录路径和验证结论>`，带当前job和incident-id审计恢复。默认修复者仍为Codex以兼容旧调用；实际由Hermes处理时必须如实标记。恢复后仍执行失败动作及原校验。
 
 飞书只读请求使用有界退避：默认每次最多等待12秒，间隔2/5/10秒，单个请求最多约65秒；可通过 `FEISHU_READ_TIMEOUT_SECONDS` 调整单次读取时限。可重试的只读请求耗尽后进入 `wait_human / retry_queue`，不创建 Codex 事故；稍后执行 `workflow retry --job <batch-id> --json` 会返回从现有断点继续的命令。写请求超时仍保留“远端结果未知”保护，不自动重发。
 
@@ -449,9 +455,11 @@ jobs/<batch-id>/incidents/<incident-id>/
 
 正式渲染成功并发布路径后，本地状态立即从 `rendering` 切到 `planning_covers`，再继续封面检查和回写。若进程在状态切换前中断，后续 `reconcile` 会根据已提交的 `stage=rendered` 恢复该状态，避免视频已产出但进度仍显示“渲染中”。
 
-### 已应用候选的语义事故修订（Codex 专用）
+老师选题、字幕终稿、关闭贴片和逐条例外仍等待实际人工确认。不能代发信号、覆盖人工终稿、手改stage/run-id或删除有效约束来伪造成功。连续两轮有实际修改的修复仍无进展，或需要业务决定、外部授权、破坏性操作及超出局部修复的大改时，才交总控/Codex；保留断点、失败证据和已尝试方案，其他独立任务继续。
 
-候选已经进入 `topic_candidates` 后，普通 `topic_agent apply` 仍拒绝回退重跑。尚无标题内容、发布行或下游产物，且当前 `needs_codex` 事故的失败步骤为 `topics` 时，Codex 可使用 `topic_agent revise` 修订该阶段的候选。先保存独立修订提案文件，完整复核原文和全部候选，再传入当前事故编号及原 `topic-candidates.json` 的 SHA256：
+### 已应用候选的语义事故修订（审计入口）
+
+候选已经进入 `topic_candidates` 后，普通 `topic_agent apply` 仍拒绝回退重跑。尚无标题内容、发布行或下游产物，且当前 `needs_codex` 事故的失败步骤为 `topics` 时，Codex或已授权Hermes可使用`topic_agent revise` 修订该阶段的候选。先保存独立修订提案文件，完整复核原文和全部候选，再传入当前事故编号及原 `topic-candidates.json` 的 SHA256：
 
 ```text
 .venv-sensevoice/Scripts/python.exe -m pipeline.topic_agent revise --job <batch-id> --proposals <独立修订提案.json> --incident-id <当前诊断编号> --expected-candidates-sha256 <原候选文件SHA256> --reason <修订依据> --dry-run
@@ -466,7 +474,7 @@ jobs/<batch-id>/incidents/<incident-id>/
 
 liveclip 自身路径以项目根目录为基准。Windows 人工操作统一从项目根运行 `.\liveclip.ps1`；脚本固定调用 `.venv-sensevoice\Scripts\python.exe`，不依赖 PATH 中的 `python`。运行环境需有项目 Python 依赖、Node.js、FFmpeg/FFprobe、SenseVoice 模型缓存、飞书 Base 配置、FluxPort 图片 API 凭据，以及可读的 `xingzuo-cover` 唯一 Skill 目录和可写的全局版式状态目录。
 
-`requirements.txt` 是核心运行依赖，`requirements-dev.txt` 用于测试，`requirements-cover.txt` 用于独立封面抠图环境。Hermes 不自行安装依赖；预检缺失时交给总控/Codex。
+`requirements.txt` 是核心运行依赖，`requirements-dev.txt` 用于测试，`requirements-cover.txt` 用于独立封面抠图环境。Hermes可在既有专用环境补齐项目已声明的缺失依赖，保存安装及验证记录；不借排障批量升级或换环境。仍无法修复、需要新模型或外部授权时交总控/Codex。
 
 发布项目代码版本前还必须让 `scripts/repository_audit.py --json` 返回成功。该命令只读检查核心代码、测试、文档和已批准封面素材是否都已纳入 Git，并拒绝仍有已跟踪文件改动的工作树；它不会自动暂存或提交文件。该审计用于代码版本发布，不是逐条视频的素材、字幕或时间轴校验；视频制作门闸由批准输入、记录占用、运行状态和成片质量决定。
 
@@ -501,4 +509,4 @@ jobs/<batch-id>/
   cover-production-complete.json / covers/D<index>/ / cover-revisions/ / incidents/ / logs/
 ```
 
-禁止手工伪造阶段产物绕过闸门。需要修复规则或脚本时，停止批次并交给 Codex。
+禁止手工伪造阶段产物绕过闸门。技术故障先由Hermes按自主排障流程局部修复并验证；业务规则变化、无法解决的问题或超出局部修复的大改再交总控/Codex。

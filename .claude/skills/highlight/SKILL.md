@@ -5,14 +5,16 @@ description: 独立高光 Agent 操作手册：读取飞书当前正文，全批
 
 # 独立高光 Agent
 
-## 强制位置
+## 适用范围与旧流程位置
+
+本手册的 `highlight_agent` 只用于控制器明确返回该任务的旧批次。当前独立选题流程在正文审核通过后，由独立会话处理实际开头与可选高光，推送时已带审核结果，不再运行推送后的旧高光Agent。当前流程找不到合适高光时保留原开头，不淘汰已通过正文。业务规则以 `docs/LIVECLIP_WORKFLOW.md` 为准，完整口播 `wholeSource=true` 不加高光。
 
 ```text
 title_agent → feishu_sync push → highlight_agent → 用户飞书审阅
 → feishu_sync pull → subtitle_reader → title_layout → render
 ```
 
-标题完成时，飞书行里的 `高光片段` 只能是临时值 `待高光Agent审核`。在把表格交给用户审阅前，必须运行本流程把所有临时值替换成真实决定。
+仅在上述旧流程中，标题完成时飞书行里的 `高光片段` 使用临时值 `待高光Agent审核`。交给用户审阅前，必须运行本流程把所有临时值替换成真实决定。
 
 ## 命令
 
@@ -45,4 +47,4 @@ python -m pipeline.highlight_agent apply --job <batch-id>
 
 用户修改飞书标题或正文后需要重新评估时，再次运行 `prepare`，重新填写全批次提案并 apply。已到 `subtitle_approved` 或 `layout_ready` 也允许重跑；stage 不回退，录制前仍会回读最新高光。
 
-任何 `feishu_sync push`（包括 `--replace` 重推）都会把旧 `highlightSelectionAudit` 置为无效，并把新行高光恢复为 `待高光Agent审核`；因此重推后必须完整重跑本 Agent，不能沿用旧审计。
+旧流程的 `feishu_sync push`（包括 `--replace` 重推）会把旧 `highlightSelectionAudit` 置为无效，并把新行高光恢复为 `待高光Agent审核`；因此旧流程重推后必须完整重跑本Agent，不能沿用旧审计。独立选题批次沿用控制器的已审核高光路径，不套用这个临时值或重跑要求。

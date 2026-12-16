@@ -247,8 +247,9 @@ function finalizeCaptionText(text, preservePunctuation = false) {
 }
 
 function cleanTitleText(text) {
-  // 飞书原题仍由上游逐字校验；画面标题把行首/行尾标点仅作为分行边界，不烧进视频。
-  return cleanCaptionEdges(text);
+  // 飞书原题仍由上游逐字校验；画面标题把行首/行尾标点作为分行边界，
+  // 并去掉字段中用于分隔标题前后半句的冒号。
+  return cleanCaptionEdges(text).replace(/[：:]/gu, "");
 }
 
 function wrapTitle(text, maxChars = 9) {

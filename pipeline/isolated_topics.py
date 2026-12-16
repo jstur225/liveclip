@@ -67,6 +67,18 @@ def source_rows(utterances: list, start: int, end: int) -> list:
             for i, u in enumerate(utterances[start:end + 1], start)]
 
 
+def _budget_source(prompt, material, budget):
+    """Lossless column encoding only when repeated source keys exceed the budget."""
+    from .isolated_agent import input_bytes
+    rows = material.get('source')
+    if not rows or input_bytes(prompt, material) <= budget:
+        return material
+    columns = ['index', 'startTime', 'endTime', 'text']
+    if 'sourceColumns' in material or not all(isinstance(r, dict) and set(r) == set(columns) for r in rows):
+        return material
+    return {**material, 'sourceColumns': columns, 'source': [[r[k] for k in columns] for r in rows]}
+
+
 def validate_story_map(result: dict, start: int, end: int) -> list:
     stories = result.get("stories")
     if not isinstance(stories, list):
@@ -220,7 +232,7 @@ def run(batch_id: str, *, execute=run_task) -> dict:
     if execute is run_task:
         budget = int((manifest.get("isolatedTopics") or {}).get("requestBytes", 24000))
         execute = lambda folder, task_id, prompt, material: run_task(
-            folder, task_id, prompt, material, max_input_bytes=budget)
+            folder, task_id, prompt, _budget_source(prompt, material, budget), max_input_bytes=budget)
     round_number = current_round(manifest)["number"]
     if round_number > 1:
         base_execute = execute

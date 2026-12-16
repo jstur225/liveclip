@@ -128,6 +128,49 @@ def prepare(batch_id):
         return state
 
 
+def segment_plans(ids, plans, indices):
+    chosen = [p for p in plans if p['index'] in indices]
+    if (not indices or any(type(i) is not int for i in indices)
+            or len(set(ids)) != len(ids) or [p['recordId'] for p in plans] != ids
+            or [p['index'] for p in chosen] != indices or len(chosen) >= len(ids)):
+        raise draft.ReviewDraftError('分段范围无效')
+    return chosen
+
+
+def segment_layout(batch_id, rows, plans, request):
+    from . import review_draft_sticker as st
+    directory = job_dir(batch_id)
+    task = read_json(directory / st.TASK)
+    state = load_state(read_manifest(batch_id))
+    if (state['phase'] != 'ready' or request['stateFingerprint'] != state['fingerprint']
+            or task['recordIds'] != state['passedRecordIds'] or task['batchId'] != batch_id):
+        raise draft.ReviewDraftError('分段请求过期')
+    subset = segment_plans(state['passedRecordIds'], plans, [x['index'] for x in request['items']])
+    if any(x.get('disabled') or x.get('blocked') for x in request['items']):
+        raise draft.ReviewDraftError('分段不支持关闭或阻塞项')
+    layout = st.apply_plans(batch_id, rows, plans, task, request, directory, dry_run=True, segment=subset)
+    return st.validate_layout(batch_id, task, subset, layout, directory, fingerprint(plans))
+
+
+def segment(batch_id, dry_run):
+    from .workflow import workflow_lock
+    with workflow_lock(batch_id, lock_name=LOCK, recover_stale=False):
+        manifest = read_manifest(batch_id)
+        run_id = manifest['orchestration']['runId']
+        _check_run(batch_id, run_id)
+        state = load_state(manifest)
+        path = state_path(manifest).with_name('segment-request.json')
+        request = read_json(path)
+        def guard():
+            _check_run(batch_id, run_id)
+            if read_json(path) != request or load_state(read_manifest(batch_id)) != state:
+                raise draft.ReviewDraftError('分段范围变化')
+        draft.run(batch_id, record_ids=state['passedRecordIds'], publish=not dry_run,
+                  publication_guard=guard, segment_request=request)
+        guard()
+        return state
+
+
 def render(batch_id):
     from .workflow import workflow_lock
     manifest = read_manifest(batch_id)
@@ -193,6 +236,10 @@ def next_action(batch_id, manifest):
                         "正式V2：按现有草稿规则逐条审核十帧与真实ASS，选择字幕上方安全贴片位置。")
         for rid in ids:
             action["prepareCommand"]["argv"].extend(["--record-id", rid])
+        cmd = [sys.executable, '-m', 'pipeline.formal_v2', 'segment', '--job', batch_id]
+        action['segmentRequest'] = str(state_path(manifest).with_name('segment-request.json'))
+        action['segmentDryRunCommand'] = {'argv': cmd + ['--dry-run']}
+        action['segmentApplyCommand'] = {'argv': cmd, 'background': True}
         return action
     return _command(batch_id, "rendering_review_drafts", "formal_v2_render_drafts",
                     [sys.executable, "-m", "pipeline.formal_v2", "render", "--job", batch_id],
@@ -202,10 +249,13 @@ def next_action(batch_id, manifest):
 def main():
     ensure_utf8_stdout()
     parser = argparse.ArgumentParser(description="正式V2测试版：人工审核前自动生成并上传草稿")
-    parser.add_argument("action", choices=["prepare", "render"])
+    parser.add_argument("action", choices=["prepare", "render", "segment"])
+    parser.add_argument("--dry-run", action="store_true")
     parser.add_argument("--job", required=True)
     args = parser.parse_args()
-    result = prepare(args.job) if args.action == "prepare" else render(args.job)
+    if args.dry_run and args.action != 'segment':
+        parser.error('--dry-run only for segment')
+    result = segment(args.job, args.dry_run) if args.action == 'segment' else (prepare(args.job) if args.action == 'prepare' else render(args.job))
     print(f"正式V2草稿阶段：{result['phase']}，通过{len(result.get('passedRecordIds', []))}条")
 
 

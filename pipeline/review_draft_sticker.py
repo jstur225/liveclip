@@ -176,7 +176,7 @@ def apply(batch_id, dry_run=False):
     return apply_plans(batch_id, rows, plans, task, read_json(directory / PROPOSALS), directory, dry_run=dry_run)
 
 
-def apply_plans(batch_id, rows, plans, task, payload, directory, *, dry_run=False):
+def apply_plans(batch_id, rows, plans, task, payload, directory, *, dry_run=False, segment=None):
     validate_current(batch_id, task, rows, plans)
     by_index = {x["index"]: x for x in task["items"]}
     raw_by_index = {x["index"]: x for x in payload["items"]}
@@ -188,7 +188,9 @@ def apply_plans(batch_id, rows, plans, task, payload, directory, *, dry_run=Fals
         if not candidate or any(raw.get(k) != candidate[k] for k in ("placementZone", "scalePercent")) or raw.get("subtitleBand") not in candidate["compatibleSubtitleBands"]:
             raise d.ReviewDraftError(f"D{index}请从任务选择匹配的准确candidateId")
         chosen[index] = candidate
-    decisions = t._validate_proposals(payload, plans, batch_id=batch_id,
+    if segment is not None and (not dry_run or not segment):
+        raise d.ReviewDraftError('分段仅允许独立预检，不写全批布局')
+    decisions = t._validate_proposals(payload, plans if segment is None else segment, batch_id=batch_id,
         plan_fp=fingerprint(plans), task_fingerprint=task["taskFingerprint"], task_items_by_index=by_index,
         subtitle_bands=DRAFT_SUBTITLE_BANDS, visual_policy=POLICY_VERSION,
         disable_authorization_dir=directory, disable_task_file=TASK, persist_disable_request=True)
@@ -226,13 +228,17 @@ def load(batch_id, rows, plans, *, directory=None):
         raise d.ReviewDraftError("草稿贴片布局已过期")
     if layout.get("layoutFingerprint") != fingerprint(layout["items"]):
         raise d.ReviewDraftError("草稿贴片布局被修改")
+    return validate_layout(batch_id, task, plans, layout, directory, fingerprint(plans))
+
+
+def validate_layout(batch_id, task, plans, layout, directory, full_fp):
     expected = {x["index"] for x in plans}
     if {x["index"] for x in layout["items"]} != expected or len(layout["items"]) != len(expected):
         raise d.ReviewDraftError("草稿贴片布局缺项")
     t._validate_proposals({"version": t.PROPOSAL_VERSION, "batchId": batch_id, "policyVersion": POLICY_VERSION,
-        "taskFingerprint": task["taskFingerprint"], "renderLayoutPlanFingerprint": fingerprint(plans),
+        "taskFingerprint": task["taskFingerprint"], "renderLayoutPlanFingerprint": full_fp,
         "items": [{**item, "disabled": item.get("placementMode") == "disabled"} for item in layout["items"]]},
-        plans, batch_id=batch_id, plan_fp=fingerprint(plans), task_fingerprint=task["taskFingerprint"],
+        plans, batch_id=batch_id, plan_fp=full_fp, task_fingerprint=task["taskFingerprint"],
         task_items_by_index={x["index"]: x for x in task["items"]}, subtitle_bands=DRAFT_SUBTITLE_BANDS,
         visual_policy=POLICY_VERSION, disable_authorization_dir=directory, disable_task_file=TASK)
     if any(x.get("scalePercent") not in t.STICKER_SCALE_PERCENTS for x in layout["items"] if x.get("placementMode") != "disabled"):

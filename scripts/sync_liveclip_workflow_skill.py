@@ -1,4 +1,4 @@
-"""Check or install the repository-owned Hermes LiveClip skill, one way only."""
+"""Check or install Hermes loaders for the single repository-owned LiveClip skill."""
 from __future__ import annotations
 
 import argparse
@@ -51,21 +51,50 @@ def digest(data):
     return hashlib.sha256(data).hexdigest()
 
 
+def installed_bytes(name, source):
+    """Install Markdown routes, never a second copy of maintained instructions."""
+    if source.suffix != ".md":
+        return source.read_bytes()
+    header = ""
+    if name == "SKILL.md":
+        lines = source.read_text(encoding="utf-8-sig").splitlines()
+        if not lines or lines[0] != "---":
+            raise ValueError("Canonical skill must have YAML frontmatter")
+        try:
+            end = lines.index("---", 1)
+        except ValueError:
+            raise ValueError("Canonical skill frontmatter is incomplete") from None
+        header = "\n".join(lines[:end + 1]) + "\n\n"
+    route = (
+        f"{header}# LiveClip 文档加载入口\n\n"
+        "本文件只负责发现与路由，不保存工作流正文。执行前必须用 read_file 或 terminal "
+        "完整读取下面的唯一维护文件，不能只凭本入口执行或在此另写一套规则：\n\n"
+        f"`{source.resolve()}`\n\n"
+        "后续操作、权限和人工审核要求以该文件及其引用的当前项目规范为准。"
+        "后续相对路径按所读取的维护文件说明解析；文件不可读时先检查路径和项目挂载，"
+        "不要使用旧副本代替。正文更新直接读取生效，无需重新复制提示词。\n"
+    )
+    return route.encode("utf-8")
+
+
 def inspect(destination, project=PROJECT):
     root = destination_root(destination)
     expected = sources(project)
     changes = []
     for name, source in expected.items():
         target = _target(root, name)
-        data = source.read_bytes()
+        data = installed_bytes(name, source)
         if not target.is_file() or target.read_bytes() != data:
             changes.append({"path": name, "status": "changed" if target.exists() else "missing",
-                            "sourceSha256": digest(data),
+                            "sourceSha256": digest(source.read_bytes()),
+                            "expectedSha256": digest(data),
                             "installedSha256": digest(target.read_bytes()) if target.is_file() else None})
     extras = sorted(path.relative_to(root).as_posix() for path in root.rglob("*")
                     if path.is_file() and "__pycache__" not in path.parts and path.suffix != ".pyc"
                     and path.relative_to(root).as_posix() not in expected) if root.exists() else []
-    return {"ok": not changes and not extras, "destination": str(root), "managedFiles": len(expected),
+    return {"ok": not changes and not extras, "mode": "canonical-loaders",
+            "canonicalSkill": str(expected["SKILL.md"]),
+            "destination": str(root), "managedFiles": len(expected),
             "changes": changes, "extraFiles": extras}
 
 
@@ -74,7 +103,8 @@ def apply(destination, project=PROJECT):
     expected = sources(project)
     before = inspect(root, project)
     # Read and check every destination before touching any file.
-    replacements = [(entry["path"], expected[entry["path"]].read_bytes()) for entry in before["changes"]]
+    replacements = [(entry["path"], installed_bytes(entry["path"], expected[entry["path"]]))
+                    for entry in before["changes"]]
     backup = None
     if replacements:
         stamp = datetime.now().strftime("%Y%m%d-%H%M%S") + "-" + uuid.uuid4().hex[:8]

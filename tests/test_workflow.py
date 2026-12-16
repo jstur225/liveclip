@@ -929,6 +929,44 @@ def test_codex_can_resolve_only_matching_incident_and_preserves_audit(isolated_j
     assert incident["resolvedState"] == "validating_subtitles"
 
 
+def test_hermes_resolution_cli_preserves_human_wait_and_actual_actor(
+        isolated_jobs, monkeypatch, capsys):
+    batch_id, directory = _job(isolated_jobs, "planned", "waiting_topic_review")
+    failure = workflow.create_incident(batch_id, "push", "readback failed")
+    source_before = (isolated_jobs.parent / "source.mp4").read_bytes()
+    monkeypatch.setattr(sys, "argv", [
+        "workflow", "resolve-incident", "--job", batch_id,
+        "--incident-id", failure["incidentId"], "--resolved-by", "Hermes",
+        "--resolution", "Fixed readback parsing; regression passed; repairs/r1/report.md",
+        "--json"])
+    workflow.main()
+    result = json.loads(capsys.readouterr().out)
+    current = job_state.read_manifest(batch_id)
+    incident_path = directory / "incidents" / failure["incidentId"]
+    incident = read_json(incident_path / "incident.json")
+    assert result["state"] == "waiting_topic_review"
+    assert current["stage"] == "planned"
+    assert current["orchestration"]["acceptedSignals"] == {}
+    assert current["orchestration"]["incidentId"] is None
+    assert incident["resolvedBy"] == "Hermes"
+    assert incident["message"] == "readback failed"
+    assert "regression passed" in incident["resolution"]
+    assert "Hermes" in (incident_path / "handoff.md").read_text(encoding="utf-8")
+    assert (isolated_jobs.parent / "source.mp4").read_bytes() == source_before
+
+
+@pytest.mark.parametrize("resolved_by,resolution", [("Hermes", "  "), ("unknown", "fixed")])
+def test_resolution_requires_actual_actor_and_nonempty_conclusion(
+        isolated_jobs, resolved_by, resolution):
+    batch_id, directory = _job(isolated_jobs, "transcribed", "correcting")
+    failure = workflow.create_incident(batch_id, "correct", "failure")
+    before = (directory / "manifest.json").read_bytes()
+    with pytest.raises(workflow.WorkflowError, match="修复者"):
+        workflow.resolve_incident(batch_id, failure["incidentId"], resolution,
+                                  resolved_by=resolved_by)
+    assert (directory / "manifest.json").read_bytes() == before
+
+
 def test_codex_resolution_recovers_original_state_through_nested_incidents(
         isolated_jobs):
     batch_id, directory = _job(

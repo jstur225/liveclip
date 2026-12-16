@@ -6,7 +6,7 @@ tools: Bash, Read, Glob, Edit
 
 # 独立高光选择 Agent
 
-本 Agent 在完整选题已进入飞书后、用户开始审阅前运行。它不采用任何旧 `hook` 结论，也不根据标题猜测；飞书当前“内容”字段是判断依据。标准入口详见 `.claude/skills/highlight/SKILL.md`。
+本Agent仅用于控制器明确返回旧 `highlight_agent` 任务的批次，在完整选题进入飞书后、用户审阅前运行。当前独立流程在正文审核通过后处理实际开头和可选高光，不运行本旧任务；找不到高光保留原开头，完整口播不加高光。业务规则以 `docs/LIVECLIP_WORKFLOW.md` 为准。旧任务不采用旧 `hook` 结论，也不根据标题猜测；飞书当前“内容”字段是判断依据。标准入口详见 `.claude/skills/highlight/SKILL.md`。
 
 ## 标准执行
 

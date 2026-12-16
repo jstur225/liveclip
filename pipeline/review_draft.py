@@ -88,7 +88,7 @@ def view(rec):
 
 def review_passes(batch_id, review_dir=None):
     if review_dir:
-        from .topic_review import _body_verdict
+        from .topic_review import _body_verdict, _minimum_strong_dimensions
         directory = Path(review_dir)
         inputs = read_json(directory / "blind-input.json")
         report = read_json(directory / "final-review.json")
@@ -100,7 +100,8 @@ def review_passes(batch_id, review_dir=None):
             if item["batchId"] != batch_id:
                 continue
             body = by_id[item["candidateId"]]["body"]
-            verdict = _body_verdict(item, body, five_dimensions=True)
+            verdict = _body_verdict(item, body, five_dimensions=True,
+                                    min_strong=_minimum_strong_dimensions(report["reviewRulesVersion"]))
             if verdict != item["decision"]:
                 raise ReviewDraftError("终审门槛与结论不一致")
             if verdict == "pass":
@@ -452,7 +453,7 @@ def serial_draft_lock(batch_id):
 
 
 def _run(batch_id, *, review_dir=None, record_ids=None, layout_file=None, publish=False, replace_previous=False,
-         publication_guard=None):
+         publication_guard=None, segment_request=None):
     rows, review_fp = inventory(batch_id, review_dir, record_ids)
     base, table, _ = f._target(batch_id)
     schema = list(f._selection_fields(base, table))
@@ -465,7 +466,18 @@ def _run(batch_id, *, review_dir=None, record_ids=None, layout_file=None, publis
     layouts = read_json(Path(layout_file)) if layout_file else {}
     plans = compile_cleaned_plans(batch_id, rows, source, manifest, layouts)
     from .review_draft_sticker import load as load_stickers
-    stickers = load_stickers(batch_id, rows, plans)
+    report_path = job_dir(batch_id) / REPORT
+    if segment_request is None:
+        stickers = load_stickers(batch_id, rows, plans)
+    else:
+        from .formal_v2 import segment_layout, state_path
+        if not publication_guard or replace_previous or layout_file or review_dir:
+            raise ReviewDraftError('分段仅限正式V2控制器')
+        publication_guard()
+        stickers = segment_layout(batch_id, rows, plans, segment_request)
+        report_path = state_path(manifest).with_name('segment-' + fingerprint(segment_request) + '.json')
+        rows = [r for r in rows if r['index'] in stickers]
+        plans = [p for p in plans if p['index'] in stickers]
     for plan in plans:
         sticker = stickers[plan["index"]]
         if sticker.get("placementMode") == "disabled":
@@ -478,6 +490,23 @@ def _run(batch_id, *, review_dir=None, record_ids=None, layout_file=None, publis
         plan["reviewDraft"]["stickerRequired"] = sticker.get("placementMode") != "disabled"
         plan["subtitles"]["marginV"] = sticker["subtitleMarginV"]
         plan["subtitles"]["positionBand"] = sticker["subtitleBand"]
+    if segment_request is not None:
+        for plan in plans:
+            proof = segment_request['proofs'][plan['recordId']]
+            idx = plan['index']
+            if proof['plan'] != fingerprint(plan) or len(proof['images']) != 10:
+                raise ReviewDraftError('预检计划或十帧不匹配')
+            for name, prefix in [('frame', 'frame'), ('ass', 'ass')]:
+                file = job_dir(batch_id) / 'isolated-tasks' / proof[name]
+                rec = read_json(file)
+                if (file.parent != job_dir(batch_id) / 'isolated-tasks' or not file.name.startswith(f'{prefix}-d{idx}-')
+                        or rec['executionPolicy'] != 'fresh-hermes-no-tools-v1'
+                        or fingerprint(rec) != proof[name+'Digest'] or not rec['sessionId']
+                        or (name == 'ass' and rec['result'].get('passed') is not True)
+                        or (name == 'frame' and rec['result'].get('faceClearance') != 'clear')):
+                    raise ReviewDraftError('分段视觉收据不符')
+        if not publish:
+            return
     replacements = {}
     if replace_previous:
         key = fingerprint({"rows": rows, "plans": plans, "identity": identity, "policy": POLICY})
@@ -524,6 +553,10 @@ def _run(batch_id, *, review_dir=None, record_ids=None, layout_file=None, publis
                 publication_guard()
             if identity != source_identity(batch_id):
                 raise ReviewDraftError("渲染后源文件变化")
+            if segment_request is not None:
+                actual = read_json(output / 'edit-plans.json')[0]
+                if hashlib.sha256(Path(actual['subtitleFile']).read_bytes()).hexdigest() != segment_request['proofs'][row['recordId']]['assSHA']:
+                    raise ReviewDraftError('实际ASS不匹配，停止上传')
             token = upload_media(video, base, work / "upload-state.json")
             if publication_guard:
                 publication_guard()
@@ -531,10 +564,10 @@ def _run(batch_id, *, review_dir=None, record_ids=None, layout_file=None, publis
             entry["fileToken"] = token
             entry["replacedFileTokens"] = replacements.get(row["recordId"], [])
         report["outputs"].append(entry)
-        write_json(job_dir(batch_id) / REPORT, report)
+        write_json(report_path, report)
         print(f"[审核草稿] D{row['index']} 720p完成" + ("，附件回读通过" if publish else ""), flush=True)
-    report["complete"] = bool(publish)
-    write_json(job_dir(batch_id) / REPORT, report)
+    report["complete"] = bool(publish) and segment_request is None
+    write_json(report_path, report)
     return report
 
 

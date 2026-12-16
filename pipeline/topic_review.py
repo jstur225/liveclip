@@ -23,7 +23,7 @@ from .post_review_dedup import finalize as finalize_overlaps, validate_audit as 
 from .topic_rounds import current_round, require_current_round
 
 REPORT_JSON = "topic-review-report.json"
-REVIEW_RULES_VERSION = 3
+REVIEW_RULES_VERSION = 4
 # Reports created before excerpt-aware review keep their recorded rule identity.
 LEGACY_RULES_FINGERPRINTS = {
     "standard": "34d359ac817dc5052365124b0aa76909d156c3973a464e52dec07dc2a5854477",
@@ -37,11 +37,16 @@ VERSION_TWO_RULES_FINGERPRINTS = {
     "bodyFirst": "c92ab8b5c9b12812e951ff39731b7778f544910c73dfe1660c8b5991f6a40bbe",
     "fiveDimension": "720a2c5445cb36ef38f3ac8b00e3910031705e563b163d0a20735902655e65e8",
 }
+VERSION_THREE_RULES_FINGERPRINTS = {
+    **VERSION_TWO_RULES_FINGERPRINTS,
+    "fiveDimension": "5e5564ac0eda14dce196b58ee64c2f97a6844daef206543f90176c252e102648",
+}
 INTERACTIONS = ("comments", "saves", "shares", "follows")
 CORE_DIMENSIONS = ("audience", "opening", "sustained", "payoff", "accountFit")
 DIMENSIONS = ("audience", "opening", "sustained", "payoff", *INTERACTIONS, "accountFit", "commercialValue")
 LEVELS = {"strong", "medium", "weak", "unknown"}
 PASS_LEVELS = {"strong", "medium"}
+MIN_STRONG_DIMENSIONS = 2
 OPENING_INSTRUCTIONS = """你只审核观众最初会听到的真实开头，不能看到后文，也不能猜后文能兑现什么。
 场景是已拍摄的直播切片，只能使用原开头或片内<=5秒原话高光，不允许改稿或补录。
 相关目标观众在第一两句话中感到有关、好奇、有反差、情绪或用途之一，即可有继续理由；
@@ -116,7 +121,7 @@ FIVE_DIMENSION_INSTRUCTIONS = """你是直播/课程短视频切片的独立正�
 目标观众默认是未关注作者、未决定买课、但与此话题有关的短视频用户。不要默认他们已信任讲者、想听完整课程介绍、愿意等到付费后获得价值。也不要要求内容吸引所有陌生人或面向大众。
 
 【锁定的放行条件，不得改动】
-complete=true、faithful=true，且 audience、opening、sustained、payoff、accountFit 五项全部达到 medium 或 strong，decision 才是 pass；其他情况 decision=reject。unknown 不能放行。五项不相互补偿，不打总分。weak 是正常且必要的判断，须指出具体不足；不能因为找得到一句相关原文就抬为 medium。
+complete=true、faithful=true，且 audience、opening、sustained、payoff、accountFit 五项全部达到 medium 或 strong，其中至少2项为 strong，decision 才是 pass；其他情况 decision=reject。五项全为 medium 或只有1项 strong 均淘汰。两项 strong 可以来自五项中的任意两项，但不能抵消其他项的 weak 或 unknown。unknown 不能放行。五项不相互补偿，不打总分。weak 是正常且必要的判断，须指出具体不足；不能因为找得到一句相关原文就抬为 medium，也不能为凑够两项 strong 而抬高评级。
 
 【完整与忠实】
 按当前片段已经承担的具体意思或分点判断完整性。现场/课程切片可以先介绍四步只讲其中一步，也可以保留课程预告、购买引导和后续学习承接。不因整套方法没讲完、没有教程、没有宏大结论、尾部开始新话题而机械判不完整。
@@ -145,7 +150,7 @@ accountFit 账号匹配：依据给定账号定位，说明正文的具体主题
 2. 已交付价值：正文已经交付了什么，观众能具体带走什么？若没有，直说实际只说了什么以及缺口。
 3. 正文推进：从什么推进到什么，新增内容如何维持观看？若只有罗列或重复，直说。
 4. 最强淘汰理由及反证：最有力的反对理由是什么，正文的哪项实质内容能反驳，还是不能反驳？不能用“有相关内容/有细节/有顺序”空泛回应。
-同时明确 complete/faithful 的根据、未达标维度与判定。维度 reason 要解释该维度的证据为何足够或不足；同一原话可以支撑多个维度，但须分别解释，不能用同一句空泛理由替代独立判断。不得从别条素材、未来课程或未提供画面借证。
+同时明确 complete/faithful 的根据、strong 项数、未达标维度与判定；strong 不足2项时必须明确指出。维度 reason 要解释该维度的证据为何足够或不足；同一原话可以支撑多个维度，但须分别解释，不能用同一句空泛理由替代独立判断。不得从别条素材、未来课程或未提供画面借证。
 
 【开头后置流程】
 只在正文通过后，由另一独立会话处理实际原五秒。原五秒弱，可在正文内找不超过五秒的连续原话高光，前置后接回锁定正文；找不到就保留原开头，正文仍进入待选。不得反过来用原五秒弱、找不到高光淘汰已通过正文，也不得为修开头缩切正文。本次只给正文五维结论，不写标题、不选高光。
@@ -159,9 +164,9 @@ accountFit 账号匹配：依据给定账号定位，说明正文的具体主题
   "reason": "受众与情境：……；已交付价值：……；正文推进：……；最强淘汰理由及反证：……；完整与忠实：……；判定：……",
   "evidence": [{"index": 123, "quote": "正文连续原话"}],
   "dimensions": {
-    "audience": {"level": "medium", "reason": "本维度具体根据与证据到结论的联系", "evidence": [{"index": 123, "quote": "正文连续原话"}]},
+    "audience": {"level": "strong", "reason": "本维度具体根据与证据到结论的联系", "evidence": [{"index": 123, "quote": "正文连续原话"}]},
     "opening": {"level": "medium", "reason": "正文入口潜力的具体根据", "evidence": [{"index": 123, "quote": "正文连续原话"}]},
-    "sustained": {"level": "medium", "reason": "具体新增与推进为何足够", "evidence": [{"index": 123, "quote": "正文连续原话"}]},
+    "sustained": {"level": "strong", "reason": "具体新增与推进为何足够", "evidence": [{"index": 123, "quote": "正文连续原话"}]},
     "payoff": {"level": "medium", "reason": "实际收获及直接支持关系", "evidence": [{"index": 123, "quote": "正文连续原话"}]},
     "accountFit": {"level": "medium", "reason": "正文证据与给定账号定位的对应", "evidence": [{"index": 123, "quote": "正文连续原话"}]}
   },
@@ -174,7 +179,8 @@ FIVE_DIMENSION_RULES_FP = fingerprint({"baseRules": BODY_FIRST_RULES_FP,
 
 
 def _rules_fingerprint(policy: dict, *, version: int = REVIEW_RULES_VERSION) -> str:
-    versions = {1: LEGACY_RULES_FINGERPRINTS, 2: VERSION_TWO_RULES_FINGERPRINTS, REVIEW_RULES_VERSION: {
+    versions = {1: LEGACY_RULES_FINGERPRINTS, 2: VERSION_TWO_RULES_FINGERPRINTS,
+                3: VERSION_THREE_RULES_FINGERPRINTS, REVIEW_RULES_VERSION: {
         "standard": RULES_FP, "bodyPayoff": BODY_PAYOFF_RULES_FP,
         "bodyFirst": BODY_FIRST_RULES_FP, "fiveDimension": FIVE_DIMENSION_RULES_FP}}
     if type(version) is not int or version not in versions:
@@ -199,7 +205,14 @@ def _evidence(items, rows: dict, *, required=True):
             raise IsolatedAgentError("审核证据不是提供的原文连续引语")
 
 
-def _body_verdict(result: dict, body: list, *, five_dimensions: bool) -> str:
+def _minimum_strong_dimensions(version: int) -> int:
+    if type(version) is not int or version not in (1, 2, 3, REVIEW_RULES_VERSION):
+        raise IsolatedAgentError("不支持的选题审核规则版本")
+    return MIN_STRONG_DIMENSIONS if version >= 4 else 0
+
+
+def _body_verdict(result: dict, body: list, *, five_dimensions: bool,
+                  min_strong: int = MIN_STRONG_DIMENSIONS) -> str:
     fields = ("complete", "faithful") if five_dimensions else ("complete", "faithful", "hasPayoff")
     if any(type(result.get(key)) is not bool for key in fields):
         raise IsolatedAgentError("正文审核缺少必填的布尔结论")
@@ -214,6 +227,7 @@ def _body_verdict(result: dict, body: list, *, five_dimensions: bool) -> str:
             raise IsolatedAgentError("正文审核缺少五项评级")
         _validate_dimensions(dimensions, CORE_DIMENSIONS, rows)
         passed = passed and all(dimensions[key]["level"] in PASS_LEVELS for key in CORE_DIMENSIONS)
+        passed = passed and sum(dimensions[key]["level"] == "strong" for key in CORE_DIMENSIONS) >= min_strong
     return "pass" if passed else "reject"
 
 
@@ -413,7 +427,8 @@ def load_report(batch_id: str) -> dict:
                     "startUtteranceIndex", "endUtteranceIndex", "account")):
                 raise IsolatedAgentError("正文优先审核不得改变正文范围或账号")
             body_review = item.get("bodyReview") or {}
-            verdict = _body_verdict(body_review, material["body"], five_dimensions=five_dimensions)
+            verdict = _body_verdict(body_review, material["body"], five_dimensions=five_dimensions,
+                                    min_strong=_minimum_strong_dimensions(report.get("reviewRulesVersion", 1)))
             if result != _body_presentation(body_review, item["openingAssessment"],
                                             five_dimensions=five_dimensions):
                 raise IsolatedAgentError("展示结论与正文审核不一致")

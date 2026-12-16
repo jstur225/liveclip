@@ -489,6 +489,51 @@ def test_final_description_does_not_rewrite_already_final_title_again():
     assert "另一写法" not in plan["videoDescription"]
 
 
+@pytest.mark.parametrize("policy, hook_mode", [
+    ({}, "optional"),
+    ({"bodyFirstReview": False, "fiveDimensionReview": True}, "optional"),
+    ({"bodyFirstReview": True, "fiveDimensionReview": True}, "deferred"),
+    ({"bodyFirstReview": True, "fiveDimensionReview": True, "wholeSource": True}, "whole"),
+])
+def test_topic_task_instructions_follow_batch_contract(tmp_path, monkeypatch, policy, hook_mode):
+    # Both the human-readable task and its JSON policy are consumed by producers.
+    # A short whole-source video must not inherit ordinary slicing instructions.
+    directory = tmp_path / "b1"
+    directory.mkdir()
+    (directory / "semantic-source.json").write_text(
+        json.dumps({"result": {"utterances": utterances(count=2)}}, ensure_ascii=False),
+        encoding="utf-8")
+    state = {"batchId": "b1", "stage": "corrected", "isolatedTopics": policy}
+    monkeypatch.setattr(topic_module, "job_dir", lambda *_: directory)
+    monkeypatch.setattr(topic_module, "read_manifest", lambda *_: state)
+    monkeypatch.setattr(topic_module, "update_manifest", lambda *_, **kwargs: None)
+
+    task = topic_module.prepare_task("b1")
+    saved = json.loads((directory / topic_module.TASK_JSON).read_text(encoding="utf-8"))
+    instructions = (directory / topic_module.TASK_MD).read_text(encoding="utf-8")
+    assert saved == task
+    hook_policy = "".join(task["policy"]["hook"])
+    if hook_mode == "whole":
+        assert "minSeconds" not in task["policy"]["duration"]
+        assert task["policy"]["candidateCount"] == "每条素材恰好一个选题"
+        assert "不拆分、不删句、不改写" in instructions
+        assert "不套普通切片" in "".join(task["policy"]["semanticCompleteness"])
+        assert "正文时长硬门槛" not in instructions
+        assert "60秒是下限" not in json.dumps(saved, ensure_ascii=False)
+        assert "hook 必须为 null，不加高光" in hook_policy
+    else:
+        assert task["policy"]["duration"]["minSeconds"] == 60
+        assert task["policy"]["duration"]["maxSeconds"] == 360
+        assert "正文时长硬门槛：60~360 秒" in instructions
+        if hook_mode == "deferred":
+            assert "正文独立审核通过后" in hook_policy
+            assert "hook 必须为 null" in instructions
+            assert "高光可为空；如选择" not in instructions
+        else:
+            assert "可选" in hook_policy
+            assert "高光可为空；如选择" in instructions
+
+
 @pytest.mark.parametrize("legacy_target", [None, 30])
 def test_two_agent_file_flow_only_builds_feishu_rows_after_title(tmp_path, monkeypatch, legacy_target):
     directory = tmp_path / "b1"

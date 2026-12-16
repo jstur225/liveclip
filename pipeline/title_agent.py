@@ -2,8 +2,8 @@
 # -*- coding: utf-8 -*-
 """本地标题 Agent：为每条语义候选生成唯一正式标题。
 
-标题 Agent 在选题候选完成后运行。它读取每条最终片段和 75 公式库，在同一次
-调用内比较主标题/短标题组合，只提交一组最终文案。完成后才生成 semantic-plan、
+标题 Agent 在选题候选及契约要求的正文审核完成后运行。它读取每条最终片段和完整DBS
+标题方法，75公式仅辅助表达；同一次调用比较主标题/短标题组合，只提交一组最终文案。完成后才生成 semantic-plan、
 feishu-rows 和完整审阅稿，并把 stage 推进到 planned。
 """
 from __future__ import annotations
@@ -433,7 +433,7 @@ def prepare_task(batch_id: str) -> dict:
         f"# 本地标题任务：{batch_id}", "",
         f"- 选题：{len(candidates)} 条", "- 每条只提交一个最终标题，不输出备选。",
         "- 同时提交一个根据标题提炼的短标题，短标题≤8字。",
-        "- 标题与短标题均禁止Emoji；标题必须匹配75公式之一并提供原文证据。", "",
+        "- 标题与短标题均禁止Emoji；先完成DBS受众/方向/原句比较，再标注75公式编号并提供原文证据，不为套公式凑张力。", "",
         "## 主标题与视频号短标题联合写作要求", "", title_writing_instructions(), "",
         "- 禁止重新生成以下识别词；必须使用箭头右侧批准写法：",
         *(f"  - `{item['recognizedTerm']}` → `{item['correctedTerm']}`"

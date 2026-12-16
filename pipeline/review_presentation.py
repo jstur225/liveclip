@@ -82,7 +82,12 @@ def brief_rejection_reason(item: dict) -> str:
         if len(parts) >= 2:
             break
     if not parts:
-        parts.append("关键指代或必要上下文无法确认")
+        if body_dimensions:
+            strong_count = sum(body_dimensions[key]["level"] == "strong"
+                               for key in ("audience", "opening", "sustained", "payoff", "accountFit"))
+            parts.append(f"五项仅有{strong_count}项为强，未达到至少2项强的门槛")
+        else:
+            parts.append("关键指代或必要上下文无法确认")
     return "；".join(parts)
 
 

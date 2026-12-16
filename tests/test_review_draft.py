@@ -16,6 +16,34 @@ def record(index=1, verdict="通过", status="待选"):
         "适用账号": "商学院商业号", "高光片段": NO_HIGHLIGHT_MARKER, "AI审核结论": verdict, "状态": status}}
 
 
+@pytest.mark.parametrize("version, strong_count, decision", [
+    (3, 0, "pass"), (4, 0, "reject"), (4, 1, "reject"), (4, 2, "pass"), (4, 5, "pass"),
+])
+def test_independent_draft_review_uses_versioned_strong_threshold(tmp_path, version, strong_count, decision):
+    from pipeline.topic_review import CORE_DIMENSIONS
+
+    body = [{"index": 0, "text": "先问清楚客户需求"}]
+    evidence = [{"index": 0, "quote": "客户需求"}]
+    item = {"batchId": "batch", "candidateId": "candidate", "topicIndex": 1,
+            "complete": True, "faithful": True, "takeaway": "明确客户需求", "reason": "根据正文判断",
+            "evidence": evidence, "decision": decision,
+            "dimensions": {key: {"level": "strong" if index < strong_count else "medium",
+                                 "reason": "正文支持此项", "evidence": evidence}
+                           for index, key in enumerate(CORE_DIMENSIONS)}}
+    metadata = {"reviewRulesVersion": version, "rulesSha256": "frozen-rules"}
+    write_json(tmp_path / "blind-input.json", {**metadata, "candidates": [
+        {"candidateId": "candidate", "body": body}]})
+    report = {**metadata, "items": [item]}
+    write_json(tmp_path / "final-review.json", report)
+    selected, _ = d.review_passes("batch", tmp_path)
+    assert selected == ({1: body} if decision == "pass" else {})
+    if decision == "reject":
+        item["decision"] = "pass"
+        write_json(tmp_path / "final-review.json", report)
+        with pytest.raises(d.ReviewDraftError, match="终审门槛与结论不一致"):
+            d.review_passes("batch", tmp_path)
+
+
 def test_ai_draft_compile_does_not_create_human_approval():
     source = [{"start_time": 0, "end_time": 2000, "text": "客户需要什么？"},
               {"start_time": 3000, "end_time": 6000, "text": "先问清楚再介绍。"}]
