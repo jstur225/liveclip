@@ -58,7 +58,8 @@ keywords（2～6个确实出现在正文的原词）、openingReason、closingRe
 def enabled(manifest: dict) -> bool:
     policy = manifest.get("isolatedTopics") or {}
     if policy.get("enabled") is True:
-        if policy.get("version") != 1 or policy.get("backend", POLICY["backend"]) != POLICY["backend"]:
+        from . import codex_isolated
+        if policy.get("version") != 1 or policy.get("backend", POLICY["backend"]) not in (POLICY["backend"], codex_isolated.POLICY):
             raise IsolatedAgentError("不支持的独立选题契约，禁止回退旧会话执行")
         if "humanTopicReview" in policy and type(policy["humanTopicReview"]) is not bool:
             raise IsolatedAgentError("人工二审策略必须为布尔值")
@@ -315,16 +316,30 @@ def run(batch_id: str, *, execute=run_task) -> dict:
         raw = [item for _, item in remaining]
         if violations:
             # Keep the original receipt and use corrected output only for invalid positions.
-            fixed = execute(directory, f"topics-{number:04d}-schema2-v2", generation_prompt +
+            fix_prompt = generation_prompt + (
                 "\n按原顺序保留所有候选，只修正列出的违规项。时间单位是毫秒，hook实际时长必须<=5000，否则改null。"
-                "保留每条候选的正文起止U编号。",
-                {"batchId": batch_id, "accounts": profile["accounts"],
+                "保留每条候选的正文起止U编号。")
+            fix_material = {"batchId": batch_id, "accounts": profile["accounts"],
                  "source": source_rows(utterances, start, end), **story_material,
                  "previousResult": {**result, "proposals": raw},
                  "validationErrors": [{"position": index + 1, "error": error}
-                                      for index, error in violations.items()]})
-            sessions.append(fixed["sessionId"])
-            corrected = fixed["result"].get("proposals")
+                                      for index, error in violations.items()]}
+            from .isolated_agent import input_bytes
+            if input_bytes(fix_prompt, fix_material) > int(manifest["isolatedTopics"].get("requestBytes", 24000)):
+                corrected = list(raw)
+                for index, error in violations.items():
+                    single = execute(directory, f"topics-{number:04d}-schema2-v2-item-{index+1}",
+                        fix_prompt + "本次只提供一条违规候选，只返回这一条。", {
+                        **fix_material, "previousResult": {"proposals": [raw[index]]},
+                        "validationErrors": [{"position": 1, "error": error}]})
+                    sessions.append(single["sessionId"])
+                    items = single["result"].get("proposals")
+                    if isinstance(items, list) and len(items) == 1:
+                        corrected[index] = items[0]
+            else:
+                fixed = execute(directory, f"topics-{number:04d}-schema2-v2", fix_prompt, fix_material)
+                sessions.append(fixed["sessionId"])
+                corrected = fixed["result"].get("proposals")
             if not isinstance(corrected, list) or len(corrected) != len(raw):
                 # A dropped item makes positional mapping unsafe. Revisit only
                 # the original violations through the point repair path.

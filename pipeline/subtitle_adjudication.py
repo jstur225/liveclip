@@ -5,6 +5,7 @@ import argparse
 import copy
 from concurrent.futures import ThreadPoolExecutor
 from difflib import SequenceMatcher
+from itertools import chain
 from pathlib import Path
 import re
 from tempfile import TemporaryDirectory
@@ -392,11 +393,11 @@ def adjudicate(directory: Path, label: str, current: list, first: list, secondar
     targets = set(snapshot.known.values())
     changes, retained, issues, retried, conflicts = [], [], [], [], []
     covered = set()
-    def prepare(window):
+    def prepare(window, subset=None):
         low, high = window["coreStartMs"], window["coreEndMs"]
-        rows = [row for row in current if low <= row["startMs"] < high]
+        rows = subset if subset is not None else [row for row in current if low <= row["startMs"] < high]
         if not rows:
-            return None
+            return []
         ids = {row["u"] for row in rows}
         a, b = window["startMs"], max(row["endMs"] for row in rows) + 2000
         primary_slice = [row for row in primary if _intersects(row, a, b)]
@@ -415,14 +416,17 @@ def adjudicate(directory: Path, label: str, current: list, first: list, secondar
         review = [item for item in candidates if "lexiconConflict" not in item]
         if review:
             material["evidenceCandidates"] = review
+        if len(rows) > 1 and input_bytes(RULES, material) > MAX_INPUT_BYTES:
+            # Keep every sentence and the same secondary recording. Rebuild
+            # the matching prior decisions and evidence for each half.
+            middle = len(rows) // 2
+            return prepare(window, rows[:middle]) + prepare(window, rows[middle:])
         decisions = _request(directory, label, material, execute)
         decisions = _review_unresolved(directory, label, material, decisions, snapshot, targets, execute)
-        return window, material, decisions, candidates
+        return [(window, material, decisions, candidates)]
 
     with TemporaryDirectory(prefix="liveclip-targeted-") as tmp, ThreadPoolExecutor(max_workers=workers) as pool:
-        for prepared in pool.map(prepare, secondary["windows"]):
-            if prepared is None:
-                continue
+        for prepared in chain.from_iterable(pool.map(prepare, secondary["windows"])):
             window, material, decisions, candidates = prepared
             conflicts.extend(item for item in candidates if "lexiconConflict" in item)
             rows = material["current"]

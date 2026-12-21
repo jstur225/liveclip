@@ -71,7 +71,11 @@ def _validated_receipt(scope, request, *, expected=None, orchestrator_pid=None):
     receipt = read_json(path)
     request_fp = isolated.fingerprint({"instructions": INSTRUCTIONS, "material": request["material"]})
     session = receipt.get("sessionId")
-    if (receipt.get("executionPolicy") != "fresh-hermes-no-tools-v1"
+    from . import codex_isolated
+    policy = receipt.get("executionPolicy")
+    if policy == codex_isolated.POLICY:
+        codex_isolated.check(receipt, path.parent)
+    if (policy not in {"fresh-hermes-no-tools-v1", codex_isolated.POLICY}
             or receipt.get("inputFingerprint") != request_fp
             or not isinstance(session, str) or not session.startswith("liveclip-")
             or type(receipt.get("pid")) is not int or receipt["pid"] <= 0
@@ -146,12 +150,20 @@ def run(batch_id):
                 if isolated.input_bytes(INSTRUCTIONS, request["material"]) > isolated.MAX_INPUT_BYTES:
                     raise isolated.IsolatedAgentError(
                         f"{request['recordId']}完整稿件超过独立子Agent输入预算；停止且不截断上下文")
-            receipts, proofs = [], []
-            for request in requests:
+            def judge(request):
                 isolated.run_task(scope, request["taskId"], INSTRUCTIONS, request["material"])
-                receipt, proof = _validated_receipt(scope, request)
-                receipts.append(receipt)
-                proofs.append(proof)
+                return _validated_receipt(scope, request)
+
+            from . import codex_isolated
+            if os.environ.get("LIVECLIP_CODEX_JOB") == batch_id and codex_isolated.active(directory):
+                from concurrent.futures import ThreadPoolExecutor
+                # Preserve input order and revalidate every receipt before assembly.
+                with ThreadPoolExecutor(max_workers=4) as pool:
+                    results = list(pool.map(judge, requests))
+            else:
+                results = list(map(judge, requests))
+            receipts = [receipt for receipt, _ in results]
+            proofs = [proof for _, proof in results]
             if len({x["sessionId"] for x in proofs}) != len(proofs):
                 raise isolated.IsolatedAgentError("草稿删句复用了子Agent会话，拒绝应用")
             try:

@@ -24,6 +24,27 @@ def receipt(material, decisions):
     return {"result": {"reviewed": [item["u"] for item in material["current"]], "decisions": decisions}}
 
 
+def test_oversize_window_splits_current_and_prior_without_losing_sentences(tmp_path):
+    rows = [{"text": "咨询", "start_time": i*1000, "end_time": i*1000+900} for i in range(4)]
+    current = adjudication._source_rows(rows)
+    segments = [{"text": "咨询", "startMs": x["startMs"], "endMs": x["endMs"]} for x in current]
+    windows = [{"startMs": 0, "endMs": 5000, "coreStartMs": 0, "coreEndMs": 5000,
+                "recognition": {"segments": segments}}]
+    prior_targeted = [{"u": i, "recognition": {"segments": [{"text": "证" * 1800}]}} for i in range(4)]
+    calls = []
+
+    def execute(directory, task_id, instructions, material):
+        assert adjudication.input_bytes(instructions, material) <= adjudication.MAX_INPUT_BYTES
+        assert material["secondary"] == segments
+        assert len(material["prior_targeted"]) == len(material["current"])
+        calls.append([x["u"] for x in material["current"]])
+        return receipt(material, [])
+
+    adjudication.adjudicate(tmp_path, "topic", current, rows, {"windows": windows}, rows, {},
+                            prior_targeted=prior_targeted, execute=execute)
+    assert len(calls) > 1 and [u for part in calls for u in part] == list(range(4))
+
+
 def test_punctuation_evidence_uses_contiguous_context_and_the_aligned_audio():
     line = {"u": 10, "startMs": 1000, "endMs": 2000, "text": "只内，找，不外招。"}
     material = {"prior": [], "context": [

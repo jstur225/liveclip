@@ -46,6 +46,9 @@ def _execute_task(directory: Path, task_id: str, instructions: str, material: di
         raise IsolatedAgentError(f"{task_id} 输入超过 {max_input_bytes} UTF-8 字节预算；必须拆分，禁止截断")
     request = {"instructions": instructions, "material": material}
     input_fp = fingerprint(request)
+    from . import codex_isolated
+    if codex_isolated.active(directory):
+        return codex_isolated.execute(directory, task_id, request, input_fp)
     path = directory / "isolated-tasks" / f"{task_id}.json"
     if path.exists():
         cached = read_json(path)
