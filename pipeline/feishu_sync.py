@@ -1173,10 +1173,12 @@ def write_rendered_paths(batch_id: str, items: list[dict], *, record_key=None,
         row = by_index.get(index)
         if not row or str(row.get("recordId")) != str(item.get("recordId")):
             raise FeishuError(f"D{index} 无法与飞书唯一对应")
-        updates.append({"record_id": row["recordId"],
-                        "fields": {COL_RENDERED_PATH: path}})
+        if row.get("renderedPath") != path:
+            updates.append({"record_id": row["recordId"],
+                            "fields": {COL_RENDERED_PATH: path}})
         expected[row["recordId"]] = path
-    _batch_update_for_job(updates, batch_id)
+    if updates:
+        _batch_update_for_job(updates, batch_id)
     verified_rows = fetch_remote_rows(batch_id, **kwargs)
     if expected_fingerprint is not None:
         if readback_fingerprint(_targets(verified_rows, wanted_records)) != expected_fingerprint:

@@ -75,7 +75,8 @@ def test_jpg_cover_upload_uses_jpeg_multipart_metadata(tmp_path, monkeypatch):
     monkeypatch.setattr(feishu, "FEISHU_BASE_TOKEN", "base-token")
     monkeypatch.setattr(feishu, "_tenant_token", lambda: "tenant-token")
 
-    def open_request(request):
+    def open_request(request, *, timeout):
+        assert timeout == feishu.WRITE_TIMEOUT_SECONDS
         captured["body"] = request.data
         return {"data": {"file_token": "file-token"}}
 
@@ -165,19 +166,24 @@ def test_data_not_ready_get_uses_bounded_backoff(monkeypatch):
     ]
     sleeps = []
     monkeypatch.setattr(feishu, "_tenant_token", lambda: "tenant-token")
-    monkeypatch.setattr(feishu, "_open", lambda _request: responses.pop(0))
+    def read_request(_request, *, timeout):
+        assert timeout == feishu.READ_TIMEOUT_SECONDS
+        return responses.pop(0)
+
+    monkeypatch.setattr(feishu, "_open", read_request)
     monkeypatch.setattr(feishu.time, "sleep", sleeps.append)
 
     assert feishu._api("GET", "/bitable/v1/apps/a/tables/t/records") == {
         "items": []}
-    assert sleeps == [5.0, 15.0]
+    assert sleeps == [2.0, 5.0]
 
 
 def test_data_not_ready_write_is_not_replayed(monkeypatch):
     calls = []
     monkeypatch.setattr(feishu, "_tenant_token", lambda: "tenant-token")
 
-    def not_ready(request):
+    def not_ready(request, *, timeout):
+        assert timeout == feishu.WRITE_TIMEOUT_SECONDS
         calls.append(request)
         return {"code": 1254607, "msg": "Data not ready"}
 
@@ -204,8 +210,8 @@ def test_feishu_read_recovers_from_timeout_and_temporary_http_error(monkeypatch)
 
     monkeypatch.setattr(feishu.urllib.request, "urlopen", urlopen)
     assert feishu._api("GET", "/records") == {"items": []}
-    assert calls == [("GET", 30)] * 3
-    assert sleeps == [5.0, 15.0]
+    assert calls == [("GET", feishu.READ_TIMEOUT_SECONDS)] * 3
+    assert sleeps == [2.0, 5.0]
 
 
 @pytest.mark.parametrize("method", ["POST", "PUT", "DELETE"])

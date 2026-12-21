@@ -1193,7 +1193,12 @@ def main() -> int:
     parser.add_argument("--selected-only", action="store_true",
                         help="用户明确只处理当前选中项时，把其余待选项排除在本轮批准计划外")
     args = parser.parse_args()
+    from .production_events import progress
+    with progress(args.job, "subtitle_readback", not args.dry_run and not args.local_snapshot) as event:
+        return _readback(args, event)
 
+
+def _readback(args, event):
     manifest = read_manifest(args.job)
     if manifest.get("orchestration", {}).get("feiyiMonthly"):
         raise SubtitleReadbackError("菲一月运请通过当前草稿合审回读人工稿")
@@ -1236,6 +1241,10 @@ def main() -> int:
     active_retest_path = directory / "active-retest.json"
     active_retest = read_json(active_retest_path) if active_retest_path.exists() else {}
     publish_lexicon = load_publish_lexicon()
+    if event:
+        from .production_events import issue_details
+        from .publish_text_policy import scan_publish_fields, FEISHU_FIELDS
+        event["issues"] = issue_details(scan_publish_fields(rows, FEISHU_FIELDS, publish_lexicon))
     whole_source_duration_ms = None
     if (manifest.get("isolatedTopics") or {}).get("wholeSource") is True:
         whole_source_duration_ms = (source["result"].get("sourceProvenance") or {}).get(

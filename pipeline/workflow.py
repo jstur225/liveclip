@@ -687,6 +687,9 @@ def next_action(batch_id: str) -> dict:
         if deferred := orchestration.get("deferredStep"):
             return _result("wait_human", batch_id, state, "deferred_step",
                            deferred["reason"], waitingFor="retry_queue", deferredStep=deferred)
+        if is_task(manifest) and (job_dir(batch_id) / ".production-step.lock").exists():
+            return _result("wait_human", batch_id, state, "step_locked",
+                           "正式制作步骤已锁定，需核实进程后再续做。", waitingFor="running_process")
         if state == "rendering" and (job_dir(batch_id) / ".render.lock").exists():
             return _result("wait_human", batch_id, state, "render_running",
                            "该任务已有渲染进程，等待本次编码完成；未重复启动。",
@@ -2078,6 +2081,9 @@ def main() -> int:
     defer.add_argument("--kind", choices=("transient", "dependency"), required=True)
     defer.add_argument("--reason", required=True)
     defer.add_argument("--json", action="store_true")
+    driver = sub.add_parser("drive-ready", help="仅接续已授权的正式制作子任务，遇到人工或模型决策即停")
+    driver.add_argument("--job", dest="jobs", action="append", required=True)
+    driver.add_argument("--json", action="store_true")
     pf = sub.add_parser("preflight")
     pf.add_argument("--json", action="store_true")
     rs = sub.add_parser("reselect", help="正常开启同素材的新一轮选题，保留旧轮及人工记录")
@@ -2154,6 +2160,9 @@ def main() -> int:
                             workflow_version=args.workflow_version,
                             whole_source=args.whole_source, feiyi_monthly=args.feiyi_monthly,
                             reference_script=args.reference_script)
+        elif args.command == "drive-ready":
+            from .drive_ready import drive_ready
+            result = drive_ready(args.jobs)
         elif args.command == "preflight":
             result = preflight()
         elif args.command == "next":

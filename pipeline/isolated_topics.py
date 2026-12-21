@@ -10,6 +10,7 @@ from .core.utils import read_json, write_json
 from .ip_profiles import profile_from_manifest
 from .isolated_agent import IsolatedAgentError, fingerprint, run_task
 from .topic_rounds import current_round
+from .topic_editorial_policy import COMPARISON_RULES
 from .topic_agent import (DURATION_RANGE, SEMANTIC_COMPLETENESS_RULES,
                           TopicDurationError, TopicProposalError, apply_proposals, prepare_task,
                           source_fingerprint, validate_topic_payload)
@@ -27,8 +28,9 @@ STORY_INSTRUCTIONS = """你先为直播原文识别完整故事或完整论述�
 "endUtteranceIndex":全局U编号,"summary":"这一整体在讲什么","complete":true或false,
 "reason":"背景、展开和收束在哪里；若不完整说明缺什么"}]}。没有独立主题可返回空数组。"""
 INSTRUCTIONS = f"正文时长为{DURATION_RANGE}（含两端）。" + """从提供的连续原文选出可独立发布的片段，不写传播标题。没有数量配额，
-先依据storyMap保留符合时长且有价值的完整故事/论述，再选择可独立成立且观看价值不同的分点或相邻分点组合，
-不机械穷举。没有storyMap时也先识别整体。整体超时且无法拆出合格分点时跳过。
+先依据storyMap识别一个问题从提出到讲完的自然范围，保留有价值的完整故事、论述、案例或互动。
+同一问题默认只交付一个版本；另留短片必须有不同具体问题或独立案例以及额外发布价值，不枚举嵌套组合。
+没有storyMap时也先识别整体。整体超时沿自然子问题拆分，无法拆出合格内容时跳过。
 只使用材料里的全局U编号。正文不能拼接不连续原文。
 允许把正文内部<=5秒的连续原话作为片头高光，再接回连续正文；这是合法前置，不是拼接正文。
 不得改写原文。没有合格内容就返回空proposals和原因。
@@ -149,8 +151,9 @@ def _merge(directory: Path, proposals: list, utterances: list, execute) -> tuple
             start = min(a, *(p["startUtteranceIndex"] for p in overlaps))
             end = max(b, *(p["endUtteranceIndex"] for p in overlaps))
             receipt = execute(directory, f"merge-{len(seen):04d}",
-                "比较新候选与已有候选。只有相同意思换措辞或加减尾句就不保留；整体与独立分点、"
-                "不同相邻分点组合允许共存。不写标题，不改原文。返回"
+                COMPARISON_RULES + "比较新候选与已有候选。同一问题的嵌套删减版不能仅因更短或独立听懂就另留。"
+                "新稿包含已有局部未讲完的必要展开时，须按完整论述的价值判断，不能因为先保留了短稿就否定完整稿。"
+                "不写标题，不改原文。返回"
                 '{"keepNew":true或false,"overlapReason":"指出对应D编号及核心意思、范围和观看价值的差异"}。',
                 {"new": item, "previous": overlaps, "source": source_rows(utterances, start, end)})
             sessions.append(receipt["sessionId"])

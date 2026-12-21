@@ -454,7 +454,9 @@ def main() -> int:
     parser.add_argument("--job", required=True, help="batch-id")
     parser.add_argument("--force", action="store_true", help="忽略有效缓存并重新检测")
     args = parser.parse_args()
-    payload = build_for_job(args.job, force=args.force)
+    from .production_events import progress
+    with progress(args.job, "speech_activity"):
+        payload = build_for_job(args.job, force=args.force)
     summary = payload["summary"]
     print(
         f"[无语音检测] {args.job}：{summary['removedRanges']} 段，"
