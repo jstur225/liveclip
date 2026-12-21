@@ -610,7 +610,7 @@ def test_five_dimension_gate_skips_title_and_opening_for_failed_body(batch, dime
 def test_five_dimension_gate_rejects_fewer_than_two_strong_before_production(batch, strong_count):
     batch_id, _ = batch
     generate(batch)
-    jobs.update_manifest(batch_id, isolated_topics=dict(producer.POLICY))
+    jobs.update_manifest(batch_id, isolated_topics=dict(FIVE_DIMENSION_POLICY))
     calls = []
 
     def execute(_, task, prompt, material):
@@ -727,6 +727,15 @@ def test_binary_review_rejects_uncertain_quality_without_human_handoff():
     assert review.validate_result(result, material, binary=True) == "reject"
     result.update(repairable=True, repairInstruction="补入相邻定义后再重新审核")
     assert review.validate_result(result, material, binary=True) == "repair"
+
+
+def test_source_evidence_v3_reports_keep_their_original_rules():
+    policy = dict(producer.POLICY)
+    assert review._rules_fingerprint(policy, version=3) == (
+        "d9560b4ccc2eedecf6ab1b556eb856378033786527084892f9973d8be3e958b9")
+    assert review._rules_fingerprint(policy, version=4) == review.EVIDENCE_FIRST_RULES_FP
+    with pytest.raises(transport.IsolatedAgentError):
+        review._rules_fingerprint(policy, version=2)
 
 
 def test_evidence_review_repairs_cut_once_and_passes_without_five_scores(batch, monkeypatch):

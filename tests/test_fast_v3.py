@@ -356,6 +356,8 @@ def test_registration_and_handoff(tmp_path,monkeypatch):
     assert job.read_manifest(b)["isolatedTopics"]["editorWindowMs"] == 35*60000
     assert job.read_manifest(b)["isolatedTopics"]["longReview"] is True
     assert job.read_manifest(b)["isolatedTopics"]["stagedEditor"] is True
+    assert job.read_manifest(b)["isolatedTopics"]["evidenceFirstReview"] is False
+    assert job.read_manifest(b)["isolatedTopics"]["fiveDimensionReview"] is False
     assert workflow.next_action(b)["step"] == "transcribe"
     job.update_manifest(b,stage="transcribed")
     assert workflow.next_action(b)["step"] == "fast_topics"
