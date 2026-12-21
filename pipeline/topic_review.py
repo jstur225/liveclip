@@ -14,7 +14,7 @@ from .core.utils import is_punct, ms_to_clock, read_json, write_json
 from .ip_profiles import profile_from_manifest
 from .isolated_agent import IsolatedAgentError, fingerprint, input_bytes, run_task
 from .isolated_topics import (AUDIT_JSON, INSTRUCTIONS as PRODUCER_INSTRUCTIONS, enabled,
-                              five_dimension_review, source_rows)
+                              evidence_first_review, five_dimension_review, source_rows)
 from .topic_agent import (CANDIDATES_JSON, CLIP_EXCERPT_REVIEW_RULES, LEGACY_MIN_DURATION_S, MIN_DURATION_S,
                           TopicProposalError, source_fingerprint,
                           validate_topic_payload, _normalize_overlap_reason)
@@ -182,6 +182,33 @@ accountFit 账号匹配：依据给定账号定位，说明正文的具体主题
 """
 FIVE_DIMENSION_RULES_FP = fingerprint({"baseRules": BODY_FIRST_RULES_FP,
                                         "instructions": FIVE_DIMENSION_INSTRUCTIONS})
+EVIDENCE_FIRST_INSTRUCTIONS = """你独立审核一段已录制的直播或课程切片。只根据提供的带全局U编号的原话、必要前后文及拟发布账号判断。
+当前正文需要证明三件事：具体哪类观众在什么情境下会关心；看完实际得到什么并由正文连续原话直接支持；有一个原片可用的切口。
+观看收获可以是小而明确的判断、问答、方法、案例、经历、情绪或具体购买选择信息。短问答可以直接兑现，不要求额外铺垫或多次推进。
+用前后文查证必要指代、条件、否定、转折和原意，不能用前后文、标题、权威自述或未来课程补足当前正文的收获。
+允许整套方法先讲其中一个独立分点，允许有课程承接和直播互动。空泛承诺、无实质推进的反复罗列不能冒充已经交付的内容。
+入口可以是 sourceOpening 中的有效原话，也可以是正文中一处可放片头的连续原话短句。后者须来自单个U编号，真实时长不超过5秒，
+且起点距正文开始至少5秒。正文有明确收获且存在可用入口时，不因原开头慢而直接拒绝。仍需在给定账号受众和定位内说明其相关性。
+不评级受众、开头、持续观看、观看收获或账号匹配，不输出总分、发布标题、高光成品或优先级。
+
+正文语义独立完整且忠实原意、audience明确、hasPayoff=true并有正文引语、entryEvidence可用时，decision=pass；否则拒绝，
+但若已有明确观众与正文收获，只因边界不合适，可在提供的邻接原文内返回一次decision=repair，保留同一核心意思、账号和已有正文证据，
+修正连续正文起止。时长严格为60～360秒（含两端）。不能补录、改写、拼接或加无关句凑时长。
+已经修过时只允许pass或reject。reject如实说明缺少什么，不编造观众或证据。只能返回JSON对象：
+{"complete":true,"faithful":true,"audience":"具体观众与处境；无法确认则为空字符串",
+"hasPayoff":true,"takeaway":"一句话写实际所得；无收获则说明实际说了什么",
+"evidence":[{"index":提供的正文U编号,"quote":"支持所得或显示其不足的连续原话"}],
+"entryEvidence":{"index":提供的正文U编号,"quote":"能建立观看理由的连续原话"},
+"reason":"具体说明观看理由、证据、切口和结论",
+"decision":"pass|reject|repair","repair":null}。
+缺少可用入口时entryEvidence为null。decision为repair时，repair为
+{"startUtteranceIndex":全局U编号,"endUtteranceIndex":全局U编号,"keywords":["新正文中2至6个原词"],
+"openingReason":"为何从这里开始","closingReason":"为何在这里结束","completenessReason":"新正文如何保持完整与原意","reason":"原切口缺什么及为何这样修"}。
+每个quote必须逐字来自对应U，至少给一处当前正文evidence，不能只提供改切后才加入的原话。
+"""
+EVIDENCE_FIRST_RULES_FP = fingerprint({"instructions": EVIDENCE_FIRST_INSTRUCTIONS,
+    "openingInstructions": OPENING_INSTRUCTIONS, "openingSearch": SEARCH_INSTRUCTIONS,
+    "gate": "source-evidence-and-one-boundary-repair-v1"})
 
 
 def _rules_fingerprint(policy: dict, *, version: int = REVIEW_RULES_VERSION, audit=None, course_prompt=None) -> str:
@@ -214,6 +241,13 @@ def _rules_fingerprint(policy: dict, *, version: int = REVIEW_RULES_VERSION, aud
         "bodyFirst": BODY_FIRST_RULES_FP, "fiveDimension": FIVE_DIMENSION_RULES_FP}}
     if type(version) is not int or version not in versions:
         raise IsolatedAgentError("不支持的选题审核规则版本")
+    if evidence_first_review(policy):
+        if version == 3:
+            # Original source-evidence reviews predate the v4 five-dimension gate.
+            return "d9560b4ccc2eedecf6ab1b556eb856378033786527084892f9973d8be3e958b9"
+        if version != REVIEW_RULES_VERSION:
+            raise IsolatedAgentError("选题证据审核报告使用了旧规则版本")
+        return EVIDENCE_FIRST_RULES_FP
     fingerprints = versions[version]
     if policy.get("wholeSource") and policy.get("feiyiMonthlyReview"):
         return fingerprint({"base": fingerprints["bodyFirst"], "monthly": MONTHLY_INSTRUCTIONS})
@@ -234,6 +268,76 @@ def _evidence(items, rows: dict, *, required=True):
                 or not any(evidence["quote"] in text for text in
                            rows[evidence["index"]].get("texts", [rows[evidence["index"]].get("text", "")]))):
             raise IsolatedAgentError("审核证据不是提供的原文连续引语")
+
+
+def _evidence_entry(result, candidate, utterances):
+    """Validate entry evidence, and return its legal hook when it is deeper in the body."""
+    entry = result.get("entryEvidence")
+    if entry is None:
+        return None
+    start, end = candidate["startUtteranceIndex"], candidate["endUtteranceIndex"]
+    _evidence([entry], {row["index"]: row for row in source_rows(utterances, start, end)})
+    index = entry["index"]
+    if any(row["index"] == index and entry["quote"] in row["text"]
+           for row in _opening_prefix(utterances, start, end, 5000)):
+        return None
+    try:
+        return normalize_hook({"startUtteranceIndex": index, "endUtteranceIndex": index,
+                               "quote": entry["quote"], "reason": "正文审核找到的原话入口"},
+                              start, end, utterances)
+    except HookError as error:
+        raise IsolatedAgentError(f"正文入口没有可用的原话切口：{error}") from None
+
+
+def _evidence_verdict(result, candidate, utterances):
+    start, end = candidate["startUtteranceIndex"], candidate["endUtteranceIndex"]
+    if any(type(result.get(key)) is not bool for key in ("complete", "faithful", "hasPayoff")):
+        raise IsolatedAgentError("选题证据审核缺少完整性、忠实性或收获结论")
+    if (not isinstance(result.get("audience"), str) or "entryEvidence" not in result
+            or "repair" not in result or any(not isinstance(result.get(key), str) or not result[key].strip()
+                                             for key in ("takeaway", "reason"))):
+        raise IsolatedAgentError("选题证据审核缺少受众、收获、切口或理由")
+    _evidence(result.get("evidence"), {row["index"]: row for row in source_rows(utterances, start, end)})
+    _evidence_entry(result, candidate, utterances)
+    decision = result.get("decision")
+    has_value = bool(result["audience"].strip()) and result["hasPayoff"]
+    passes = has_value and result["complete"] and result["faithful"] and result["entryEvidence"] is not None
+    if decision == "repair" and not passes and has_value and isinstance(result["repair"], dict):
+        return decision
+    if decision != ("pass" if passes else "reject") or result["repair"] is not None:
+        raise IsolatedAgentError("选题决定与正文证据或切口修复不一致")
+    return decision
+
+
+def _evidence_repair(result, candidate, utterances, *, batch_id, profile, min_duration_s):
+    repair = result["repair"]
+    old_start, old_end = candidate["startUtteranceIndex"], candidate["endUtteranceIndex"]
+    start, end = repair.get("startUtteranceIndex"), repair.get("endUtteranceIndex")
+    first, last = max(0, old_start - 12), min(len(utterances) - 1, old_end + 12)
+    if (type(start) is not int or type(end) is not int or not first <= start <= end <= last
+            or (start, end) == (old_start, old_end)
+            or not any(start <= quote["index"] <= end for quote in result["evidence"])):
+        raise IsolatedAgentError("修复必须在邻接原文内调整边界并保留原看点证据")
+    text_fields = ("openingReason", "closingReason", "completenessReason", "reason")
+    if any(not isinstance(repair.get(key), str) or not repair[key].strip() for key in text_fields):
+        raise IsolatedAgentError("改切缺少边界、完整性或修复理由")
+    revised = {**candidate, **{key: repair.get(key) for key in (*text_fields[:-1], "keywords")},
+               "topicIndex": 1, "startUtteranceIndex": start, "endUtteranceIndex": end,
+               "hook": None, "overlapReason": ""}
+    fp = source_fingerprint(utterances)
+    try:
+        checked, = validate_topic_payload({"batchId": batch_id, "sourceFingerprint": fp,
+            "proposals": [revised]}, utterances, batch_id=batch_id, fingerprint=fp,
+            profile=profile, min_duration_s=min_duration_s)
+    except TopicProposalError as error:
+        raise IsolatedAgentError(f"建议切口未通过正文校验：{error}") from None
+    return {**checked, "topicIndex": candidate["topicIndex"]}
+
+
+def _boundary_audit(initial, original, revised):
+    return {"kind": "body_boundary", "instruction": initial["repair"]["reason"],
+            "beforeRange": [original["startUtteranceIndex"], original["endUtteranceIndex"]],
+            "afterRange": [revised["startUtteranceIndex"], revised["endUtteranceIndex"]]}
 
 
 def _minimum_strong_dimensions(version: int) -> int:
@@ -414,6 +518,8 @@ def load_report(batch_id: str) -> dict:
     rules_fp = _rules_fingerprint(policy, version=report.get("reviewRulesVersion", 1), audit=audit,
                                  course_prompt=report.get("courseEditorPrompt"))
     five_dimensions = five_dimension_review(policy)
+    evidence_first = evidence_first_review(policy)
+    profile = profile_from_manifest(manifest) if evidence_first else None
     body_first = policy.get("wholeSource") is True or policy.get("bodyFirstReview") is True
     require_current_round(manifest, report)
     if (report.get("sourceFingerprint") != source_fingerprint(rows)
@@ -474,12 +580,33 @@ def load_report(batch_id: str) -> dict:
             raise IsolatedAgentError("全文审核改写了只看开头时的判断")
         if body_first:
             original = by_index[item["topicIndex"]]
-            if any(effective.get(key) != original.get(key) for key in (
-                    "startUtteranceIndex", "endUtteranceIndex", "account")):
-                raise IsolatedAgentError("正文优先审核不得改变正文范围或账号")
             body_review = item.get("bodyReview") or {}
-            verdict = _body_verdict(body_review, material["body"], five_dimensions=five_dimensions,
-                                    min_strong=_minimum_strong_dimensions(report.get("reviewRulesVersion", 1)))
+            if evidence_first:
+                expected_body = original
+                before = item.get("initialBodyReview")
+                repairs = [step for step in item.get("repairHistory", [])
+                           if step.get("kind") == "body_boundary"]
+                if before is not None:
+                    if _evidence_verdict(before, original, rows) != "repair":
+                        raise IsolatedAgentError("改切缺少初审决定")
+                    expected_body = _evidence_repair(before, original, rows, batch_id=batch_id,
+                        profile=profile, min_duration_s=audit.get("minDurationSeconds", MIN_DURATION_S))
+                    if repairs != [_boundary_audit(before, original, expected_body)]:
+                        raise IsolatedAgentError("改切范围与审核记录不一致")
+                elif repairs:
+                    raise IsolatedAgentError("改切缺少初审证据")
+                if any(effective.get(key) != value for key, value in expected_body.items()
+                       if key not in {"hook", "overlapReason"}):
+                    raise IsolatedAgentError("最终正文不是原候选或已审计的改切")
+                verdict = _evidence_verdict(body_review, expected_body, rows)
+                if verdict == "repair":
+                    raise IsolatedAgentError("最终正文仍待改切，不能进入制作")
+            else:
+                if any(effective.get(key) != original.get(key) for key in (
+                        "startUtteranceIndex", "endUtteranceIndex", "account")):
+                    raise IsolatedAgentError("正文优先审核不得改变正文范围或账号")
+                verdict = _body_verdict(body_review, material["body"], five_dimensions=five_dimensions,
+                                        min_strong=_minimum_strong_dimensions(report.get("reviewRulesVersion", 1)))
             if result != _body_presentation(body_review, item["openingAssessment"],
                                             five_dimensions=five_dimensions):
                 raise IsolatedAgentError("展示结论与正文审核不一致")
@@ -629,10 +756,11 @@ def run(batch_id: str, *, execute=run_task, prepare_candidate=None, binary=False
         workers = 3
     body_first = whole_source or policy.get("bodyFirstReview") is True
     five_dimensions = five_dimension_review(policy)
+    evidence_first = evidence_first_review(policy)
     binary = body_first or binary or policy.get("binaryDecisions", False)
     body_payoff_evidence = policy.get("bodyPayoffEvidence") is True
     # Older generation audits predate the duration snapshot and used 40 seconds.
-    min_duration_s = audit.get("minDurationSeconds", LEGACY_MIN_DURATION_S)
+    min_duration_s = audit.get("minDurationSeconds", MIN_DURATION_S if evidence_first else LEGACY_MIN_DURATION_S)
     full_instructions = INSTRUCTIONS.replace(f"{LEGACY_MIN_DURATION_S:g}秒", f"{min_duration_s:g}秒")
     full_instructions += BODY_PAYOFF_INSTRUCTIONS if body_payoff_evidence else ""
     search_enabled = not whole_source and policy.get("openingSearch", False)
@@ -726,9 +854,13 @@ def run(batch_id: str, *, execute=run_task, prepare_candidate=None, binary=False
                 and all(result["dimensions"][key]["level"] in {"medium", "strong"}
                         for key in ("audience", "sustained", "payoff", "accountFit")))
 
-    def search_opening(candidate, result, opening, *, prefix, takeaway=None):
+    def search_opening(candidate, result, opening, *, prefix, takeaway=None, preferred_hook=None):
         hooks, search_audit, sessions = select_hooks(candidate, utterances, call, prefix=prefix,
                                                        budget=budget, takeaway=takeaway)
+        if preferred_hook:
+            # Include the evidence-backed opening in the same bounded playback comparison.
+            key = lambda hook: (hook["startUtteranceIndex"], hook["endUtteranceIndex"], hook.get("quote"))
+            hooks = [preferred_hook, *(hook for hook in hooks if key(hook) != key(preferred_hook))][:3]
         variants = ([None] if candidate.get("hook") else []) + hooks
         best, best_opening, best_receipt = candidate, opening, None
         rank = {"unknown": 0, "weak": 1, "medium": 2, "strong": 3}
@@ -749,7 +881,61 @@ def run(batch_id: str, *, execute=run_task, prepare_candidate=None, binary=False
             sessions += ids
         return best, result, best_opening, sessions, search_audit
 
+    def evaluate_evidence_body(candidate):
+        index = candidate["topicIndex"]
+        candidate = {**candidate, "hook": None}
+
+        def assess_evidence(current, *, allow_repair):
+            material = blind_material(current, utterances)
+            start, end = current["startUtteranceIndex"], current["endUtteranceIndex"]
+            body_input = {"body": material["body"], "sourceOpening": material["opening"],
+                "account": material["account"],
+                "accountPositioning": {
+                    account: {"accountName": account, "fixedTopicTags": profile["fixedTagsByAccount"].get(account, [])}
+                    for account in material["account"]},
+                "context": source_rows(utterances, max(0, start - 12), start - 1)
+                           + source_rows(utterances, end + 1, min(len(utterances) - 1, end + 12))}
+            task = f"body-{index:04d}" if allow_repair else f"body-recut-{index:04d}"
+            instructions = EVIDENCE_FIRST_INSTRUCTIONS
+            if not allow_repair:
+                instructions += "\n本轮是一次改切后的独立复审，只能返回pass或reject，repair必须为null。"
+
+            def validate(result):
+                verdict = _evidence_verdict(result, current, utterances)
+                if verdict == "repair" and not allow_repair:
+                    raise IsolatedAgentError("已改切一次，复审必须直接决定通过或淘汰")
+                revised = (_evidence_repair(result, current, utterances, batch_id=batch_id,
+                    profile=profile, min_duration_s=min_duration_s) if verdict == "repair" else current)
+                return verdict, revised
+
+            receipt = call(task, instructions, body_input)
+            sessions = [receipt["sessionId"]]
+            try:
+                verdict, revised = validate(receipt["result"])
+            except IsolatedAgentError as error:
+                receipt = call(task + "-schema2", instructions + "\n纠正字段、证据或边界指出的错误。",
+                               {**body_input, "validationError": str(error)})
+                sessions.append(receipt["sessionId"])
+                verdict, revised = validate(receipt["result"])
+            return verdict, receipt["result"], revised, sessions
+
+        decision, body_review, effective, sessions = assess_evidence(candidate, allow_repair=True)
+        initial, repair_history = {}, []
+        if decision == "repair":
+            initial["initialBodyReview"] = body_review
+            repair_history.append(_boundary_audit(body_review, candidate, effective))
+            decision, body_review, effective, ids = assess_evidence(effective, allow_repair=False)
+            sessions.extend(ids)
+        opening = {"level": "unknown", "reason": "尚未评估开头",
+                   "perceivedTopic": "未评估", "expectedValue": "未评估", "evidence": []}
+        return {"topicIndex": index, "decision": decision, "sessionIds": sessions,
+                "effectiveCandidate": copy.deepcopy(effective), "bodyReview": body_review, **initial,
+                "review": _body_presentation(body_review, opening, five_dimensions=False),
+                "openingAssessment": opening, "repairHistory": repair_history, "openingSearches": []}
+
     def evaluate_body(candidate):
+        if evidence_first:
+            return evaluate_evidence_body(candidate)
         index = candidate["topicIndex"]
         if five_dimensions:
             candidate = {**candidate, "hook": None}
@@ -817,8 +1003,9 @@ def run(batch_id: str, *, execute=run_task, prepare_candidate=None, binary=False
         item["initialReview"] = _body_presentation(item["bodyReview"], opening, five_dimensions=five_dimensions)
         if search_enabled and opening["level"] in {"weak", "unknown"}:
             current_hook = effective.get("hook")
+            preferred = _evidence_entry(item["bodyReview"], effective, utterances) if evidence_first else None
             effective, _, opening, sessions, search = search_opening(
-                effective, None, opening, prefix="pick-", takeaway=takeaway)
+                effective, None, opening, prefix="pick-", takeaway=takeaway, preferred_hook=preferred)
             item["sessionIds"].extend(sessions)
             item["openingSearches"].append(search)
             if effective.get("hook") != current_hook:

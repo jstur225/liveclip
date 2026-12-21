@@ -395,6 +395,8 @@ def validate_topic_payload(payload: dict, utterances: list, *, batch_id: str,
 
 def prepare_task(batch_id: str, *, target_count: int | None = None,
                  window_size: int = 80) -> dict:
+    from .isolated_topics import evidence_first_review
+
     # 兼容旧命令的 target_count，但不再生成或执行数量配额。
     manifest = read_manifest(batch_id)
     profile = profile_from_manifest(manifest)
@@ -422,8 +424,9 @@ def prepare_task(batch_id: str, *, target_count: int | None = None,
                 "hasApplause": bool(utterances[index].get("has_applause")),
             } for index in range(start, end)],
         })
-    whole_source = (manifest.get("isolatedTopics") or {}).get("wholeSource") is True
     topic_policy = manifest.get("isolatedTopics") or {}
+    whole_source = topic_policy.get("wholeSource") is True
+    evidence_first = evidence_first_review(topic_policy)
     defer_hook = (topic_policy.get("bodyFirstReview") is True
                   and topic_policy.get("fiveDimensionReview") is True
                   and not whole_source)
@@ -471,6 +474,9 @@ def prepare_task(batch_id: str, *, target_count: int | None = None,
         task["policy"]["hook"] = [
             "本阶段只选正文边界，hook 必须为 null；正文独立审核通过后再处理实际开头和可选高光",
         ]
+    if evidence_first:
+        task["policy"]["approach"] = "先找具体观众、已兑现收获和原话证据，再定正文起止；正文独立审核直接给通过或淘汰"
+        task["policy"]["hook"] = ["正文选题阶段 hook 必须为 null；通过独立审核后再处理高光"]
     if whole_source:
         task["policy"]["duration"] = {"policy": "正文覆盖首句至末句，时长按原文"}
         task["policy"]["candidateCount"] = "每条素材恰好一个选题"
@@ -495,6 +501,7 @@ def prepare_task(batch_id: str, *, target_count: int | None = None,
         f"- 数量：{task['policy']['candidateCount']}",
         "- 正文覆盖首句至末句，时长按原文。" if whole_source else f"- 正文时长硬门槛：{DURATION_RANGE}",
         "- 只定内容和边界；禁止生成标题，标题由下一阶段 Agent 完成。",
+        *([f"- {task['policy']['approach']}"] if evidence_first else []),
         "- 每条必须说明开头、结尾、语义完整性和入选理由。",
         *(f"- {rule}" for rule in task["policy"]["semanticCompleteness"]),
         f"- 重叠：{OVERLAP_POLICY}",
@@ -509,7 +516,7 @@ def prepare_task(batch_id: str, *, target_count: int | None = None,
         "- " + task["policy"]["spokenRepeatReview"] if editor else
         f"- 相邻完全复述待人工复核：{len(surface_quality['exactAdjacentRepeats'])} 处；"
         "不得自动删除真实口语。", "",
-        f"- {task['policy']['hook'][0]}" if whole_source or defer_hook else
+        f"- {task['policy']['hook'][0]}" if whole_source or defer_hook or evidence_first else
         "- 高光可为空；如选择，只能取正文第5秒后的连续1~3句，且实际时长不得超过5秒。", "",
     ]
     for window in windows:
@@ -555,6 +562,8 @@ def _write_candidate_review(batch_id: str, candidates: list, utterances: list) -
 def _validated_candidate_report(batch_id: str, manifest: dict,
                                 proposals_path: str | None, *, allow_empty: bool = False,
                                 whole_source: bool | None = None) -> tuple:
+    from .isolated_topics import evidence_first_review
+
     directory = job_dir(batch_id)
     source = read_json(directory / "semantic-source.json")
     utterances = source["result"]["utterances"]
@@ -577,6 +586,8 @@ def _validated_candidate_report(batch_id: str, manifest: dict,
             allow_empty=allow_empty,
             whole_source=(whole_source if whole_source is not None else
                           (manifest.get("isolatedTopics") or {}).get("wholeSource") is True))
+        if evidence_first_review(manifest.get("isolatedTopics") or {}) and any(c["hook"] for c in candidates):
+            raise TopicProposalError("正文选题阶段 hook 必须为 null")
     except TopicProposalError as ex:
         raise SystemExit(f"选题提案校验失败，未写入任何结果：{ex}") from None
     report = {

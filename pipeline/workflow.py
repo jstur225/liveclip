@@ -516,7 +516,7 @@ def ingest(source: str, origin: str = "", ip_id: str = "", *,
         new_policy = {**isolated_policy, adjudication_key: True}
         if workflow_version == "v3-fast":
             new_policy.update({adjudication_key: False, "editorVersion": "v3-fast",
-                "fiveDimensionReview": False, "storyFirst": False, "openingSearch": False,
+                "fiveDimensionReview": False, "evidenceFirstReview": False, "storyFirst": False, "openingSearch": False,
                 "editorWindowMs": 35 * 60_000, "requestBytes": 180000,
                 "courseEditor": [batch_id], "longReview": True, "stagedEditor": True})
         if whole_source:
