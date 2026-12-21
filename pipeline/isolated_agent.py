@@ -118,6 +118,9 @@ def _execute_task(directory: Path, task_id: str, instructions: str, material: di
     request = {"instructions": instructions, "material": material}
     fast = fast_job(directory)
     input_fp = fingerprint(request)
+    from . import codex_isolated
+    if codex_isolated.active(directory):
+        return codex_isolated.execute(directory, task_id, request, input_fp)
     path = directory / "isolated-tasks" / f"{task_id}.json"
     if path.exists():
         cached = read_json(path)

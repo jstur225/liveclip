@@ -901,6 +901,28 @@ def test_derived_schema_retry_preserves_failed_receipt_and_candidate_count(batch
     assert len(read_json(directory / producer.AUDIT_JSON)["generationSessionIds"]) == 2
 
 
+def test_oversized_retry_sends_only_invalid_candidate_with_full_source(batch):
+    batch_id, directory = batch
+    calls = []
+    first = {**candidate(), "selectionReason": "明确执行办法" * 5000}
+    second = candidate(2, 4, 7)
+
+    def execute(_, task, instructions, material):
+        calls.append(task)
+        if task == "topics-0001":
+            return receipt(task, {"proposals": [first, {**second, "aiTags": []}]})
+        assert task == "topics-0001-schema2-v2-item-2"
+        assert len(material["source"]) == 8
+        assert material["previousResult"]["proposals"] == [{**second, "aiTags": []}]
+        assert material["validationErrors"][0]["position"] == 1
+        assert transport.input_bytes(instructions, material) <= 24000
+        return receipt(task, {"proposals": [second]})
+
+    assert producer.run(batch_id, execute=execute)["candidateCount"] == 2
+    assert read_json(directory / producer.AUDIT_JSON)["generationSessionIds"] == calls
+    assert len(calls) == 2
+
+
 @pytest.mark.parametrize("derived", [False, True])
 def test_out_of_range_candidate_is_skipped_without_another_session(batch, derived):
     batch_id, directory = batch
