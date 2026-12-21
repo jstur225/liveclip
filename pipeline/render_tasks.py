@@ -126,6 +126,8 @@ def prepare(batch_id, wanted, request_id, *, subtitles_approved=False, dry_run=F
     with workflow_lock(batch_id):
         directory = job_dir(batch_id)
         parent = read_manifest(batch_id)
+        if (parent.get("orchestration") or {}).get("feiyiMonthly"):
+            raise ProductionConflict("菲一月运使用合审草稿导出，不支持切片制作子任务")
         existing = job_dir(child_id) / "manifest.json"
         # Idempotency is checked before parent lifecycle gates: a completed
         # request remains the same request even after its source batch advances.

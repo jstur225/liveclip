@@ -115,6 +115,8 @@ def prepare_reselection(batch_id: str, request_id: str, reason: str,
         recover_pending(batch_id)
     manifest = read_manifest(batch_id)
     orchestration = manifest.get("orchestration") or {}
+    if orchestration.get("feiyiMonthly"):
+        raise ReselectionConflict("菲一月运是完整口播，请按版本修订草稿")
     if not request_id.strip() or not reason.strip():
         raise ReselectionConflict("重选需要稳定 request-id 和老师重选要求，重试沿用同一编号")
     if (directory / ".formal-v2-drafts.lock").exists():

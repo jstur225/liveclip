@@ -83,6 +83,8 @@ def prepare(batch_id):
     """Resume paid cleanup and duration publication at their existing receipts."""
     from .workflow import workflow_lock
     manifest = read_manifest(batch_id)
+    if manifest["orchestration"].get("feiyiMonthly"):
+        raise draft.ReviewDraftError("菲一月运请使用全特效草稿入口")
     run_id = manifest["orchestration"]["runId"]
     with workflow_lock(batch_id, lock_name=LOCK, recover_stale=False):
         _check_run(batch_id, run_id)

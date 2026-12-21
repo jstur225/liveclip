@@ -114,6 +114,11 @@ BODY_FIRST_INSTRUCTIONS = """你是直播切片的独立正文审核员，判断
 """ + CLIP_EXCERPT_REVIEW_RULES
 BODY_FIRST_RULES_FP = fingerprint({"baseRules": RULES_FP, "bodyFirstInstructions": BODY_FIRST_INSTRUCTIONS,
                                     "packaging": "locked-body-v1"})
+MONTHLY_INSTRUCTIONS = """这是菲一老师已经录完的一条完整月运。仅做整片内容核对。
+核对日主、月份、分点和片尾是否连贯，有无截断或改变原意。只要有可辨认的月运讲解就有收获。
+开场问候、各分点、结尾和原有节奏都保留。禁止按切片时长、吸引力、开头或传播潜力淘汰、排名或重切。
+只输出 JSON，形如 {"complete":true,"faithful":true,"hasPayoff":true,"takeaway":"当月讲解",
+"reason":"判断依据","evidence":[{"index":正文U编号,"quote":"正文连续原话"}]}，布尔值据实填写。"""
 FIVE_DIMENSION_INSTRUCTIONS = """你是直播/课程短视频切片的独立正文审核员。你的任务是逐条判断锁定正文是否值得进入待选池，按内容证据审核，不凑数、不设通过或淘汰比例。你没有参加选题，不采纳选题者自评，也不参与本轮最终验收。
 
 【输入与证据范围】
@@ -186,6 +191,8 @@ def _rules_fingerprint(policy: dict, *, version: int = REVIEW_RULES_VERSION) -> 
     if type(version) is not int or version not in versions:
         raise IsolatedAgentError("不支持的选题审核规则版本")
     fingerprints = versions[version]
+    if policy.get("wholeSource") and policy.get("feiyiMonthlyReview"):
+        return fingerprint({"base": fingerprints["bodyFirst"], "monthly": MONTHLY_INSTRUCTIONS})
     if five_dimension_review(policy):
         return fingerprints["fiveDimension"]
     if policy.get("bodyFirstReview") is True or policy.get("wholeSource") is True:
@@ -704,7 +711,9 @@ def run(batch_id: str, *, execute=run_task, prepare_candidate=None, binary=False
                           "fixedTopicTags": profile["fixedTagsByAccount"].get(account, [])}
                 for account in material["account"]}
             instructions = FIVE_DIMENSION_INSTRUCTIONS
-        if whole_source:
+        if whole_source and policy.get("feiyiMonthlyReview"):
+            instructions = MONTHLY_INSTRUCTIONS
+        elif whole_source:
             instructions += "\n这是一条完整月运口播；保留各分点、结论及原有片尾，检查整体语义是否自洽。"
         task = f"body-{index:04d}"
         receipt = call(task, instructions, body_input)

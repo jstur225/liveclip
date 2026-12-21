@@ -863,8 +863,11 @@ def compile_approved_plan(batch_id: str, rows: list[dict], base_plan: list[dict]
                           authoritative_retime: bool = False,
                           publish_lexicon=None,
                           whole_source_duration_ms: int | None = None,
+                          display_only: bool = False,
                           ) -> tuple[list[dict], dict]:
     """纯函数：飞书终稿 + 原计划 + 原时间轴 → 批准计划和审计报告。"""
+    if display_only and whole_source_duration_ms is None:
+        raise SubtitleReadbackError("仅完整口播可以只修正显示文字")
     profile = profile_for_batch(batch_id)
     allowed_accounts = tuple(profile.get("accounts") or ACCOUNTS)
     bad_status = [r for r in rows if r.get("status") not in VALID_STATUSES]
@@ -966,10 +969,13 @@ def compile_approved_plan(batch_id: str, rows: list[dict], base_plan: list[dict]
                 analysis = {"removals": scoped_removals, "hasTextCorrection": True}
             else:
                 changed = item["approvedText"].strip() != item["text"].strip()
-                analysis = analyze_inline_edit(
-                    utterances[item["utteranceIndex"]], item["approvedText"],
-                    clip_index=index, utterance_index=item["utteranceIndex"],
-                    display_lexicon=publish_lexicon)
+                if display_only:
+                    analysis = {"removals": [], "hasTextCorrection": changed}
+                else:
+                    analysis = analyze_inline_edit(
+                        utterances[item["utteranceIndex"]], item["approvedText"],
+                        clip_index=index, utterance_index=item["utteranceIndex"],
+                        display_lexicon=publish_lexicon)
                 scoped_removals = [{
                     **removal,
                     "utteranceIndex": item["utteranceIndex"],
@@ -1189,6 +1195,8 @@ def main() -> int:
     args = parser.parse_args()
 
     manifest = read_manifest(args.job)
+    if manifest.get("orchestration", {}).get("feiyiMonthly"):
+        raise SubtitleReadbackError("菲一月运请通过当前草稿合审回读人工稿")
     if manifest.get("singleRender") or manifest.get("renderTask"):
         from .render_tasks import verify
         verify(args.job)

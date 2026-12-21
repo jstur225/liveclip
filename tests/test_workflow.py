@@ -422,6 +422,7 @@ def test_stop_continue_preserves_resume_state(isolated_jobs):
 
 def test_cloud_progress_mapping_covers_every_production_state():
     assert workflow.CLOUD_PROGRESS_BY_STATE == {
+        "monthly_review": "待真人剪辑审字幕",
         "waiting_topic_review": "待老师选题",
         "rendering_review_drafts": "待老师选题",
         "preparing_review_drafts": "待老师选题",

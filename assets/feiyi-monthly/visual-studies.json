@@ -1,0 +1,30 @@
+[
+  {
+    "title": "壬水十二月",
+    "study": "A 静水行舟",
+    "feedback": "用户在同一原片的 A 静水行舟、B 月读笺、C 窗间物候三版中最喜欢 A。未指定必须保留的单项元素。",
+    "concept": "冬日静水，乌篷缓行。窗帘透过流动水光，芦汀泊舟，讲到亲密关系时换作两只相伴的鸳鸯。",
+    "structure": {
+      "opening": "通栏",
+      "cues": [
+        "横题"
+      ],
+      "navigation": "overview",
+      "emphasis": "ink",
+      "foreground": true
+    }
+  },
+  {
+    "title": "乙木十一月",
+    "concept": "竹隙见光，榫卯相合，秋柿收成。",
+    "structure": {
+      "opening": "通栏",
+      "cues": [
+        "横题"
+      ],
+      "navigation": "overview",
+      "emphasis": "ink",
+      "foreground": true
+    }
+  }
+]

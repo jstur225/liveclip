@@ -419,6 +419,8 @@ def draft_lock(batch_id):
 
 
 def run(batch_id, **kwargs):
+    if read_manifest(batch_id).get("orchestration", {}).get("feiyiMonthly"):
+        raise ReviewDraftError("菲一月运请使用全特效草稿入口")
     with draft_lock(batch_id):
         with serial_draft_lock(batch_id):
             return _run(batch_id, **kwargs)

@@ -36,6 +36,8 @@ LOCK_STALE_SECONDS = 2 * 60 * 60
 ACTIONS = {"command", "agent_task", "wait_human", "complete", "incident"}
 MATERIAL_TYPES = ("现场素材", "口播素材", "直播素材")
 STATE_LABELS = {
+    "monthly_design": "菲一月运画面设计",
+    "monthly_review": "等待月运草稿画面与字幕合审",
     "ingested": "素材已登记", "transcribing": "转录中", "correcting": "纠错中",
     "selecting_topics": "选题中", "writing_titles": "标题生成中",
     "reviewing_topics": "独立审核选题中",
@@ -61,6 +63,7 @@ STATE_LABELS = {
 }
 
 CLOUD_PROGRESS_BY_STATE = {
+    "monthly_review": "待真人剪辑审字幕",
     "waiting_topic_review": "待老师选题",
     "rendering_review_drafts": "待老师选题",
     "preparing_review_drafts": "待老师选题",
@@ -335,7 +338,7 @@ def _source_fingerprint(path: Path) -> dict:
     return {"kind": "directory", "files": len(files), "sha256": digest.hexdigest()}
 
 
-def _normalize_origin(value: dict) -> dict:
+def _normalize_origin(value: dict, *, monthly=False) -> dict:
     """Normalize optional material metadata while preserving transport fields."""
     result = dict(value)
     declared = str(result.get("materialType") or "").strip().replace("|", "｜")
@@ -363,6 +366,8 @@ def _normalize_origin(value: dict) -> dict:
                 break
         if suffix:
             declared = f"{category}｜{suffix}"
+    if monthly and not declared:
+        declared = "口播素材｜菲一月运"
     if declared:
         result["materialType"] = declared
     instruction_text = str(result.get("instructionText") or "").strip()
@@ -372,13 +377,13 @@ def _normalize_origin(value: dict) -> dict:
     return result
 
 
-def _parse_origin(raw: str) -> dict:
+def _parse_origin(raw: str, *, monthly=False) -> dict:
     """Accept inline JSON or a JSON metadata-file path from the executor."""
     if not raw:
         return {}
     try:
         value = json.loads(raw)
-        return _normalize_origin(value if isinstance(value, dict) else {"raw": raw})
+        return _normalize_origin(value if isinstance(value, dict) else {"raw": raw}, monthly=monthly)
     except json.JSONDecodeError:
         try:
             origin_path = Path(raw).expanduser().resolve()
@@ -386,10 +391,10 @@ def _parse_origin(raw: str) -> dict:
                 value = read_json(origin_path)
                 if not isinstance(value, dict):
                     raise WorkflowError(f"素材元数据必须是 JSON 对象：{origin_path}")
-                return _normalize_origin(value)
+                return _normalize_origin(value, monthly=monthly)
         except OSError:
             pass
-        return _normalize_origin({"raw": raw})
+        return _normalize_origin({"raw": raw}, monthly=monthly)
 
 
 def _result(action: str, batch_id: str, state: str, step: str,
@@ -437,7 +442,14 @@ def _agent(batch_id: str, state: str, step: str, module: str,
 
 def ingest(source: str, origin: str = "", ip_id: str = "", *,
            workflow_version: str = DEFAULT_WORKFLOW_VERSION,
-           whole_source: bool = False) -> dict:
+           whole_source: bool = False, feiyi_monthly: bool = False,
+           reference_script: str = "") -> dict:
+    if reference_script and not feiyi_monthly:
+        raise WorkflowError("参考原稿仅用于 --feiyi-monthly")
+    if feiyi_monthly:
+        whole_source = True
+        if workflow_version != "v2-test":
+            raise WorkflowError("菲一月运需要 V2 草稿审核")
     if workflow_version not in {"v1", "v2-test"}:
         raise WorkflowError("工作流版本须为v1或v2-test")
     isolated_enabled = os.environ.get("LIVECLIP_ISOLATED_TOPICS_ENABLED", "false").strip().lower() == "true"
@@ -448,7 +460,7 @@ def ingest(source: str, origin: str = "", ip_id: str = "", *,
         raise WorkflowError(f"素材路径不存在：{path}")
     if path.is_dir() and not any(p.is_file() for p in path.rglob("*")):
         raise WorkflowError(f"素材目录为空：{path}")
-    parsed_origin = _parse_origin(origin)
+    parsed_origin = _parse_origin(origin, monthly=feiyi_monthly)
     from .ip_profiles import (IpProfileError, build_profile_snapshot,
                               ip_id_for_chat, normalize_ip_id,
                               profile_definition)
@@ -463,10 +475,19 @@ def ingest(source: str, origin: str = "", ip_id: str = "", *,
             raise IpProfileError(
                 f"飞书群 {chat_id} 已固定为 {profile_definition(routed_ip)['name']}，"
                 f"拒绝改为 {profile_definition(normalized_explicit)['name']}")
-        normalized_ip = routed_ip or normalized_explicit or normalize_ip_id("")
+        normalized_ip = routed_ip or normalized_explicit or ("feiyi" if feiyi_monthly else normalize_ip_id(""))
         ip_profile = build_profile_snapshot(normalized_ip)
     except IpProfileError as error:
         raise WorkflowError(str(error)) from None
+    if feiyi_monthly:
+        from .monthly import read_reference
+        from .monthly_media import probe
+        if ip_profile["id"] != "feiyi" or not path.is_file():
+            raise WorkflowError("菲一月运入口仅接受菲一老师的一条竖屏原片")
+        if parsed_origin.setdefault("materialType", "口播素材｜菲一月运").split("｜")[0] != "口播素材":
+            raise WorkflowError("菲一月运与现场或直播素材类型冲突")
+        media = probe(path)
+        reference = read_reference(reference_script)
     parsed_origin["ipId"] = ip_profile["id"]
     parsed_origin["ipTeacher"] = ip_profile["name"]
     manifest = create_job(str(path), ip_profile=ip_profile)
@@ -477,6 +498,11 @@ def ingest(source: str, origin: str = "", ip_id: str = "", *,
         "sourceFingerprint": _source_fingerprint(path),
     })
     orchestration["workflowVersion"] = workflow_version
+    if feiyi_monthly:
+        orchestration["feiyiMonthly"] = {"version": 1, **media}
+        if reference:
+            write_json(job_dir(batch_id) / "monthly-reference.json", reference)
+            orchestration["feiyiMonthly"]["referenceHash"] = reference["sha256"]
     from .xingzuo_cover import POLICY
     cover_policy = {**POLICY, "enabled": bool(ip_profile["coverEnabled"])}
     _save(batch_id, orchestration, cover_pipeline=cover_policy)
@@ -486,6 +512,8 @@ def ingest(source: str, origin: str = "", ip_id: str = "", *,
         new_policy = {**isolated_policy, adjudication_key: True}
         if whole_source:
             new_policy["wholeSource"] = True
+        if feiyi_monthly:
+            new_policy["feiyiMonthlyReview"] = True
         update_manifest(batch_id, isolated_topics=new_policy)
         from .subtitle_recheck import POLICY as subtitle_policy
         update_manifest(batch_id, subtitle_recheck=dict(subtitle_policy))
@@ -744,6 +772,9 @@ def next_action(batch_id: str) -> dict:
         v2_started = (stage == "awaiting_selection" and not active_retest
                       and not orchestration.get("selectedIndexes")
                       and formal_v2_enabled(manifest) and v2_state(manifest) is not None)
+        monthly = orchestration.get("feiyiMonthly")
+        if monthly and (directory / "monthly" / "state.json").exists():
+            v2_started = True
         from .subtitle_recheck import (enabled as recheck_enabled, artifact_is_current as recheck_current,
                                       publication_is_current as recheck_published)
         if (stage == "awaiting_selection" and not active_retest
@@ -758,6 +789,10 @@ def next_action(batch_id: str) -> dict:
             action = _command(batch_id, "rechecking_subtitles", "subtitle_recheck", argv,
                 f"批次 {batch_id} 正在对通过选题做{activity}，疑点写入选题表。", background=True)
             return _set_action(batch_id, orchestration, "rechecking_subtitles", action)
+        if monthly and stage == "awaiting_selection":
+            from .monthly import next_action as monthly_next
+            action = monthly_next(batch_id)
+            return _set_action(batch_id, orchestration, action["state"], action)
         from .isolated_topics import enabled as isolated_enabled, human_review_required
         # V1 keeps drafts as a sidecar. V2 explicitly embeds them before review.
         if (stage == "awaiting_selection" and not active_retest
@@ -1016,6 +1051,9 @@ def _local_freeze(batch_id: str) -> list[int]:
 
 
 def signal(batch_id: str, event: str, event_id: str = "", *, record_ids=None, request_id="") -> dict:
+    if event in {"selection_done", "subtitles_done"} and (
+            read_manifest(batch_id).get("orchestration") or {}).get("feiyiMonthly"):
+        raise WorkflowError("菲一月运需合审字幕与视觉，请按 next 返回的版本确认草稿")
     if record_ids is not None:
         if event != "subtitles_done":
             raise WorkflowError("指定制作集合的信号请使用 subtitles_done；选中与字幕审核仍由人工完成")
@@ -1170,6 +1208,13 @@ def status(batch_id: str) -> dict:
     rows = (read_json(rows_path).get("rows", []) if rows_path.exists() else [])
     selected = orchestration.get("selectedIndexes") or [
         int(row["index"]) for row in rows if is_selected_status(row.get("status"))]
+    monthly = {}
+    if orchestration.get("feiyiMonthly"):
+        from .monthly import load
+        state = load(batch_id) if (job_dir(batch_id) / "monthly" / "state.json").exists() else {}
+        monthly = {"feiyiMonthly": {"revision": state.get("revision"),
+                   "phase": "exported" if manifest.get("artifacts", {}).get("monthlyRevision")
+                   else state.get("phase", "ingesting")}}
     return {
         "schemaVersion": SCHEMA_VERSION, "ok": True, "batchId": batch_id,
         "ipId": ip_profile["id"], "ipTeacher": ip_profile["name"],
@@ -1177,12 +1222,14 @@ def status(batch_id: str) -> dict:
         "stage": manifest.get("stage"), "status": manifest.get("status"),
         "topicRound": current_round(manifest),
         "workflowVersion": orchestration.get("workflowVersion", "v1"),
+        **monthly,
         "reselectPending": (job_dir(batch_id) / ".reselect-pending.json").exists(),
         "closure": manifest.get("closure"),
         "statusReview": orchestration.get("statusReview"),
         "totalTopics": len(rows), "selected": len(selected),
         "waitingFor": ("retry_queue" if orchestration.get("deferredStep") else {
             "waiting_topic_review": "teacher", "waiting_subtitle_edit": "human_editor",
+            "monthly_review": "teacher",
             "cover_pipeline_paused": "controller",
             "layout_review_required": "controller",
             "selecting_covers": "controller", "paused": "controller",
@@ -1392,6 +1439,8 @@ def prepare_fresh_record_retest(batch_id: str, source_batch_id: str,
             raise WorkflowError("新批次缺少独立字词复核报告")
 
         source_manifest = read_manifest(source_batch_id)
+        if any(_orchestration(m).get("feiyiMonthly") for m in (manifest, source_manifest)):
+            raise WorkflowError("菲一月运请在原批次修订草稿，不能映射到切片重测")
         current_sha = ((_orchestration(manifest).get("sourceFingerprint") or {})
                        .get("sha256"))
         source_sha = ((_orchestration(source_manifest).get("sourceFingerprint") or {})
@@ -2016,6 +2065,8 @@ def main() -> int:
                    help="新素材默认正式V2，先生成并上传草稿；显式v1保留原流程，旧批次按原版本续跑")
     p.add_argument("--whole-source", action="store_true",
                    help="每个源视频生成恰好一个完整口播选题，保留首句至末句且不改写")
+    p.add_argument("--feiyi-monthly", action="store_true", help="菲一月运完整口播，全特效草稿合审")
+    p.add_argument("--reference-script", default="", help="可选 UTF-8 原稿或字幕，仅辅助核听")
     p.add_argument("--json", action="store_true")
     for name in ("next", "status", "retry", "reconcile", "writeback", "rounds"):
         item = sub.add_parser(name)
@@ -2101,7 +2152,8 @@ def main() -> int:
         if args.command == "ingest":
             result = ingest(args.source, args.origin, args.ip,
                             workflow_version=args.workflow_version,
-                            whole_source=args.whole_source)
+                            whole_source=args.whole_source, feiyi_monthly=args.feiyi_monthly,
+                            reference_script=args.reference_script)
         elif args.command == "preflight":
             result = preflight()
         elif args.command == "next":
