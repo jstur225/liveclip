@@ -1,6 +1,6 @@
 # LiveClip V3 试点记录
 
-2026 年 12 月 16 日 · 基于 V2 回退点 `cb438be69df04610bd7f89626779d8ab6a09bdca`。新分支为 `codex/liveclip-v3-fast`，默认入口继续使用 V2。业务原则以[流程规范](LIVECLIP_WORKFLOW.md)中“显式试点”一节为准。
+2026 年 12 月 16 日 · 基于 V2 回退点 `cb438be69df04610bd7f89626779d8ab6a09bdca`。试点分支已整合，原版保存在标签 `liveclip-v3-20261221-pre-integration`。默认入口继续使用 V2。业务原则以[流程规范](LIVECLIP_WORKFLOW.md)中“显式试点”一节为准。
 
 ## 如何使用
 
