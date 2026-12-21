@@ -25,7 +25,12 @@ export function proportionalStickerPlacement(asset, canvasWidth, canvasHeight, z
   const ratio = Math.min(canvasWidth, canvasHeight) / policy.referenceShortEdge;
   const referenceWidth = canvasWidth / ratio, referenceHeight = canvasHeight / ratio;
   const safeTop = Math.round(referenceHeight * policy.safeTopRatio);
-  const safeBottom = Math.round(referenceHeight * policy.safeBottomRatio);
+  const subtitleBand = asset.subtitleBand ?? "standard";
+  const subtitleRatio = policy.subtitleMarginRatios[subtitleBand];
+  if (subtitleRatio === undefined) throw new Error("字幕固定带已过期，请重新预检");
+  const subtitleTop = referenceHeight - Math.round(referenceHeight * subtitleRatio)
+    - policy.subtitleSafetyLineHeight;
+  const safeBottom = Math.min(Math.round(referenceHeight * policy.safeBottomRatio), subtitleTop);
   const originalWidth = Math.min(asset.nativeWidth,
     Math.round(policy.referenceShortEdge * asset.configuredWidthRatio),
     Math.max(1, Math.floor((safeBottom - safeTop) * asset.nativeWidth / asset.nativeHeight)));
@@ -35,15 +40,8 @@ export function proportionalStickerPlacement(asset, canvasWidth, canvasHeight, z
   const margin = policy.edgeSafeAssetSha256.includes(asset.assetSha256)
     ? 0 : Math.round(referenceWidth * policy.defaultHorizontalMarginRatio * ratio);
   let x = side === "left" ? margin : canvasWidth - margin - width;
-  const subtitleBand = asset.subtitleBand ?? "standard";
-  const subtitleRatio = policy.subtitleMarginRatios[subtitleBand];
-  if (subtitleRatio === undefined) throw new Error("字幕固定带已过期，请重新预检");
-  const subtitleTop = referenceHeight - Math.round(referenceHeight * subtitleRatio)
-    - policy.subtitleSafetyLineHeight;
-  const referenceY = Math.max(safeTop, Math.min(safeBottom - originalHeight,
-    subtitleTop - originalHeight));
   // Anchor the bottom at the lowest approved safe edge; shrinking moves the top down.
-  let y = Math.round((referenceY + originalHeight) * ratio) - height;
+  let y = Math.round(safeBottom * ratio) - height;
   const approvedShiftDownPx = asset.approvedShiftDownPx ?? 0;
   if (approvedShiftDownPx !== 0) {
     const proof = asset.subtitleAdjustment;

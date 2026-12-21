@@ -59,7 +59,7 @@ def approved(tmp_path):
     approval, _ = file("approval.json", json.dumps(doc, ensure_ascii=False).encode())
     ref = p.make_reference(approval, "batchA", plan, [plan], identity)
     sticker = dict(**geometry, index=2, recordId="recA", canvasWidth=720, canvasHeight=1280,
-                   placementZone="right-middle", anchor="right-middle", verticalPlacement="middle",
+                   placementZone="right-middle", anchor="right-middle", verticalPlacement="lower",
                    subtitleBand="standard", subtitleMarginV=320, assetPath=blob, assetSha256=digest,
                    previewApproval=ref)
     clip = copy.deepcopy(plan)

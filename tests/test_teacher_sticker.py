@@ -160,7 +160,7 @@ def test_portrait_placements_accept_either_side_independent_of_account():
         "positionChanges": 0,
         "x": 700, "y": 977, "width": 380, "height": 348,
         "anchor": "right-middle", "placementZone": "right-middle",
-        "faceBand": "unknown", "verticalPlacement": "middle",
+        "faceBand": "unknown", "verticalPlacement": "lower",
         "widthRatioOfShortEdge": 0.3519,
     }
     assert astrology == {
@@ -168,7 +168,7 @@ def test_portrait_placements_accept_either_side_independent_of_account():
         "positionChanges": 0,
         "x": 0, "y": 968, "width": 390, "height": 357,
         "anchor": "left-middle", "placementZone": "left-middle",
-        "faceBand": "unknown", "verticalPlacement": "middle",
+        "faceBand": "unknown", "verticalPlacement": "lower",
         "widthRatioOfShortEdge": 0.3611,
     }
 

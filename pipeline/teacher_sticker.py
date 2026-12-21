@@ -304,7 +304,12 @@ def choose_static_placement(asset: dict, canvas_width: int,
     reference_width, reference_height = canvas_width / ratio, canvas_height / ratio
     pixel = lambda value: math.floor(value + 0.5)
     safe_top = pixel(reference_height * LAYOUT_POLICY["safeTopRatio"])
-    safe_bottom = pixel(reference_height * LAYOUT_POLICY["safeBottomRatio"])
+    if subtitle_band not in SUBTITLE_BANDS:
+        raise TeacherStickerError(f"未知字幕固定带：{subtitle_band}")
+    subtitle_top = (reference_height - pixel(reference_height * SUBTITLE_MARGIN_RATIOS[subtitle_band])
+                    - LAYOUT_POLICY["subtitleSafetyLineHeight"])
+    # Fit the original size inside the usable band before applying the approved scale.
+    safe_bottom = min(pixel(reference_height * LAYOUT_POLICY["safeBottomRatio"]), subtitle_top)
     max_width = max(1, (safe_bottom - safe_top) * int(asset["nativeWidth"]) // int(asset["nativeHeight"]))
     original_width = min(int(asset["nativeWidth"]),
                          pixel(LAYOUT_POLICY["referenceShortEdge"] * float(asset["configuredWidthRatio"])), max_width)
@@ -315,15 +320,9 @@ def choose_static_placement(asset: dict, canvas_width: int,
     edge_safe = asset.get("assetSha256") in LAYOUT_POLICY["edgeSafeAssetSha256"]
     margin_x = 0 if edge_safe else pixel(reference_width * LAYOUT_POLICY["defaultHorizontalMarginRatio"] * ratio)
     x = margin_x if side == "left" else canvas_width - margin_x - sticker_width
-    if subtitle_band not in SUBTITLE_BANDS:
-        raise TeacherStickerError(f"未知字幕固定带：{subtitle_band}")
-    subtitle_top = (reference_height - pixel(reference_height * SUBTITLE_MARGIN_RATIOS[subtitle_band])
-                    - LAYOUT_POLICY["subtitleSafetyLineHeight"])
     # Lower the sticker to the lowest approved safe edge. Keep its bottom fixed
     # as the size shrinks so the top edge moves down and clears the chin.
-    reference_y = max(safe_top, min(safe_bottom - original_height,
-                                    subtitle_top - original_height))
-    y = pixel((reference_y + original_height) * ratio) - sticker_height
+    y = pixel(safe_bottom * ratio) - sticker_height
     if approved_shift_down_px:
         if type(approved_shift_down_px) is not int or approved_shift_down_px != 58:
             raise TeacherStickerError("贴片位置超出本批预览批准范围")
