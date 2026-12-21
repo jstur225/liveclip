@@ -438,9 +438,13 @@ def _agent(batch_id: str, state: str, step: str, module: str,
 def ingest(source: str, origin: str = "", ip_id: str = "", *,
            workflow_version: str = DEFAULT_WORKFLOW_VERSION,
            whole_source: bool = False) -> dict:
-    if workflow_version not in {"v1", "v2-test"}:
-        raise WorkflowError("工作流版本须为v1或v2-test")
+    if workflow_version not in {"v1", "v2-test", "v3-fast"}:
+        raise WorkflowError("工作流版本须为v1、v2-test 或 v3-fast")
     isolated_enabled = os.environ.get("LIVECLIP_ISOLATED_TOPICS_ENABLED", "false").strip().lower() == "true"
+    if workflow_version == "v3-fast":
+        if whole_source:
+            raise WorkflowError("完整口播沿用原流程，快速选题只用于从原片提取多个观点")
+        isolated_enabled = True
     if whole_source and not isolated_enabled:
         raise WorkflowError("完整口播选题要求启用独立选题流程；未登记批次")
     path = Path(source).expanduser().resolve()
@@ -484,11 +488,17 @@ def ingest(source: str, origin: str = "", ip_id: str = "", *,
         from .isolated_topics import POLICY as isolated_policy
         from .subtitle_adjudication import POLICY_KEY as adjudication_key
         new_policy = {**isolated_policy, adjudication_key: True}
+        if workflow_version == "v3-fast":
+            new_policy.update({adjudication_key: False, "editorVersion": "v3-fast",
+                "fiveDimensionReview": False, "storyFirst": False, "openingSearch": False,
+                "editorWindowMs": 35 * 60_000, "requestBytes": 180000,
+                "courseEditor": [batch_id], "longReview": True, "stagedEditor": True})
         if whole_source:
             new_policy["wholeSource"] = True
         update_manifest(batch_id, isolated_topics=new_policy)
         from .subtitle_recheck import POLICY as subtitle_policy
-        update_manifest(batch_id, subtitle_recheck=dict(subtitle_policy))
+        update_manifest(batch_id, subtitle_recheck=({"enabled": False, "mode": "selected-spans"}
+            if workflow_version == "v3-fast" else dict(subtitle_policy)))
     return _result(
         "command", batch_id, "transcribing", "ingest",
         f"{ip_profile['name']}素材已登记，批次 {batch_id}，开始执行转录。",
@@ -676,13 +686,24 @@ def next_action(batch_id: str) -> dict:
                 sys.executable, "-m", "pipeline.transcribe", manifest["sourcePath"],
                 "--job", batch_id])
             return _set_action(batch_id, orchestration, "transcribing", action)
+        if orchestration.get("workflowVersion") == "v3-fast" and (
+                stage == "transcribed" or (stage in {"corrected", "sanitized"}
+                                           and (manifest.get("isolatedTopics") or {}).get("courseEditor"))):
+            from .staged_editor import ready
+            if ready(manifest):
+                action = _command(batch_id, "reviewing_topics", "course_editor", [
+                    sys.executable, "-m", "pipeline.course_editor", "--job", batch_id], background=True)
+                return _set_action(batch_id, orchestration, "reviewing_topics", action)
+            action = _command(batch_id, "selecting_topics", "fast_topics", [
+                sys.executable, "-m", "pipeline.fast_topics", "--job", batch_id], background=True)
+            return _set_action(batch_id, orchestration, "selecting_topics", action)
         if stage == "transcribed":
             from .correct_agent import APPLY_CHECKPOINT
             action = _agent(batch_id, "correcting", "correct", "pipeline.correct_agent",
                             "correction-task.md", "correction-proposals.json",
                             apply_checkpoint=APPLY_CHECKPOINT)
             return _set_action(batch_id, orchestration, "correcting", action)
-        if stage in {"corrected", "sanitized"} and not (
+        if stage in {"corrected", "sanitized"} and orchestration.get("workflowVersion") != "v3-fast" and not (
                 directory / "correction-audit-report.json").exists():
             from .correction_audit_agent import APPLY_CHECKPOINT
             action = _agent(
@@ -705,6 +726,11 @@ def next_action(batch_id: str) -> dict:
             if isolated_enabled(manifest):
                 from .topic_review import REPORT_JSON, load_report, controller_selection
                 if not (directory / REPORT_JSON).exists():
+                    from .course_editor import members, report_path
+                    if members(manifest) and not report_path(manifest).is_file():
+                        action = _command(batch_id, "reviewing_topics", "course_editor", [
+                            sys.executable, "-m", "pipeline.course_editor", "--job", batch_id], background=True)
+                        return _set_action(batch_id, orchestration, "reviewing_topics", action)
                     action = _command(batch_id, "reviewing_topics", "topic_review", [
                         sys.executable, "-m", "pipeline.topic_review", "run", "--job", batch_id], background=True)
                     return _set_action(batch_id, orchestration, "reviewing_topics", action)
@@ -2012,7 +2038,7 @@ def main() -> int:
     p.add_argument("--source", required=True)
     p.add_argument("--origin", default="")
     p.add_argument("--ip", default="", help="IP ID 或老师名称；默认陈安逸老师")
-    p.add_argument("--workflow-version", choices=("v1", "v2-test"), default=DEFAULT_WORKFLOW_VERSION,
+    p.add_argument("--workflow-version", choices=("v1", "v2-test", "v3-fast"), default=DEFAULT_WORKFLOW_VERSION,
                    help="新素材默认正式V2，先生成并上传草稿；显式v1保留原流程，旧批次按原版本续跑")
     p.add_argument("--whole-source", action="store_true",
                    help="每个源视频生成恰好一个完整口播选题，保留首句至末句且不改写")

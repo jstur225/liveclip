@@ -214,7 +214,7 @@ def publish_entries(batch_id, rows, entries, *, publication_guard=None):
             publication_guard()
         rid = entry["recordId"]
         path = f"/bitable/v1/apps/{base}/tables/{table}/records/{rid}"
-        before = d.view(d.f._api("GET", path)["record"])
+        before = d.view(d.read_record(batch_id, path))
         if fingerprint(input_row(before)) != entry["rowFingerprint"] or source_identity(batch_id) != entry["sourceIdentity"]:
             raise d.ReviewDraftError("发布草稿字幕前原文或素材已变化")
         state_path = job_dir(batch_id) / "review-draft-subtitle-publish" / f"{rid}-{entry['entryFingerprint'][:20]}.json"
@@ -228,7 +228,7 @@ def publish_entries(batch_id, rows, entries, *, publication_guard=None):
                 publication_guard()
             write_json(state_path, {"attempted": True, "recordId": rid, "entryFingerprint": entry["entryFingerprint"]})
             d.f._api("PUT", path, {"fields": {FIELD: entry["draftContent"]}})
-        after = d.view(d.f._api("GET", path)["record"])
+        after = d.view(d.read_record(batch_id, path))
         if after.get("draftContent") != entry["draftContent"] or input_row(after) != input_row(before):
             raise d.ReviewDraftError("草稿字幕回读不一致，保留审计并停止")
         write_json(state_path, {"attempted": True, "confirmed": True, "recordId": rid, "entryFingerprint": entry["entryFingerprint"]})

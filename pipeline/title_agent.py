@@ -297,7 +297,14 @@ def prepare_review_title(batch_id, candidate, utterances, takeaway, call, *,
                 "reservedTitles": list(reserved_titles)}
     method_fp = title_generation_fingerprint()
     material["titleMethod"] = {"version": title_method.VERSION, "fingerprint": method_fp}
+    manifest = read_manifest(batch_id) if (job_dir(batch_id) / "manifest.json").is_file() else {}
     material["account"] = candidate.get("account", [])
+    if (manifest.get("orchestration") or {}).get("workflowVersion") == "v3-fast":
+        from . import v3_title
+        base = dict(batchId=batch_id, sourceFingerprint=source_fp, formulaLibraryFingerprint=formula_fp)
+        if publish_lexicon is not None:
+            base["publishLexiconFingerprint"] = publish_lexicon.fingerprint
+        return v3_title.prepare(manifest, candidate, utterances, call, task, prompt, material, base, publish_lexicon)
     if publish_lexicon is not None:
         context = "\n".join([takeaway, material["title"] or "", material["shortTitle"] or "",
                              *(row["text"] for row in material["body"])])

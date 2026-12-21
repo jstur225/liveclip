@@ -50,15 +50,33 @@ export function validateStickerVisibleFit(sticker) {
   return true;
 }
 
-export function validateTeacherStickerVisualPolicy(sticker) {
+export const DRAFT_EDITOR_POLICY = "draft-editor-v3";
+
+export function isEditorDraft(clip) {
+  const sticker = clip.teacherSticker;
+  if (sticker?.visualPolicyVersion !== DRAFT_EDITOR_POLICY) return false;
+  if (clip.reviewDraft?.resolution !== "720p" || clip.reviewDraft.humanSubtitlesApproved !== false
+    || clip.reviewDraft.stickerRequired !== true || !Array.isArray(clip.draftSubtitles)
+    || (clip.approvedSubtitles && clip.approvedSubtitles !== clip.draftSubtitles)
+    || !clip.recordId || sticker.recordId !== clip.recordId || sticker.index !== clip.index
+    || !String(sticker.reason || "").trim() || sticker.previewApproval || sticker.briefOcclusionAuthorization
+    || !STICKER_LAYOUT_POLICY.placementOrder.includes(sticker.placementZone)) {
+    throw new Error("自主布局仅适用于对应的720P审核草稿");
+  }
+  return true;
+}
+
+export function validateTeacherStickerVisualPolicy(sticker, clip = null) {
+  const editor = clip?.teacherSticker === sticker && isEditorDraft(clip);
   validateBriefOcclusion(sticker);
   if (sticker.scalePercent !== undefined && !STICKER_LAYOUT_POLICY.scalePercents.includes(sticker.scalePercent)) {
     throw new Error("贴片尺寸须选择100%、90%、80%或70%候选");
   }
   if (sticker.visualPolicyVersion !== undefined) {
-    if (![TEACHER_STICKER_VISUAL_POLICY, REVIEW_DRAFT_VISUAL_POLICY].includes(sticker.visualPolicyVersion)
-      || !STICKER_LAYOUT_POLICY.scalePercents.includes(sticker.scalePercent) || !Number.isInteger(sticker.faceGapPixels)
-      || sticker.faceGapPixels < Math.ceil(Number(sticker.canvasHeight) * STICKER_LAYOUT_POLICY.minimumFaceGapRatio)) {
+    if (!STICKER_LAYOUT_POLICY.scalePercents.includes(sticker.scalePercent)
+      || (!editor && (![TEACHER_STICKER_VISUAL_POLICY, REVIEW_DRAFT_VISUAL_POLICY].includes(sticker.visualPolicyVersion)
+        || !Number.isInteger(sticker.faceGapPixels)
+        || sticker.faceGapPixels < Math.ceil(Number(sticker.canvasHeight) * STICKER_LAYOUT_POLICY.minimumFaceGapRatio)))) {
       throw new Error("老师介绍贴片缺少至少3%画高的下巴净空审核或候选尺寸校验");
     }
     const { nativeWidth, nativeHeight, configuredWidthRatio, canvasWidth, canvasHeight } = sticker;
@@ -69,7 +87,7 @@ export function validateTeacherStickerVisualPolicy(sticker) {
     if (Object.entries(expected).some(([key, value]) => sticker[key] !== value)) {
       throw new Error("贴片尺寸或位置不符合统一比例布局，请重新预检");
     }
-    validateStickerLeftFirst(sticker);
+    if (!editor) validateStickerLeftFirst(sticker);
   }
   const marginRatio = STICKER_LAYOUT_POLICY.subtitleMarginRatios[sticker.subtitleBand];
   if (marginRatio === undefined) throw new Error("字幕固定带已过期，请重新预检");
@@ -77,7 +95,7 @@ export function validateTeacherStickerVisualPolicy(sticker) {
     && sticker.subtitleMarginV !== Math.round(sticker.canvasHeight * marginRatio)) {
     throw new Error("字幕坐标与审核档位不一致，禁止静默下移");
   }
-  if (sticker.subtitleBand === "lowered") {
+  if (!editor && sticker.subtitleBand === "lowered") {
     const proof = sticker.subtitleAdjustment;
     if (!proof || proof.originalPositionRejected !== true || String(proof.reason || "").trim().length < 4
       || !String(proof.previewPath || "").trim() || !/^[a-f0-9]{64}$/i.test(String(proof.previewSha256 || ""))
@@ -90,7 +108,7 @@ export function validateTeacherStickerVisualPolicy(sticker) {
 // No record-specific coordinates or old transparent-padding exemptions.
 export function matchesApprovedDraftStickerStyle(sticker) {
   try {
-    if (sticker.visualPolicyVersion !== REVIEW_DRAFT_VISUAL_POLICY) return false;
+    if (![REVIEW_DRAFT_VISUAL_POLICY, DRAFT_EDITOR_POLICY].includes(sticker.visualPolicyVersion)) return false;
     const expected = proportionalStickerPlacement(sticker, sticker.canvasWidth, sticker.canvasHeight, sticker.placementZone);
     return Object.entries(expected).every(([key, value]) => sticker[key] === value);
   } catch { return false; }
@@ -278,17 +296,18 @@ export function validateSemanticPlan(plan) {
       if (!String(sticker.evidenceFingerprint || "").match(/^[a-fA-F0-9]{64}$/)) {
         throw new Error(`切片 ${item.index} 的老师介绍贴片缺少本视频独立审核证据指纹`);
       }
-      if (!["left", "center", "right"].includes(sticker.subjectPosition)) {
+      const editor = isEditorDraft(item);
+      if (!editor && !["left", "center", "right"].includes(sticker.subjectPosition)) {
         throw new Error(`切片 ${item.index} 的老师介绍贴片缺少有效人物位置判断`);
       }
-      if (!["upper", "middle", "lower", "unknown"].includes(sticker.faceBand)) {
+      if (!editor && !["upper", "middle", "lower", "unknown"].includes(sticker.faceBand)) {
         throw new Error(`切片 ${item.index} 的老师介绍贴片缺少有效人物面部纵向区域`);
       }
-      if (sticker.faceClearance !== "clear" && !validateBriefOcclusion(sticker)) {
+      if (!editor && sticker.faceClearance !== "clear" && !validateBriefOcclusion(sticker)) {
         throw new Error(`切片 ${item.index} 的老师介绍贴片未确认与脸部保留明显空隙`);
       }
       if (!Object.keys(STICKER_LAYOUT_POLICY.subtitleMarginRatios).includes(sticker.subtitleBand)
-        || sticker.subtitleFaceClearance !== "clear") {
+        || (!editor && sticker.subtitleFaceClearance !== "clear")) {
         throw new Error(`切片 ${item.index} 的字幕没有完成逐视频独立定点`);
       }
       const zones = [...STICKER_LAYOUT_POLICY.placementOrder, "left-nearchin", "right-nearchin"];
@@ -302,7 +321,7 @@ export function validateSemanticPlan(plan) {
         || sticker.verticalPlacement !== expectedVerticalPlacement) {
         throw new Error(`切片 ${item.index} 的逐视频固定候选位与实际贴片位置不一致`);
       }
-      validateStickerLeftFirst(sticker);
+      if (!editor) validateStickerLeftFirst(sticker);
       const stickerAssetPath = String(sticker.assetPath || "");
       const approvedStickerPath = (
         /^assets\/teacher-stickers\/[A-Za-z0-9._-]+\.png$/.test(stickerAssetPath)
@@ -335,7 +354,7 @@ export function validateSemanticPlan(plan) {
         throw new Error("近下巴布局必须保留正式成片的原字幕样式");
       }
       if (item.reviewDraft || sticker.visualPolicyVersion !== undefined) {
-        validateTeacherStickerVisualPolicy(sticker);
+        validateTeacherStickerVisualPolicy(sticker, item);
       }
       if (item.reviewDraft && (sticker.subtitleBand !== "standard"
         || Number(sticker.subtitleMarginV) !== Math.round(Number(sticker.canvasHeight) * 0.25))

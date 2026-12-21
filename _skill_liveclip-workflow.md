@@ -13,6 +13,8 @@ metadata:
 
 # LiveClip Workflow Skill
 
+当批次明确登记为 `v3-fast`，按总规范“显式试点”节和 `docs/V3_FAST.md` 执行到 720P 等老师看视频。不要追加旧流程的五维审核、全片复核或逐档贴片净空证明。原有人工确认与正式成片流程不变。
+
 驱动现有LiveClip控制器，将交接就绪的本地素材制作成飞书可审核的选题、草稿与正式视频。消息接收、到件核对和下载由feishu-bot-setup负责；本技能消费它交接的媒体与元数据。
 
 本文件是主提示词唯一正文。Hermes安装目录的SKILL.md仅负责加载本文件，不保存另一份流程。下面的README.md与references/统一按`D:\ai\liveclip\references\hermes-liveclip-workflow\`解析，不是项目根README或其他references。每次加载技能完整读取本文件及必需规范，专题参考按需读取。

@@ -262,12 +262,14 @@ def _api(verb: str, path: str, body: dict = None):
         data = None
     method = verb.upper()
     req = urllib.request.Request(f"{API_ROOT}{path}", data=data, headers=headers, method=method)
-    result = _request_json(req, retry_read=method == "GET")
+    # The Base record search is a read-only POST. Never replay create, update or upload.
+    read_only = method == "GET" or (method == "POST" and path.split("?", 1)[0].endswith("/records/search"))
+    result = _request_json(req, retry_read=read_only)
     code = result.get("code")
     if code == 0:
         return result.get("data", {})
     hint = KNOWN_ERRORS.get(code, "")
-    transient = (method == "GET" and (
+    transient = (read_only and (
         code in READ_RETRY_CODES
         or result.get("http_status") in READ_RETRY_HTTP_STATUSES))
     raise FeishuApiError(f"飞书 {verb} {path} 失败：{code} {result.get('msg')} {hint}",
@@ -729,6 +731,41 @@ def _delete_batch_records(batch_id: str) -> int:
     return len(ids)
 
 
+def _publish_editor_rows(batch_id, records, table_path):
+    """Recover a lost create response by matching the current round on Feishu."""
+    from .core.execution_lock import execution_lock
+    from .isolated_agent import fingerprint
+    from .review_draft import fetch_records
+    from .topic_rounds import record_batch_key
+    root = job_dir(batch_id)
+    receipt = root / ("v3-push-" + fingerprint(record_batch_key(batch_id))[:20] + ".json")
+    expected = {int(r["fields"][COL_INDEX]):r["fields"] for r in records}
+    if len(expected) != len(records):
+        raise FeishuError("本轮选题序号重复")
+    with execution_lock(receipt.with_suffix(".guard")):
+        def read_back():
+            found = {}
+            for remote in fetch_records(batch_id):
+                fields = remote["fields"]
+                index = int(fields[COL_INDEX])
+                if index not in expected:
+                    continue  # A separate exception row can belong to this round.
+                if index in found or any(_text_field(fields.get(k)) != _text_field(expected[index].get(k))
+                                         for k in (COL_CONTENT, COL_TITLE, "U编号区间")):
+                    raise FeishuError(f"D{index} 已有重复行或人工变更，保留现场")
+                found[index] = remote
+            return found
+
+        found = read_back()
+        if not found and not receipt.exists():
+            write_json(receipt, {"requested":fingerprint(records)})
+            _api("POST", f"{table_path}/records/batch_create", {"records":records})
+            found = read_back()
+        if set(found) != set(expected):
+            raise FeishuError("飞书新增结果尚未完整回读，保留断点，禁止重复新增")
+        return [found[i] for i in expected]
+
+
 def cmd_push(batch_id: str, replace: bool = False) -> int:
     manifest = require_stage(batch_id, "planned")
     from .isolated_topics import enabled as isolated_enabled
@@ -777,9 +814,16 @@ def cmd_push(batch_id: str, replace: bool = False) -> int:
     plan = read_json(plan_path)
     require_current_round(read_manifest(batch_id), *plan)
     publish_lexicon = load_publish_lexicon()
+    editor = (manifest.get("orchestration") or {}).get("workflowVersion") == "v3-fast"
     try:
+        display_context = None
+        if editor:
+            from .v3_display import resolve
+            display_context = resolve(batch_id, read_json(d / "semantic-source.json")["result"]["utterances"],
+                                      snapshot=publish_lexicon)
         plan, rows, publish_changes = normalize_generated_plan_rows(
             plan, rows, publish_lexicon,
+            display_context=display_context,
             approved_content_corrections=((manifest or {}).get(
                 "publicationDisplayCorrections") or {}).get("changes", []))
     except PublishTextPolicyError as error:
@@ -795,6 +839,8 @@ def cmd_push(batch_id: str, replace: bool = False) -> int:
     account_type = _account_field_type(_selection_fields(base_token, table_id))
     records = [{"fields": _record_fields({**r, "batchId": batch_id}, batch_id, account_type=account_type)}
                for r in rows]
+    if editor and replace:
+        raise FeishuError("V3 按批次回读已有记录，不允许替换人工记录")
     if replace:
         deleted = _delete_batch_records(batch_id)
         print(f"[push] --replace：删除旧行 {deleted} 条")
@@ -827,6 +873,8 @@ def cmd_push(batch_id: str, replace: bool = False) -> int:
             raise FeishuError("总控待选写入后回读不一致")
         row["status"] = confirmed["status"]
         created = [{"record_id": record_id}]
+    elif editor:
+        created = _publish_editor_rows(batch_id, records, table_path)
     else:
         resp = _api("POST", f"{table_path}/records/batch_create", {"records": records})
         created = resp.get("records", [])

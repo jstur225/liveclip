@@ -8,6 +8,7 @@ import { tmpdir } from "node:os";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import { verifyBriefOcclusionFile } from "../packages/newcut-core/src/sticker-brief-occlusion.mjs";
+import { isEditorDraft } from "../packages/newcut-core/src/contracts.mjs";
 import {
   allTimedWords,
   applyBoundaryPadding,
@@ -476,6 +477,7 @@ function assFilter(assPath) {
 async function resolveTeacherSticker(clip, video, assPath, sourcePath) {
   const value = clip.teacherSticker;
   if (!value) return null;
+  const editor = isEditorDraft(clip);
   await verifyBriefOcclusionFile(value, PROJECT_ROOT);
   const previewFit = validatePreviewApproval(value, clip);
   if (previewFit) { verifyPreviewAss(value, assPath); verifyPreviewSource(value, sourcePath); }
@@ -487,10 +489,10 @@ async function resolveTeacherSticker(clip, video, assPath, sourcePath) {
   }
   const allowedSubtitleBands = Object.keys(STICKER_LAYOUT_POLICY.subtitleMarginRatios);
   if (!allowedSubtitleBands.includes(value.subtitleBand)
-    || value.subtitleFaceClearance !== "clear") {
+    || (!editor && value.subtitleFaceClearance !== "clear")) {
     throw new Error(`切片 ${clip.index} 的字幕没有完成逐视频独立定点`);
   }
-  if (!["left", "center", "right"].includes(value.subjectPosition)) {
+  if (!editor && !["left", "center", "right"].includes(value.subjectPosition)) {
     throw new Error(`切片 ${clip.index} 的老师介绍贴片缺少有效人物位置判断`);
   }
   if (!["left-middle", "right-middle", "left-nearchin", "right-nearchin"]
@@ -504,7 +506,7 @@ async function resolveTeacherSticker(clip, video, assPath, sourcePath) {
     || value.verticalPlacement !== expectedVerticalPlacement) {
     throw new Error(`切片 ${clip.index} 的逐视频固定候选位与实际贴片位置不一致`);
   }
-  validateStickerLeftFirst(value);
+  if (!editor) validateStickerLeftFirst(value);
   const assetPath = resolve(PROJECT_ROOT, String(value.assetPath || ""));
   const relativeLegacyAsset = relative(TEACHER_STICKER_DIR, assetPath);
   const relativeMaterialAsset = relative(TEACHER_MATERIAL_DIR, assetPath)
@@ -559,13 +561,13 @@ async function resolveTeacherSticker(clip, video, assPath, sourcePath) {
     const fingerprint = createHash("sha256").update(JSON.stringify(clip.approvedSubtitles.map(x => x.text))).digest("hex");
     if (fingerprint !== proof.approvedTextFingerprint) throw new Error("贴片ASS预检与人工终稿字幕不一致");
   }
-  if (value.visualPolicyVersion !== TEACHER_STICKER_VISUAL_POLICY) {
+  if (!editor && value.visualPolicyVersion !== TEACHER_STICKER_VISUAL_POLICY) {
     throw new Error("贴片布局规则已过期，请重新prepare并审核");
   }
   {
-    validateTeacherStickerVisualPolicy(value);
+    validateTeacherStickerVisualPolicy(value, clip);
   }
-  if (value.subtitleBand === "lowered") {
+  if (!editor && value.subtitleBand === "lowered") {
     const proof = value.subtitleAdjustment;
     const preview = await readFile(resolve(PROJECT_ROOT, proof.previewPath));
     if (createHash("sha256").update(preview).digest("hex") !== proof.previewSha256) {

@@ -20,10 +20,10 @@ from pipeline.correction_lexicon import build_snapshot
 from pipeline.core.utils import read_json, write_json
 
 
-def source(count=8, step=19000):
+def source(count=8, step=19000, opening=()):
     rows = []
     for i in range(count):
-        text = f"团队分工与成交方法第{i + 1}步需要明确执行责任。"
+        text = opening[i] if i < len(opening) else f"团队分工与成交方法第{i + 1}步需要明确执行责任。"
         rows.append({"start_time": i * step, "end_time": i * step + 4000, "text": text,
             "words": [{"text": char, "start_time": i * step + int(4000 * j / len(text)),
                        "end_time": i * step + int(4000 * (j + 1) / len(text))}
@@ -115,6 +115,150 @@ def batch(tmp_path, monkeypatch):
 def generate(batch):
     batch_id, _ = batch
     return producer.run(batch_id, execute=lambda *_: receipt("producer-1", {"proposals": [candidate()]}))
+
+
+@pytest.fixture
+def offline_title_media(monkeypatch):
+    # The queue fixtures contain byte markers instead of decodable videos.
+    from pipeline import v3_title
+    monkeypatch.setattr(v3_title, "_video_geometry", lambda _: {"orientation":"portrait","maxTitleLines":2})
+    def preflight(m, c, source, title, raw, geometry):
+        lines, phrase = v3_title.draft_editor.title_layout(title, raw, geometry["maxTitleLines"])
+        return {"lines":lines, "highlightPhrase":phrase}
+    monkeypatch.setattr(v3_title, "preflight", preflight)
+
+
+@pytest.mark.parametrize("staged",[True,False])
+def test_v3_cross_source_editor_only_titles_winners(batch, monkeypatch, tmp_path, offline_title_media, staged):
+    from pipeline import course_editor as editor, fast_topics, fast_queue
+    monkeypatch.setattr(titles, "load_publish_lexicon", lambda: build_snapshot([], fetched_at="test"))
+    batches = []
+    for name in ("morning", "afternoon"):
+        file = tmp_path / (name + ".mp4")
+        file.write_bytes(name.encode())
+        b = workflow.ingest(str(file), workflow_version="v3-fast")["batchId"]
+        assert editor.members(jobs.read_manifest(b)) == (b,)
+        if not staged:
+            policy = jobs.read_manifest(b)["isolatedTopics"]
+            policy.pop("stagedEditor")
+            jobs.update_manifest(b, isolated_topics=policy)
+        batches.append(b)
+    editor.bind_new_jobs(batches)
+    calls = []
+    first, second = batches
+    def execute(folder, task, prompt, material, **kwargs):
+        calls.append((folder.name, task))
+        if task.startswith("fast-long-"):
+            result = receipt("long-" + folder.name, {"proposals":[], "noCandidatesReason":"原稿已经完整"})
+            result.update(model=transport.FAST_MODEL,
+                          inputFingerprint=transport.fingerprint(dict(instructions=prompt, material=material)))
+            write_json(folder / "isolated-tasks" / (task + ".json"), result)
+            return result
+        if task.startswith("fast-"):
+            p = dict(candidate(), evidenceIndex=1, quote="团队分工")
+            proposals = [p]
+            if folder.name == second:
+                proposals.append(dict(candidate(2,4,7), evidenceIndex=4, quote="团队分工",
+                                      coreViewpoint="团队分工的责任落到个人"))
+            return receipt("producer-" + folder.name, {"proposals": proposals})
+        if task.startswith("course-editor-"):
+            assert folder.name == first and len(material["sources"]) == 2
+            assert len(material["sources"]["2"]) == 8
+            assert [p[0] for p in material["candidates"]] == [1, 2, 3]
+            assert "selectionReason" not in str(material)
+            result = receipt("independent", {"items": [[3,True,5,"给出了明确的分工方法",None],
+                [1,False,0,"另一条把责任说明得更清楚",3],[2,False,2,"缺乏完整案例",None]]})
+            if staged:
+                assert task.startswith("course-editor-first-")
+                assert not any(t.startswith("fast-long-") for _,t in calls)
+                for row in result["result"]["items"]:
+                    row.append(5)
+            result.update(model=transport.FAST_MODEL,
+                          inputFingerprint=transport.fingerprint(dict(instructions=prompt,material=material)))
+            write_json(folder / "isolated-tasks" / (task + ".json"), result)
+            return result
+        assert folder.name == second and task == "title-0002"
+        return receipt("title", {"proposals":[dict(topicIndex=2, title="团队分工先明确责任",
+            shortTitle="明确分工",formulaId=61,evidence="团队分工",reason="标题对应原文的执行责任")]})
+    for b in batches:
+        d = jobs.job_dir(b)
+        jobs.update_manifest(b, stage="corrected")
+        write_json(d / "semantic-source.json", {"result":{"utterances":source()}})
+        write_json(d / "correction-audit-report.json", {"appliedCount": 0})
+        fast_topics.run(b, execute=execute)
+        assert workflow.next_action(b)["step"] == "course_editor"
+        with pytest.raises(transport.IsolatedAgentError, match="尚未完成"):
+            review.run(b, execute=execute)
+    real_run = editor.run
+    monkeypatch.setattr(editor, "run", lambda b: real_run(b, execute=execute))
+    def runner(b, *, defer_editor, **kw):
+        if defer_editor:
+            return fast_queue.run_job(b, defer_editor=True)
+        assert workflow.next_action(b)["step"] == "topic_review"
+        review.run(b,execute=execute)
+        return "reviewed"
+    assert fast_queue.run_queue(batches, runner=runner) == []
+    assert len(calls) == 6 and calls[-1] == (second, "title-0002")
+    assert sum(task.startswith("fast-long-") for _,task in calls) == 2
+    summary = fast_queue.status(second)["courseEditor"]
+    assert (summary["courseCandidates"], summary["coursePassed"]) == (3, 1)
+    assert (summary["candidates"], summary["passed"]) == (2, 1)
+    rejected = review.load_report(first)
+    assert rejected["counts"] == {"pass":0,"reject":1,"needs_human":0}
+    assert not review.production_candidates(first, rejected)
+    assert workflow.next_action(first)["step"] == "review_exceptions"
+    assert feishu.cmd_review_exceptions(first) == 0
+    shown, = read_json(jobs.job_dir(first)/"topic-review-display-rows.json")["rows"]
+    assert shown["status"] == "AI弃选" and "afternoon.mp4 D2" in shown["aiReviewOpinion"]
+    assert workflow.next_action(first)["step"] == "topic_review_exception"
+    assert feishu.cmd_review_exceptions(second) == 0
+    titles.apply_proposals(second)
+    review.require_plan_review(second)
+    plan, = read_json(jobs.job_dir(second)/"semantic-plan.json")
+    assert plan["index"] == 2
+    approved = review.load_report(second)
+    assert approved["courseEditor"] == rejected["courseEditor"]
+    assert approved["items"][1]["bodyReview"]["evidence"][0]["index"] == 5
+    path = editor.report_path(jobs.read_manifest(first))
+    altered = read_json(path)
+    altered["items"][0][1] = not altered["items"][0][1]
+    write_json(path,altered)
+    with pytest.raises(transport.IsolatedAgentError, match="收据"):
+        review.require_plan_review(second)
+
+
+def test_v3_optional_details_never_block_title_and_local_plan(batch, monkeypatch, offline_title_media):
+    from pipeline import fast_topics
+    from pipeline.topics_local import NO_HIGHLIGHT_MARKER
+    monkeypatch.setattr(titles, "load_publish_lexicon", lambda: build_snapshot([], fetched_at="test"))
+    batch_id, directory = batch
+    rows = source(opening=["我想问一下啊。"] * 2)
+    write_json(directory / "semantic-source.json", {"result":{"utterances":rows}})
+    jobs.update_manifest(batch_id, orchestration={"workflowVersion":"v3-fast"},
+                         isolated_topics=dict(producer.POLICY, editorVersion="v3-fast",
+                                              openingSearch=False, fiveDimensionReview=False))
+    raw = dict(candidate(), evidenceIndex=2, quote="团队分工", keywords=["销售能力"],
+               hook=dict(startUtteranceIndex=1, endUtteranceIndex=2, reason="过长的原话片头"))
+    calls = []
+    def execute(_, task, prompt, material, **kwargs):
+        calls.append(task)
+        if task.startswith("fast-"):
+            assert "candidate" not in material
+            return receipt("editor", {"proposals":[raw]})
+        assert task == "title-0001"
+        return receipt("title", {"proposals":[dict(topicIndex=1, title="团队分工先明确责任",
+            shortTitle="明确分工",formulaId=61,evidence="团队分工",reason="标题对应原文的执行责任")]})
+    assert fast_topics.run(batch_id, execute=execute)["candidateCount"] == 1
+    report = review.run(batch_id, execute=execute)
+    assert report["counts"]["pass"] == 1
+    titles.apply_proposals(batch_id)
+    review.require_plan_review(batch_id)
+    assert len(calls) == 2
+    plan, = read_json(directory / "semantic-plan.json")
+    row, = read_json(directory / "feishu-rows.json")["rows"]
+    assert plan["hook"] is None and plan["keywords"] == []
+    assert plan["startUtteranceIndex"] == 0 and plan["endUtteranceIndex"] == 3
+    assert row["highlightContent"] == NO_HIGHLIGHT_MARKER
 
 
 def test_suspected_punctuation_break_does_not_stop_isolated_topic_generation(batch):

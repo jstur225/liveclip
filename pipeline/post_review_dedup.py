@@ -4,15 +4,21 @@ from __future__ import annotations
 from .isolated_agent import IsolatedAgentError, fingerprint, input_bytes
 from .isolated_topics import source_rows
 from .topic_agent import _overlap_ratio, _spoken_key
+from .topic_editorial_policy import COMPARISON_RULES
 
-INSTRUCTIONS = """你是未参加选题、修复和内容评分的独立去重核验者。只根据提供的连续原话比较两条切片的观看价值。
+LEGACY_INSTRUCTIONS = """你是未参加选题、修复和内容评分的独立去重核验者。只根据提供的连续原话比较两条切片的观看价值。
 完整故事与独立分点、不同相邻分点组合可以共存；不能只因重叠或长短不同就淘汰。
 若只是相同意思换措辞、加减尾句，且没有不同的观看收获，应只保留已有候选。
 若保留新候选，明确指出它比已有候选多了什么独立内容、对象或收获；不得仅写“没有前序候选”。
 不改正文、标题、账号或开头，不根据已有评分作判断。返回JSON：
 {"keepNew":true或false,"reason":"至少8字，具体说明观看价值差异或重复原因",
 "evidence":[{"index":提供的全局U编号,"quote":"该U原文连续引语"}]}。必须有原文证据。"""
-RULES_FP = fingerprint({"version": 1, "instructions": INSTRUCTIONS})
+LEGACY_RULES_FP = fingerprint({"version": 1, "instructions": LEGACY_INSTRUCTIONS})
+INSTRUCTIONS = LEGACY_INSTRUCTIONS.replace(
+    "完整故事与独立分点、不同相邻分点组合可以共存；不能只因重叠或长短不同就淘汰。",
+    "同一问题默认只留一个版本；整体与局部并存须有不同具体问题或独立案例及额外发布价值。"
+) + COMPARISON_RULES
+RULES_FP = fingerprint({"version": 2, "instructions": INSTRUCTIONS})
 
 
 def bounds(candidate):
@@ -92,7 +98,7 @@ def finalize(decisions, originals, utterances, call, *, budget):
             if explanations:
                 candidate["overlapReason"] = "；".join(filter(None, [candidate.get("overlapReason"), *explanations]))
             kept.append(item)
-    return {"postReviewDedupVersion": 1, "postReviewDedupFingerprint": RULES_FP}
+    return {"postReviewDedupVersion": 2, "postReviewDedupFingerprint": RULES_FP}
 
 
 def validate_audit(report, utterances):
@@ -101,7 +107,9 @@ def validate_audit(report, utterances):
         if has_audit:
             raise IsolatedAgentError("返工后去重缺少策略审计")
         return
-    if report.get("postReviewDedupVersion") != 1 or report.get("postReviewDedupFingerprint") != RULES_FP:
+    version = report.get("postReviewDedupVersion")
+    expected = {1: LEGACY_RULES_FP, 2: RULES_FP}
+    if type(version) is not int or version not in expected or report.get("postReviewDedupFingerprint") != expected[version]:
         raise IsolatedAgentError("返工后去重策略已变化")
     kept = {}
     for item in report["items"]:

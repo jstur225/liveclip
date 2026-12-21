@@ -62,12 +62,12 @@ def prepare(batch_id, review_dir=None, record_ids=None, layout_file=None):
     return task
 
 
-def _validate_task(batch_id, task, plans, manifest):
+def _validate_task(batch_id, task, plans, manifest, *, source=None):
     if (task.get("batchId") != batch_id or task.get("policyVersion") != POLICY_VERSION
             or task.get("humanSubtitlesApproved") is not False
             or task.get("taskFingerprint") != _task_fingerprint(task)
             or task.get("inputPlanFingerprint") != fingerprint(plans)
-            or task.get("sourceIdentity") != draft.source_identity(batch_id)
+            or task.get("sourceIdentity") != (source or draft.source_identity(batch_id))
             or task.get("videoGeometry") != titles._video_geometry(manifest)):
         raise draft.ReviewDraftError("草稿标题布局输入或规则已变，请重新prepare并审核")
 
@@ -94,12 +94,12 @@ def apply(batch_id, dry_run=False):
     return result
 
 
-def apply_to_plans(batch_id, plans, manifest):
+def apply_to_plans(batch_id, plans, manifest, *, source=None):
     directory = job_dir(batch_id)
     if not (directory / SELECTION).is_file():
         raise draft.ReviewDraftError("V2草稿须先完成标题语义布局，再做贴片预检和编码")
     task = read_json(directory / TASK)
-    _validate_task(batch_id, task, plans, manifest)
+    _validate_task(batch_id, task, plans, manifest, source=source)
     selected = read_json(directory / SELECTION)
     if (selected.get("humanSubtitlesApproved") is not False
             or selected.get("layoutFingerprint") != fingerprint(selected.get("items"))):

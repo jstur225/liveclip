@@ -28,7 +28,7 @@ RUNNING_STATES = {"preparing_review_drafts", "planning_review_draft_stickers",
 
 
 def enabled(manifest):
-    return (manifest.get("orchestration") or {}).get("workflowVersion", "v1") == VERSION
+    return (manifest.get("orchestration") or {}).get("workflowVersion", "v1") in (VERSION, "v3-fast")
 
 
 def state_path(manifest):
@@ -202,23 +202,29 @@ def next_action(batch_id, manifest):
     """Emit existing commands/visual tasks, then stop for video-based review."""
     from .workflow import _agent, _command, _result
     from . import review_draft_sticker as stickers
+    fast = manifest["orchestration"].get("workflowVersion") == "v3-fast"
+    label = "V3" if fast else "正式V2"
     if (job_dir(batch_id) / LOCK).exists() or (job_dir(batch_id) / ".review-draft.lock").exists():
         return _result("wait_human", batch_id, "rendering_review_drafts", "formal_v2_running",
-                       "正式V2草稿任务正在执行，等待本次执行完成。", waitingFor="running_process")
+                       f"{label}草稿任务正在执行，等待本次执行完成。", waitingFor="running_process")
     state = load_state(manifest)
     if not state or state["phase"] not in {"ready", "uploaded"}:
         return _command(batch_id, "preparing_review_drafts", "formal_v2_prepare_drafts",
                         [sys.executable, "-m", "pipeline.formal_v2", "prepare", "--job", batch_id],
-                        "正式V2：自动独立清理草稿字幕、回填并执行60秒正文检查。", background=True)
+                        f"{label} 正在清理草稿字幕、回填并执行60秒正文检查。", background=True)
     if state["phase"] == "uploaded" or not state["passedRecordIds"]:
         count = len(state.get("uploadedOutputs", []))
-        reply = (f"正式V2已上传{count}条720P审核草稿。老师和剪辑请看视频审核，修改飞书“内容”；"
+        reply = (f"{label}已上传{count}条720P审核草稿。老师和剪辑请看视频审核，修改飞书“内容”。"
                  "选题通过后发送“选题好了”，字幕确认后发送“字幕精修好了”，再按原正式流程制作1080P视频。"
-                 if count else "正式V2本轮没有可输出的草稿：无AI通过项或清理后正文均不足60秒；检查审核意见后决定下一步。")
+                 if count else f"{label}本轮没有可输出的草稿。请查看审核意见和清理后的正文时长。")
         return _result("wait_human", batch_id, "waiting_topic_review", "formal_v2_video_review", reply,
                        waitingFor="teacher", draftCount=count, humanSubtitlesApproved=False,
                        reportFile=str(state_path(manifest)))
     ids = state["passedRecordIds"]
+    if fast:
+        return _command(batch_id, "rendering_review_drafts", "fast_draft_delivery",
+                        [sys.executable, "-m", "pipeline.draft_delivery", "--job", batch_id, "--publish"],
+                        "逐条选择布局，生成并回读带贴片的审核草稿。", background=True)
     from . import review_draft_title_layout as title_layout
     if not title_layout.ready(batch_id, ids):
         action = _agent(batch_id, "planning_review_draft_titles", "formal_v2_draft_titles",
