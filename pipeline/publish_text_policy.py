@@ -269,7 +269,8 @@ def apply_approved_content_display_corrections(
 
 def normalize_generated_plan_rows(plan: list[dict], rows: list[dict],
                                   snapshot: LexiconSnapshot, *,
-                                  approved_content_corrections: list[dict] | None = None
+                                  approved_content_corrections: list[dict] | None = None,
+                                  display_context: dict | None = None
                                   ) -> tuple[list[dict], list[dict], list[dict]]:
     """Normalize all generated publishing metadata before the first Feishu push."""
     normalized_plan = copy.deepcopy(plan)
@@ -317,10 +318,27 @@ def normalize_generated_plan_rows(plan: list[dict], rows: list[dict],
                 str(row.get("content") or ""), approved_content_corrections,
                 snapshot.known, index=index)
             changes.extend(content_changes)
+        if display_context:
+            from .v3_display import render
+            for field in ("content", "highlightContent"):
+                before = row.get(field)
+                if not before:
+                    continue
+                row[field] = render(before, display_context)
+                for line in before.splitlines():
+                    if line in display_context:
+                        entry = display_context[line]
+                        changes.append(dict(index=index, field=field, before=line, after=entry["after"],
+                                            utteranceIndex=entry["u"], decisions=entry["decisions"]))
 
     residuals = scan_publish_fields(
         normalized_rows,
         {"内容": "content", "高光片段": "highlightContent"}, snapshot)
+    if residuals and display_context:
+        from .v3_display import retained
+        for row in residuals:
+            row["matches"] = [m for m in row["matches"] if not retained(m, display_context)]
+        residuals = [r for r in residuals if r["matches"]]
     if residuals:
         details = "\n".join(
             f"D{x['index']} {x['field']}："

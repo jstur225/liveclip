@@ -215,6 +215,9 @@ def generate_whole_source(batch_id: str, task: dict, *, execute=run_task) -> tup
 
 def run(batch_id: str, *, execute=run_task) -> dict:
     manifest = read_manifest(batch_id)
+    if manifest.get("orchestration", {}).get("workflowVersion") == "v3-fast":
+        from .fast_topics import run as fast_run
+        return fast_run(batch_id, execute=execute)
     if not enabled(manifest) or manifest.get("stage") not in {"corrected", "sanitized"}:
         raise IsolatedAgentError("独立选题要求已启用的新流程且处于 corrected/sanitized")
     from .subtitle_adjudication import prepare_job

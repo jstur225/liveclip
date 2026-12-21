@@ -5,6 +5,8 @@ description: 长视频本地处理流水线。SenseVoice、本地纠错、选题
 
 # liveclip
 
+显式试点 `v3-fast` 的入口见 `docs/V3_FAST.md`。默认新素材和存量批次保持原流程。
+
 本文件是项目概览；业务总规范见 `docs/LIVECLIP_WORKFLOW.md`，执行协议见 `HERMES.md`。Hermes技能主提示词的唯一维护源是 `_skill_liveclip-workflow.md`，配套资料在 `references/hermes-liveclip-workflow/`，Hermes安装位置仅保留指向维护源的加载入口；`scripts/sync_liveclip_workflow_skill.py`安装/检查入口，不再复制提示词正文。本文件不与主提示词逐字同步。Hermes拥有自主排障、局部技术修复和验证后审计恢复权限，具体见HERMES及总规范，人工审核节点保持。
 
 原正式制作主干（V1与V2共用）：

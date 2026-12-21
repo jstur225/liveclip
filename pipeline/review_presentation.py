@@ -41,6 +41,8 @@ def brief_acceptance_reason(item: dict) -> str:
 
 def brief_rejection_reason(item: dict) -> str:
     """Summarize actual gate blockers, never a model summary that may say '要'."""
+    if item.get("editorVersion") == "v3-fast" and item["decision"] == "reject":
+        return item["bodyReview"]["reason"]
     if item.get("titleFailure"):
         reason = "正文通过，标题返工后仍未通过校验。" + item["titleFailure"]["reason"]
         return reason if len(reason) <= 80 else reason[:79] + "…"
@@ -92,6 +94,15 @@ def brief_rejection_reason(item: dict) -> str:
 
 
 def presentation(item: dict, report: dict, utterances: list) -> dict:
+    if item.get("editorVersion") == "v3-fast":
+        c = item["effectiveCandidate"]
+        e = item["bodyReview"]["evidence"][0]
+        stamp = ms_to_clock(utterances[e["index"]]["start_time"], with_ms=False)
+        note = item.get("titleFailure", {}).get("reason") or item["bodyReview"]["reason"]
+        if c.get("draftTitleOnly"):
+            note = "审核草稿使用临时题名，正式发布前请重新拟题。\n" + note
+        return {"aiReviewVerdict": verdict_label(item),
+                "aiReviewOpinion": f"{note}\n[{stamp}] {e['quote']}"}
     if item.get("bodyReview"):
         body = item["bodyReview"]
         body_dimensions = body.get("dimensions")

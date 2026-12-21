@@ -9,13 +9,84 @@ import subprocess
 import tempfile
 import time
 import uuid
+from contextlib import contextmanager, ExitStack
 
 from .core.utils import read_json, write_json
 from .core.execution_lock import execution_lock, ExecutionLocked
 from .isolated_worker import PROVIDER_FAILURE_REASONS
 
 MAX_INPUT_BYTES = 24000
+FAST_MODEL = "gpt-6.3-astra"
 PROVIDER_RETRY_DELAY_SECONDS = {"timeout": 2, "overloaded": 15, "server_error": 5}
+
+
+def fast_root(directory):
+    for base in (directory, *directory.parents):
+        path = base / "manifest.json"
+        if path.is_file():
+            return base if (read_json(path).get("orchestration") or {}).get("workflowVersion") == "v3-fast" else None
+        if base.name == "jobs":
+            break
+    return None
+
+
+def fast_job(directory):
+    return fast_root(directory) is not None
+
+
+def _older_waiter(ticket):
+    for other in ticket.parent.glob("*.waiting"):
+        if other.name >= ticket.name:
+            continue
+        try:
+            # A crashed worker cannot hold its OS lease. Ignore its old marker.
+            with execution_lock(other.with_suffix(".guard")):
+                pass
+        except ExecutionLocked:
+            if other.exists():
+                return True
+    return False
+
+
+@contextmanager
+def resource_slot(folder, capacity):
+    """Admit queued workers in arrival order across jobs and processes."""
+    ticket = folder / f"{time.time_ns():020d}-{uuid.uuid4().hex}.waiting"
+    with ExitStack() as stack:
+        with execution_lock(ticket.with_suffix(".guard"), legacy=ticket):
+            while True:
+                if _older_waiter(ticket):
+                    time.sleep(.2)
+                    continue
+                for index in range(capacity):
+                    try:
+                        stack.enter_context(execution_lock(folder / f"{index}.guard"))
+                        break
+                    except ExecutionLocked:
+                        continue
+                else:
+                    time.sleep(.2)
+                    continue
+                break
+        yield
+
+
+@contextmanager
+def model_slot(directory, task_id):
+    root = fast_root(directory)
+    if not root:
+        yield
+        return
+    queued = time.time()
+    with resource_slot(root.parent / ".v3-models", 3):
+        started = time.time()
+        outcome = "failed"
+        try:
+            yield
+            outcome = "ok"
+        finally:
+            write_json(root / "v3-timing" / f"{uuid.uuid4().hex}.json",
+                       {"task":task_id, "queued":queued, "started":started, "finished":time.time(), "outcome":outcome})
 
 
 class IsolatedAgentError(RuntimeError):
@@ -39,17 +110,18 @@ def input_bytes(instructions: str, material: dict) -> int:
 
 
 def _execute_task(directory: Path, task_id: str, instructions: str, material: dict,
-             *, max_input_bytes: int = MAX_INPUT_BYTES) -> dict:
+             *, max_input_bytes: int = MAX_INPUT_BYTES, validate_result=None) -> dict:
     if not task_id or any(c not in "abcdefghijklmnopqrstuvwxyz0123456789-_" for c in task_id):
         raise IsolatedAgentError("任务标识不合法")
     if input_bytes(instructions, material) > max_input_bytes:
         raise IsolatedAgentError(f"{task_id} 输入超过 {max_input_bytes} UTF-8 字节预算；必须拆分，禁止截断")
     request = {"instructions": instructions, "material": material}
+    fast = fast_job(directory)
     input_fp = fingerprint(request)
     path = directory / "isolated-tasks" / f"{task_id}.json"
     if path.exists():
         cached = read_json(path)
-        if (cached.get("inputFingerprint") == input_fp
+        if (cached.get("inputFingerprint") == input_fp and (not fast or cached.get("model") == FAST_MODEL)
                 and cached.get("executionPolicy") == "fresh-hermes-no-tools-v1"
                 and cached.get("sessionId") and isinstance(cached.get("result"), dict)):
             return cached
@@ -68,13 +140,17 @@ def _execute_task(directory: Path, task_id: str, instructions: str, material: di
             "executionPolicy": "fresh-hermes-no-tools-v1", "errorType": error_type,
             "seconds": round(time.monotonic() - started, 2), **(extra or {})})
     # The model gets no filesystem tools; an empty cwd also prevents project prompt discovery.
-    with tempfile.TemporaryDirectory(prefix="liveclip-agent-", ignore_cleanup_errors=True) as scratch:
+    with model_slot(directory, task_id), tempfile.TemporaryDirectory(prefix="liveclip-agent-", ignore_cleanup_errors=True) as scratch:
+        started = time.monotonic()
         try:
             process = subprocess.run(
                 [hermes_python, str(worker)], input=json.dumps(request, ensure_ascii=False),
                 capture_output=True, text=True, encoding="utf-8", cwd=scratch,
-                timeout=int(os.environ.get("LIVECLIP_AGENT_TIMEOUT_SECONDS", "300")),
-                env={**os.environ, "PYTHONIOENCODING": "utf-8"}, check=False)
+                timeout=int(os.environ.get("LIVECLIP_COURSE_EDITOR_TIMEOUT_SECONDS", "900")
+                            if task_id.startswith("course-editor-")
+                            else os.environ.get("LIVECLIP_AGENT_TIMEOUT_SECONDS", "300")),
+                env={**os.environ, "PYTHONIOENCODING": "utf-8",
+                     **({"LIVECLIP_AGENT_MODEL": FAST_MODEL, "LIVECLIP_AGENT_MAX_OUTPUT_TOKENS": "16000"} if fast else {})}, check=False)
         except subprocess.TimeoutExpired:
             # subprocess.run kills and waits for the timed-out worker before
             # returning here, so the task lock can safely cover one fresh retry.
@@ -117,16 +193,20 @@ def _execute_task(directory: Path, task_id: str, instructions: str, material: di
     except (ValueError, TypeError):
         raise IsolatedAgentError(f"{task_id} 没有返回有效 JSON 收据") from None
     if (receipt.get("sessionId") != request["sessionId"]
+            or (fast and receipt.get("model") != FAST_MODEL)
             or receipt.get("inputFingerprint") != input_fp
             or receipt.get("executionPolicy") != "fresh-hermes-no-tools-v1"
             or not isinstance(receipt.get("result"), dict)):
         raise IsolatedAgentError(f"{task_id} 会话或输入收据不匹配")
+    if validate_result is not None:
+        # An incomplete course decision must not become a permanent cache hit on resume.
+        validate_result(receipt["result"])
     write_json(path, receipt)
     return receipt
 
 
 def run_task(directory: Path, task_id: str, instructions: str, material: dict,
-             *, max_input_bytes: int = MAX_INPUT_BYTES) -> dict:
+             *, max_input_bytes: int = MAX_INPUT_BYTES, validate_result=None) -> dict:
     if not task_id or any(c not in "abcdefghijklmnopqrstuvwxyz0123456789-_" for c in task_id):
         raise IsolatedAgentError("任务标识不合法")
     folder = directory / "isolated-tasks"
@@ -137,13 +217,15 @@ def run_task(directory: Path, task_id: str, instructions: str, material: dict,
     try:
         with execution_lock(folder / f"{task_id}.guard", legacy=lock):
             try:
-                return _execute_task(directory, task_id, instructions, material, max_input_bytes=max_input_bytes)
+                return _execute_task(directory, task_id, instructions, material, max_input_bytes=max_input_bytes,
+                                     validate_result=validate_result)
             except _ProviderFailure as error:
                 if error.retry_delay is None:
                     raise
                 time.sleep(error.retry_delay)
             try:
-                return _execute_task(directory, task_id, instructions, material, max_input_bytes=max_input_bytes)
+                return _execute_task(directory, task_id, instructions, material, max_input_bytes=max_input_bytes,
+                                     validate_result=validate_result)
             except IsolatedAgentError as error:
                 raise IsolatedAgentError(f"{error}；已用新会话重试 1 次") from None
     except ExecutionLocked as error:

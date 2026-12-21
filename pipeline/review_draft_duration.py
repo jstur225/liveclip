@@ -78,7 +78,9 @@ def _publish(batch_id, row, entry, result, schema, *, publication_guard=None):
     path = f"/bitable/v1/apps/{base}/tables/{table}/records/{rid}"
     state_path = _state_path(batch_id, entry["entryFingerprint"], rid)
     state = _read(state_path)
-    before = d.f._api("GET", path)["record"]
+    # Search and single-record GET serialize rich text, numbers and formulas
+    # differently. Compare the original fields from the same endpoint throughout.
+    before = d.batch_record(batch_id, rid)
     fields = before["fields"]
     current = _resume_row(d.view(before), state)
     if (current != row or fingerprint(c.input_row(current)) != entry["rowFingerprint"]
@@ -129,7 +131,7 @@ def _publish(batch_id, row, entry, result, schema, *, publication_guard=None):
         state["attempted"] = True
         _save(state_path, state)
         d.f._api("PUT", path, {"fields": state["expectedFields"]})
-    after = d.f._api("GET", path)["record"]["fields"]
+    after = d.batch_record(batch_id, rid)["fields"]
     system = {x["field_name"] for x in schema if x["type"] in {1002, 1004}}
     if (any(d.f._text_field(after.get(k)) != v for k, v in state["expectedFields"].items())
             or any(fields.get(k) != after.get(k) for k in set(fields) | set(after)

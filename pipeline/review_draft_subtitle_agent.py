@@ -48,6 +48,8 @@ def _scope(directory, task_fingerprint):
 def _requests(task, pass_number, feedback):
     result = []
     for item in task["items"]:
+        local = feedback.get(item["recordId"]) if isinstance(feedback, dict) else feedback
+        attempt = 1 if isinstance(feedback, dict) and not local else pass_number
         sentences = item["sentences"]
         context = [[x["utteranceIndex"], x["startMs"], x["endMs"], x["text"]] for x in sentences]
         for offset in range(0, len(sentences), SENTENCES_PER_CALL):
@@ -55,10 +57,10 @@ def _requests(task, pass_number, feedback):
             material = {"taskFingerprint": task["taskFingerprint"], "index": item["index"],
                 "recordId": item["recordId"], "evidenceFingerprint": item["evidenceFingerprint"],
                 "title": item["title"], "wholeClip": context, "targetUtteranceIndexes": targets}
-            feedback_parts = [part for part in (task.get("reviewFeedback"), feedback) if part]
+            feedback_parts = [part for part in (task.get("reviewFeedback"), local) if part]
             if feedback_parts:
                 material["previousValidationFailure"] = "\n\n".join(feedback_parts)
-            task_id = f"dc-{item['index']:04d}-{isolated.fingerprint(item['recordId'])[:8]}-{offset//SENTENCES_PER_CALL+1:03d}-p{pass_number}"
+            task_id = f"dc-{item['index']:04d}-{isolated.fingerprint(item['recordId'])[:8]}-{offset//SENTENCES_PER_CALL+1:03d}-p{attempt}"
             result.append({"taskId": task_id, "recordId": item["recordId"], "material": material})
     return result
 
@@ -117,6 +119,17 @@ def _assemble(task, requests, receipts):
     return proposal
 
 
+def _invalid_records(task, requests, receipts):
+    problems = {}
+    for item in task["items"]:
+        pairs = [(q,r) for q,r in zip(requests,receipts) if q["recordId"] == item["recordId"]]
+        try:
+            _assemble({**task,"items":[item]},[q for q,_ in pairs],[r for _,r in pairs])
+        except _cleanup().d.ReviewDraftError as exc:
+            problems[item["recordId"]] = str(exc)
+    return problems
+
+
 def run(batch_id):
     """Execute semantic judgement in fresh Hermes processes, never in total control."""
     c = _cleanup()
@@ -147,8 +160,16 @@ def run(batch_id):
                     raise isolated.IsolatedAgentError(
                         f"{request['recordId']}完整稿件超过独立子Agent输入预算；停止且不截断上下文")
             receipts, proofs = [], []
-            for request in requests:
+            def run_request(request):
                 isolated.run_task(scope, request["taskId"], INSTRUCTIONS, request["material"])
+            if isolated.fast_job(directory):
+                from concurrent.futures import ThreadPoolExecutor
+                with ThreadPoolExecutor(3) as pool:
+                    list(pool.map(run_request, requests))
+            else:
+                for request in requests:
+                    run_request(request)
+            for request in requests:
                 receipt, proof = _validated_receipt(scope, request)
                 receipts.append(receipt)
                 proofs.append(proof)
@@ -160,7 +181,12 @@ def run(batch_id):
             except c.d.ReviewDraftError as error:
                 if pass_number == 2:
                     raise
-                feedback = str(error)
+                if isolated.fast_job(directory):
+                    feedback = _invalid_records(task, requests, receipts)
+                    if not feedback:
+                        raise
+                else:
+                    feedback = str(error)
         latest, _ = c.current_task(batch_id)
         if latest["taskFingerprint"] != task["taskFingerprint"]:
             raise isolated.IsolatedAgentError("独立审核期间任务变化，保留子Agent证据，不应用旧决定")

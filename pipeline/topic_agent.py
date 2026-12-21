@@ -217,6 +217,32 @@ def _normalize_keywords(value, clip_text: str) -> list[str]:
     return result
 
 
+def _editor_keywords(value, clip_text: str) -> list[str]:
+    """Optional subtitle emphasis. Never invent replacements after ASR corrections."""
+    if not isinstance(value, list):
+        return []
+    words = []
+    for raw in value:
+        word = raw.strip() if isinstance(raw, str) else ""
+        if not word or word not in clip_text or word in words:
+            continue
+        # Match the renderer's JavaScript length limit, including surrogate pairs.
+        if len(word.encode("utf-16-le")) // 2 <= 20 and not any(is_punct(c) for c in word):
+            words.append(word)
+    return words
+
+
+def _editor_hook(value, start, end, utterances):
+    from .clip_hooks import HookError, normalize_hook
+    if not isinstance(value, dict):
+        return None
+    try:
+        return normalize_hook(value, start, end, utterances)
+    except HookError:
+        # No valid preview. The original start and end always belong to the body.
+        return None
+
+
 def _normalize_hook(value, start: int, end: int, utterances: list) -> dict | None:
     from .clip_hooks import HookError, normalize_hook
     if value in (None, {}):
@@ -268,7 +294,7 @@ def validate_topic_payload(payload: dict, utterances: list, *, batch_id: str,
                            profile: dict | None = None,
                            min_duration_s: float = MIN_DURATION_S,
                            allow_empty: bool = False,
-                           whole_source: bool = False) -> list[dict]:
+                           whole_source: bool = False, editor: bool = False) -> list[dict]:
     # target_count / payload.targetCount 仅兼容旧调用和任务，不再约束产出数量。
     if payload.get("batchId") != batch_id:
         raise TopicProposalError("batchId 不匹配")
@@ -314,7 +340,10 @@ def validate_topic_payload(payload: dict, utterances: list, *, batch_id: str,
         if any(key in item for key in ("title", "titleLines", "formulaId")):
             raise TopicProposalError(
                 f"第 {position} 条包含标题字段；选题 Agent 禁止生成标题")
-        _validate_opening_quality(topic_index, start, end, utterances)
+        # V3 keeps the editor's continuous source range. The existing draft
+        # cleanup pass decides which spoken restarts to keep in context.
+        if not editor:
+            _validate_opening_quality(topic_index, start, end, utterances)
         pair = (start, end)
         if pair in seen_ranges:
             raise TopicProposalError(f"D{topic_index} 与其他候选范围完全重复")
@@ -323,6 +352,8 @@ def validate_topic_payload(payload: dict, utterances: list, *, batch_id: str,
         account = _normalize_accounts(item.get("account"), profile)
         fixed_tags = ((profile or {}).get("fixedTagsByAccount")
                       or ACCOUNT_FIXED_TAGS)
+        keywords = _editor_keywords if editor else _normalize_keywords
+        hook = _editor_hook if editor else _normalize_hook
         result = {
             "topicIndex": topic_index,
             "startUtteranceIndex": start,
@@ -335,7 +366,7 @@ def validate_topic_payload(payload: dict, utterances: list, *, batch_id: str,
             "account": account,
             "aiTags": _normalize_ai_tags(
                 item.get("aiTags"), account[0], fixed_tags),
-            "keywords": _normalize_keywords(item.get("keywords"), clip_text),
+            "keywords": keywords(item.get("keywords"), clip_text),
             "openingReason": _normalize_text(
                 item.get("openingReason"), "openingReason", 6),
             "closingReason": _normalize_text(
@@ -345,7 +376,7 @@ def validate_topic_payload(payload: dict, utterances: list, *, batch_id: str,
             "selectionReason": _normalize_text(
                 item.get("selectionReason"), "selectionReason", 6),
             "overlapReason": _normalize_overlap_reason(item.get("overlapReason")),
-            "hook": _normalize_hook(item.get("hook"), start, end, utterances),
+            "hook": hook(item.get("hook"), start, end, utterances),
         }
         for previous in validated:
             ratio = _overlap_ratio(previous, result, utterances)
@@ -431,6 +462,11 @@ def prepare_task(batch_id: str, *, target_count: int | None = None,
         "surfaceQuality": surface_quality,
         "windows": windows,
     }
+    editor = topic_policy.get("editorVersion") == "v3-fast"
+    if editor:
+        from .fast_topics import EDITOR_PRINCIPLES
+        task["policy"].update(semanticCompleteness=[EDITOR_PRINCIPLES],
+                              spokenRepeatReview="由剪辑师结合上下文判断口头重复是否影响理解。")
     if defer_hook:
         task["policy"]["hook"] = [
             "本阶段只选正文边界，hook 必须为 null；正文独立审核通过后再处理实际开头和可选高光",
@@ -470,6 +506,7 @@ def prepare_task(batch_id: str, *, target_count: int | None = None,
          "同时填写两个内容相关的 aiTags；每个2~4字、优先2字、避免敏感词，Tag 可不带 #。"), "",
         "- 字幕表面硬门禁已通过：无行首标点、连续异常标点和纯标点句段。",
         f"- 疑似句中错断 {len(surface_quality['suspiciousInternalStops'])} 句，待选题后的字幕复核。",
+        "- " + task["policy"]["spokenRepeatReview"] if editor else
         f"- 相邻完全复述待人工复核：{len(surface_quality['exactAdjacentRepeats'])} 处；"
         "不得自动删除真实口语。", "",
         f"- {task['policy']['hook'][0]}" if whole_source or defer_hook else
@@ -536,6 +573,7 @@ def _validated_candidate_report(batch_id: str, manifest: dict,
             fingerprint=fingerprint,
             profile=profile,
             min_duration_s=task.get("policy", {}).get("duration", {}).get("minSeconds", LEGACY_MIN_DURATION_S),
+            editor=(manifest.get("isolatedTopics") or {}).get("editorVersion") == "v3-fast",
             allow_empty=allow_empty,
             whole_source=(whole_source if whole_source is not None else
                           (manifest.get("isolatedTopics") or {}).get("wholeSource") is True))

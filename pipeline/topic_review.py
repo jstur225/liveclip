@@ -8,6 +8,7 @@ import time
 import threading
 from concurrent.futures import ThreadPoolExecutor
 
+from . import course_editor
 from .core.job import job_dir, read_manifest, update_manifest
 from .core.utils import is_punct, ms_to_clock, read_json, write_json
 from .ip_profiles import profile_from_manifest
@@ -183,7 +184,30 @@ FIVE_DIMENSION_RULES_FP = fingerprint({"baseRules": BODY_FIRST_RULES_FP,
                                         "instructions": FIVE_DIMENSION_INSTRUCTIONS})
 
 
-def _rules_fingerprint(policy: dict, *, version: int = REVIEW_RULES_VERSION) -> str:
+def _rules_fingerprint(policy: dict, *, version: int = REVIEW_RULES_VERSION, audit=None, course_prompt=None) -> str:
+    if policy.get("editorVersion") == "v3-fast":
+        if audit is not None and audit.get("editorRevision", 1) == 1:
+            # First pilot receipts were bound to the original, longer editor prompt.
+            return "a9ad5625705b35f509b6227f79da2c96b1c38bc1a522eb574b23236c73c19c99"
+        from .fast_topics import EDITOR, LEGACY_EDITOR, CORRECT
+        revision = (audit or {}).get("editorRevision", 3)
+        if type(revision) is not int or revision not in {2, 3, 4}:
+            raise IsolatedAgentError("不支持的主编选题提示词版本")
+        prompt = LEGACY_EDITOR if revision == 2 else EDITOR
+        if revision == 4:
+            from .long_review import PROMPT as review_prompt
+            prompt = [prompt, review_prompt]
+        if "courseEditor" in policy:
+            if course_prompt is None:
+                selected_prompt = course_editor.LEGACY_PROMPT if revision == 2 else course_editor.PROMPT
+                if policy.get("stagedEditor"):
+                    selected_prompt = course_editor.staged_editor.RULES
+            else:
+                selected_prompt = course_editor.KNOWN_PROMPTS.get(course_prompt)
+                if selected_prompt is None:
+                    raise IsolatedAgentError("不支持的全课主编提示词版本")
+            return fingerprint([prompt, CORRECT, "v3-fast", selected_prompt])
+        return fingerprint([prompt, CORRECT, "v3-fast"])
     versions = {1: LEGACY_RULES_FINGERPRINTS, 2: VERSION_TWO_RULES_FINGERPRINTS,
                 3: VERSION_THREE_RULES_FINGERPRINTS, REVIEW_RULES_VERSION: {
         "standard": RULES_FP, "bodyPayoff": BODY_PAYOFF_RULES_FP,
@@ -359,6 +383,8 @@ def _inputs(batch_id: str):
     if not enabled(manifest):
         raise IsolatedAgentError("批次未启用独立选题流程")
     directory = job_dir(batch_id)
+    if manifest["isolatedTopics"].get("stagedEditor") and manifest["stage"] in {"transcribed","corrected","sanitized"}:
+        raise IsolatedAgentError("尚未完成分轮主编，不能进入标题阶段")
     rows = read_json(directory / "semantic-source.json")["result"]["utterances"]
     payload = read_json(directory / CANDIDATES_JSON)
     audit = read_json(directory / AUDIT_JSON)
@@ -375,6 +401,9 @@ def _inputs(batch_id: str):
             or audit.get("candidatesFingerprint") != fingerprint(candidates)
             or not audit.get("generationSessionIds")):
         raise IsolatedAgentError("生成审计、候选或原文指纹不匹配，不能独立审核")
+    if manifest["isolatedTopics"].get("longReview") or audit.get("editorRevision") == 4:
+        from . import long_review
+        long_review.validate(directory, audit, len(rows), len(candidates))
     return manifest, directory, rows, candidates, audit
 
 
@@ -382,7 +411,8 @@ def load_report(batch_id: str) -> dict:
     manifest, directory, rows, candidates, audit = _inputs(batch_id)
     report = read_json(directory / REPORT_JSON)
     policy = manifest["isolatedTopics"]
-    rules_fp = _rules_fingerprint(policy, version=report.get("reviewRulesVersion", 1))
+    rules_fp = _rules_fingerprint(policy, version=report.get("reviewRulesVersion", 1), audit=audit,
+                                 course_prompt=report.get("courseEditorPrompt"))
     five_dimensions = five_dimension_review(policy)
     body_first = policy.get("wholeSource") is True or policy.get("bodyFirstReview") is True
     require_current_round(manifest, report)
@@ -400,10 +430,18 @@ def load_report(batch_id: str) -> dict:
         raise IsolatedAgentError("审核报告的选题编号缺失或重复")
     validate_overlap_audit(report, rows)
     sessions = set(audit["generationSessionIds"])
+    course, verdicts = course_editor.selected(manifest, audit, candidates)
+    if report.get("courseEditor") != course:
+        raise IsolatedAgentError("审核报告与全课主编终选收据不符")
+    if course:
+        sessions.add(course["sessionId"])
+        sessions.update(course.get("sessionIds", []))
     passed = []
     for item in decisions:
         ids = item.get("sessionIds") or []
-        if not ids or any(not isinstance(s, str) or not s or s in sessions for s in ids):
+        # Rejections share one verified course session and have no title sessions.
+        rejected = course and not verdicts[item["topicIndex"]]["keep"]
+        if (not ids and not rejected) or any(not isinstance(s, str) or not s or s in sessions for s in ids):
             raise IsolatedAgentError("审核收据存在会话复用")
         if len(ids) != len(set(ids)):
             raise IsolatedAgentError("审核与修复复用了会话")
@@ -423,6 +461,12 @@ def load_report(batch_id: str) -> dict:
             if (search.get("bodyPreserved") is not True or search.get("bodyRange") !=
                     [effective["startUtteranceIndex"], effective["endUtteranceIndex"]]):
                 raise IsolatedAgentError("高光重选改变了锁定的正文范围")
+        if policy.get("editorVersion") == "v3-fast":
+            from .fast_topics import validate_editor_item
+            validate_editor_item(item, by_index[item["topicIndex"]], audit, rows, verdicts if course else None)
+            if item["decision"] == "pass":
+                passed.append(effective)
+            continue
         material = blind_material(effective, rows)
         validate_opening(item.get("openingAssessment") or {}, material)
         result = item.get("review") or {}
@@ -528,6 +572,9 @@ def require_plan_review(batch_id: str) -> None:
     plan = read_json(directory / "semantic-plan.json")
     rows = read_json(directory / "feishu-rows.json")["rows"]
     utterances = read_json(directory / "semantic-source.json")["result"]["utterances"]
+    from .v3_display import resolve, render
+    display_context = (resolve(batch_id, utterances)
+                       if manifest.get("orchestration", {}).get("workflowVersion") == "v3-fast" else {})
     approved_display_corrections = (manifest.get("publicationDisplayCorrections") or {}).get(
         "changes", [])
     lexicon_path = directory / "correction-audit-lexicon.json"
@@ -560,9 +607,11 @@ def require_plan_review(batch_id: str) -> None:
                 index=row["index"])
         already_selected = (controller_admitted and row.get("status") == "选中"
                             and row.get("recordId") == controller_admitted["recordId"])
+        highlight = locked_highlight(candidate, utterances)
+        allowed = {(expected_body, highlight), (display_body, highlight),
+                   (render(display_body, display_context), render(highlight, display_context))}
         if ((row.get("status") != expected_status and not already_selected)
-                or row.get("content") not in {expected_body, display_body}
-                or row.get("highlightContent") != locked_highlight(candidate, utterances)):
+                or (row.get("content"), row.get("highlightContent")) not in allowed):
             raise IsolatedAgentError("飞书待推送内容或开头与审核版本不一致")
         display = presentation(decisions[row["index"]], report, utterances)
         if any(row.get(key) != display[key] for key in ROW_FIELDS):
@@ -575,6 +624,9 @@ def run(batch_id: str, *, execute=run_task, prepare_candidate=None, binary=False
     manifest, directory, utterances, candidates, audit = _inputs(batch_id)
     policy = manifest.get("isolatedTopics") or {}
     whole_source = policy.get("wholeSource") is True
+    fast = policy.get("editorVersion") == "v3-fast"
+    if fast:
+        workers = 3
     body_first = whole_source or policy.get("bodyFirstReview") is True
     five_dimensions = five_dimension_review(policy)
     binary = body_first or binary or policy.get("binaryDecisions", False)
@@ -756,6 +808,8 @@ def run(batch_id: str, *, execute=run_task, prepare_candidate=None, binary=False
         effective = prepare_title(item)
         if effective is None:
             return item
+        if fast:
+            return item
         takeaway = item["bodyReview"]["takeaway"]
         receipt, sessions = judge_opening(effective, task_id=f"open-{item['topicIndex']:04d}")
         item["sessionIds"].extend(sessions)
@@ -896,8 +950,20 @@ def run(batch_id: str, *, execute=run_task, prepare_candidate=None, binary=False
         with ThreadPoolExecutor(max_workers=workers, thread_name_prefix="topic-review") as pool:
             return list(pool.map(action, items))
 
-    decisions = evaluate_all(evaluate_body if body_first else evaluate, candidates)
-    dedup_audit = finalize_overlaps(decisions, candidates, utterances, call, budget=budget)
+    course = None
+    course_prompt = None
+    if fast:
+        from .fast_topics import editor_items
+        course, verdicts = course_editor.selected(manifest, audit, candidates)
+        if course:
+            used_sessions.add(course["sessionId"])
+            used_sessions.update(course.get("sessionIds", []))
+            course_prompt = read_json(course_editor.report_path(manifest))["prompt"]
+        decisions = editor_items(candidates, audit, utterances, verdicts if course else None)
+        dedup_audit = {}
+    else:
+        decisions = evaluate_all(evaluate_body if body_first else evaluate, candidates)
+        dedup_audit = finalize_overlaps(decisions, candidates, utterances, call, budget=budget)
     if body_first:
         from . import config
         from .title_agent import load_publish_lexicon
@@ -923,18 +989,21 @@ def run(batch_id: str, *, execute=run_task, prepare_candidate=None, binary=False
             "sourceFingerprint": source_fingerprint(utterances),
             "proposals": [{**c, "topicIndex": i} for i, c in enumerate(approved, 1)]},
             utterances, batch_id=batch_id, fingerprint=source_fingerprint(utterances),
-            profile=profile, min_duration_s=min_duration_s, whole_source=whole_source)
+            profile=profile, min_duration_s=min_duration_s, whole_source=whole_source, editor=fast)
         approved = [{**original, **c, "topicIndex": original["topicIndex"]} for c, original in zip(validated, approved)]
     report = {"version": 2, "reviewRulesVersion": REVIEW_RULES_VERSION,
         "binaryDecisions": binary, "batchId": batch_id, "reviewedAt": int(time.time() * 1000),
         "sourceFingerprint": source_fingerprint(utterances),
         "topicRoundKey": active_round["key"],
         "candidatesFingerprint": fingerprint(candidates), "generationAuditFingerprint": fingerprint(audit),
-        "rulesFingerprint": _rules_fingerprint(policy),
+        "rulesFingerprint": _rules_fingerprint(policy, audit=audit, course_prompt=course_prompt),
         **dedup_audit, "approvedCandidates": approved,
         "approvedFingerprint": fingerprint(approved), "items": decisions,
         "counts": {name: sum(item["decision"] == name for item in decisions)
                    for name in ("pass", "reject", "needs_human")}}
+    if course:
+        report["courseEditor"] = course
+        report["courseEditorPrompt"] = course_prompt
     write_json(directory / REPORT_JSON, report)
     update_manifest(batch_id, artifacts={"topicReview": REPORT_JSON, "topicReviewCounts": report["counts"]})
     return report

@@ -72,6 +72,24 @@ def fetch_records(batch_id):
     return records
 
 
+def batch_record(batch_id, rid):
+    """Use the same search serialization on both sides of a full-field comparison."""
+    found = [r for r in fetch_records(batch_id) if r.get("record_id") == rid]
+    if len(found) != 1:
+        raise ReviewDraftError("本批记录缺失或重复，不能确认当前记录")
+    return found[0]
+
+
+def read_record(batch_id, path):
+    """On exhausted transient GET retries, look up the same ID in a fresh batch read."""
+    try:
+        return f._api("GET", path)["record"]
+    except (f.FeishuApiError, f.FeishuTransportError) as error:
+        if not error.transient:
+            raise
+        return batch_record(batch_id, path.rsplit("/", 1)[-1])
+
+
 def view(rec):
     fields = rec["fields"]
     account = fields.get(f.COL_ACCOUNT) or []
@@ -238,7 +256,10 @@ def compile_cleaned_plans(batch_id, rows, source, manifest, layouts=None, *, req
     from .review_draft_duration import require_passed
     require_passed(batch_id, plans, source)
     from .formal_v2 import enabled as v2_enabled
-    if require_title_layout and v2_enabled(manifest):
+    if require_title_layout and (manifest.get("orchestration") or {}).get("workflowVersion") == "v3-fast":
+        from .draft_editor import layout_titles
+        plans = layout_titles(batch_id, plans, manifest)
+    elif require_title_layout and v2_enabled(manifest):
         from .review_draft_title_layout import apply_to_plans
         plans = apply_to_plans(batch_id, plans, manifest)
     # Drafts use independently cleaned subtitles directly. Formal subtitle
@@ -360,7 +381,7 @@ def attach(batch_id, row, token, field, state_path, replace_tokens=()):
     replace_tokens = set(replace_tokens) - {token}
     base, table, _ = f._target(batch_id)
     path = f"/bitable/v1/apps/{base}/tables/{table}/records/{row['recordId']}"
-    rec = f._api("GET", path)["record"]
+    rec = read_record(batch_id, path)
     if view(rec) != row:
         raise ReviewDraftError("渲染期间记录已变更，保留草稿文件，停止挂载旧稿")
     existing = rec["fields"].get(field) or []
@@ -374,7 +395,7 @@ def attach(batch_id, row, token, field, state_path, replace_tokens=()):
     attachments = [{"file_token": x["file_token"]} for x in existing if x["file_token"] not in replace_tokens and x["file_token"] != token] + [{"file_token": token}]
     result = f._api("PUT", path, {"fields": {field: attachments}})
     write_json(state_path.with_name("attachment-receipt.json"), result)
-    after = f._api("GET", path)["record"]
+    after = read_record(batch_id, path)
     actual_tokens = {x["file_token"] for x in after["fields"].get(field, [])}
     if (view(after) != row or token not in actual_tokens or actual_tokens.intersection(replace_tokens)
             or not {x["file_token"] for x in attachments}.issubset(actual_tokens)):
@@ -386,14 +407,27 @@ def attach(batch_id, row, token, field, state_path, replace_tokens=()):
 def artifact_is_current(batch_id):
     try:
         report = read_json(job_dir(batch_id) / REPORT)
-        rows, review_fp = inventory(batch_id)
+        from .draft_editor import delivery_policy
+        editor = report["policy"] == delivery_policy()
+        ids = None
+        if editor:
+            from .formal_v2 import require_uploaded, load_state
+            manifest = read_manifest(batch_id)
+            require_uploaded(manifest)
+            state = load_state(manifest)
+            if not state or state["draftReportFingerprint"] != fingerprint(report):
+                return False
+            ids = state["passedRecordIds"]
+            if [x["recordId"] for x in report["outputs"]] != ids:
+                return False
+        rows, review_fp = inventory(batch_id, record_ids=ids) if editor else inventory(batch_id)
         from .review_draft_subtitles import load
         source = read_json(job_dir(batch_id) / "semantic-source.json")["result"]["utterances"]
         cleaned = load(batch_id, rows, source)
         compile_cleaned_plans(batch_id, rows, source, read_manifest(batch_id))
         if report.get("subtitleCleanupFingerprints") != {rid: x["entryFingerprint"] for rid, x in cleaned.items()}:
             return False
-        if report["policy"] != POLICY or report["sourceIdentity"] != source_identity(batch_id) or report["reviewFingerprint"] != review_fp:
+        if (not editor and report["policy"] != POLICY) or report["sourceIdentity"] != source_identity(batch_id) or report["reviewFingerprint"] != review_fp:
             return False
         if report["inputFingerprint"] != fingerprint(rows) or not report.get("complete"):
             return False
@@ -427,9 +461,9 @@ def run(batch_id, **kwargs):
 
 
 @contextmanager
-def serial_draft_lock(batch_id):
+def serial_draft_lock(batch_id, *, queue_root=None):
     """One draft job at a time across batches, including recovery processes."""
-    path = ROOT / "workspace" / ".review-draft-serial.lock"
+    path = (queue_root or ROOT) / "workspace" / ".review-draft-serial.lock"
     path.parent.mkdir(parents=True, exist_ok=True)
     owner = {"pid": os.getpid(), "batchId": batch_id}
     deadline = time.monotonic() + 10800
@@ -456,6 +490,11 @@ def serial_draft_lock(batch_id):
 
 def _run(batch_id, *, review_dir=None, record_ids=None, layout_file=None, publish=False, replace_previous=False,
          publication_guard=None, segment_request=None):
+    from . import formal_v2, paused_editor
+    manifest = read_manifest(batch_id)
+    if ((manifest.get("orchestration") or {}).get("workflowVersion") == "v3-fast"
+            and formal_v2.state_path(manifest).with_name(paused_editor.SELECTION).exists()):
+        raise ReviewDraftError("本轮已做全课主编补审，请使用 V3 草稿交付入口")
     rows, review_fp = inventory(batch_id, review_dir, record_ids)
     base, table, _ = f._target(batch_id)
     schema = list(f._selection_fields(base, table))
@@ -463,7 +502,6 @@ def _run(batch_id, *, review_dir=None, record_ids=None, layout_file=None, publis
     if not any(x["field_name"] == field and x["type"] == 17 for x in schema):
         raise ReviewDraftError("目标表缺少审核草稿附件字段")
     source = read_json(job_dir(batch_id) / "semantic-source.json")["result"]["utterances"]
-    manifest = read_manifest(batch_id)
     identity = source_identity(batch_id)
     layouts = read_json(Path(layout_file)) if layout_file else {}
     plans = compile_cleaned_plans(batch_id, rows, source, manifest, layouts)

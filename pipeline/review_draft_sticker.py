@@ -76,6 +76,7 @@ def prepare_plans(batch_id, rows, plans, source, manifest, directory, *,
     video = Path(manifest["sourcePath"])
     g = t._video_geometry(video)
     width, height = round(g["canvasWidth"] * 2/3), round(g["canvasHeight"] * 2/3)
+    fast = (manifest.get("orchestration") or {}).get("workflowVersion") == "v3-fast"
     items = []
     for plan in plans:
         index = plan["index"]
@@ -93,6 +94,8 @@ def prepare_plans(batch_id, rows, plans, source, manifest, directory, *,
         for label, output_ms in samples:
             output_ms = max(0, min(total-1, output_ms))
             at_ms, kind = d.draft_frame_time(timeline, output_ms)
+            if fast and any(x["timeMs"] == at_ms for x in frames):
+                continue
             path = directory / "review-draft-sticker-frames" / f"D{index}" / f"{label}.jpg"
             t._extract_frame(video, at_ms, path)
             frames.append({"timeMs": at_ms, "outputTimeMs": output_ms, "timelineKind": kind,
@@ -129,6 +132,15 @@ def prepare_plans(batch_id, rows, plans, source, manifest, directory, *,
         "reviewDir": str(review_dir) if review_dir else None,
         "recordIds": [r["recordId"] for r in rows], "layoutFile": str(layout_file) if layout_file else None,
         "items": items, "approvalFile": str(Path(approval_file).resolve()) if approval_file else None}
+    if fast:
+        from . import draft_editor
+        task.update(policyVersion=draft_editor.POLICY, minimumFaceGapRatio=None)
+        for item in items:
+            item.pop("minimumFaceGapPixels", None)
+        task["taskFingerprint"] = fingerprint(task)
+        write_json(directory / TASK, task)
+        atomic_write(directory / TASK_MD, draft_editor.PROMPT + "\n")
+        return task
     task["taskFingerprint"] = fingerprint(task)
     write_json(directory / TASK, task)
     old_proposals = read_json(directory / PROPOSALS) if (directory / PROPOSALS).exists() else {}
