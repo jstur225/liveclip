@@ -10,6 +10,8 @@ import sys
 from pathlib import Path
 
 from . import feishu_sync as fs
+from . import monthly_sound as sound
+from . import monthly_story as story
 from . import review_draft as draft
 from .core.job import job_dir, read_manifest, update_manifest
 from .core.utils import atomic_write, read_json, write_json
@@ -26,6 +28,7 @@ from .monthly_media import (
     resources,
     sha,
 )
+from .monthly_stage import all_tracks, camera_layout, review_tracks
 from .selection_status import PENDING_STATUSES, SELECTED_STATUSES
 from .subtitle_reader import (
     compile_approved_plan,
@@ -169,15 +172,18 @@ def next_action(job):
             background=True,
         )
     if phase == "review":
+        receipt = version(job, state) / "draft-render.json"
+        qa = read_json(receipt).get("qa", {}) if receipt.is_file() else {}
         return _result(
             "wait_human",
             job,
             "monthly_review",
             "monthly_review",
-            f"请看飞书第 {rev} 版审核草稿，在「内容」改字并保留每行时间。视觉和字幕一起确认后标为选中或老师通过，回复「月运第 {rev} 版通过」。要改画面请注明时间点。",
+            f"请看飞书第 {rev} 版审核草稿，在「内容」改字并保留每行时间。请核对动作是否符合原话、人物遮挡和配乐是否盖声。画面、声音和字幕一起确认后标为选中或老师通过，回复「月运第 {rev} 版通过」。要修改请注明时间点。",
             revision=rev,
             recordId=state["recordId"],
             waitingFor="teacher",
+            mediaChecks=qa,
             feishuUrl=_feishu_url(job),
             approvalCommand={"argv": argv("approve")},
             revisionCommand={"argv": argv("revise") + ["--reason", "<修改意见>"]},
@@ -255,6 +261,7 @@ def artwork(dest, design):
 
     names = {e["motif"] for e in design["events"]}
     names.update(layer["kind"] for layer in design["direction"]["layers"])
+    names.update(layer["kind"] for layer in all_tracks(design))
     files = {}
     for name in sorted(filter(png_name, names)):
         path = dest / "art" / name
@@ -288,8 +295,12 @@ def visual_summary(plan):
         "entry": direction["entry"],
         "titleFont": direction["titleFont"],
         "glyphs": direction["glyphs"],
-        "layers": [layer["kind"] for layer in direction["layers"]],
-        "motifs": [e["motif"] for e in design["events"]],
+        "layers": [
+            layer["kind"] for layer in [*direction["layers"], *all_tracks(design)]
+        ],
+        "motifs": [
+            e["story"]["kind"] if "story" in e else e["motif"] for e in design["events"]
+        ],
         "artwork": plan.get("artwork", {}),
     }
 
@@ -409,6 +420,9 @@ def prepare(job, state, manifest):
         "frames": sha(frames),
         "colors": colors,
         "sceneHints": hints,
+        "speechHints": story.analyze(subs),
+        "actionLibrary": {k: v[0] for k, v in story.ACTIONS.items()},
+        "musicLibrary": list(sound.library()),
         "previousDesign": prior,
         "changes": state.get("reason"),
         "atMs": state.get("atMs"),
@@ -422,21 +436,30 @@ def prepare(job, state, manifest):
 优先参考 visualStudies 中有明确正向反馈的作品。整版偏好只说明整体效果受欢迎，不把其中任一布局、配图或动效设为必选。跨月时保留喜欢的观感，重新设计表达方式。
 先定当月企划。若同批月份已有 series，优先延续已审的共同语言，同月各条按人物和内容选节奏与位置。新一期从实际讲稿出发，先在脑中比较几种构图，明确这次取消什么、信息出现在哪里、何时留白。把共通做法写进 series，单片取舍写进 rationale。不按日主、月份或季节绑定物象，不轮播固定模板。
 没有必选装饰或现成主题。可以自行画曲线、创作当期透明插画、组合动效或留白。保留原景，禁止抠人换背景、西式星盘和固定上下栏目。
-核实坐姿构图和发顶安全范围，不遮脸。保留全程介绍与居中靠下字幕。章节可只在转场出现、只显示当前章或省略。日主或月份不明时报告问题。
+核实坐姿构图和发顶安全范围，不遮脸。保留全程介绍与居中靠下字幕。完整章节时间轴从首帧到片尾居中常驻于主标题上方，所有章节共用一条连续横线和一个进度圆点。按全片时长推进，切章只改变文字高亮，进度不重置。没有字幕的停顿也要保留。前景主体避开时间轴，主要动作安排在 y=1600 以下。日主或月份不明时报告问题。
 提案写入 {directory / "monthly-proposal.json"}。顶层仅 inputHash 和 design。inputHash 填 {key}。
 design 必含以下字段，不要改字幕和时间轴。
-- title 用实说日主和月份。introMs 在 1000 至 7000 之间。topY 在 192 至 310 之间，题签下缘预留 150 像素。
+- title 用实说日主和月份。introMs 在 1000 至 7000 之间。topY 建议在 280 至 310 之间，题签下缘避开发顶。
 - 先保证人物和文字清晰，再让日主与关键词体现五行。accent 用 #RRGGBB，甲乙木用绿或青绿，丙丁火用红或暖橙，戊己土用赭黄或琥珀，庚辛金用金色或银白，壬癸水用蓝或靛蓝。见 sceneHints.palette。
 - 衣服和背景决定同色系里的明暗、冷暖、饱和度和面积。与背景同色时拉开明度，撞色时降低饱和度、缩小强调面积，用墨色或米白过渡。印章、插画保留自然色，勿整片套色。atmosphere 为 0.2 至 1。rationale 说明配色和构图取舍以及如何和往期区分。
 - 先看 sceneHints.layout 的全片人脸范围 bounds、发顶安全线 safeTop、介绍侧位 side 与 warnings，再对照六帧原图。题签与配图尽量在 safeTop 以上，利用人物另一侧留白。不追随细微动作。自动检测有误时按画面核查。
 - direction 包含 concept 本期视觉构思，titleFont 与 captionFont 各选 brush、kai 或 fang，entry 选 rise、unfold、fade 或 sweep，layers 为按绘制顺序排列的数组，可为空。
-- 新企划请填 direction.composition，各项分别构思。series 是同月共享的创意说明（160字内）。opening 选 free 自排题字、paper 书笺或 none 无片头字（glyphs 填空数组）。navigation 选 overview 全览、index 卷次与当前章、current 当前章、transition 只在转场出现或 none。emphasis 选 ink 墨字、circle 朱圈、line 画线、halo 淡晕。旧版修订可保持原结构。
-- direction.glyphs 逐字决定题签的位置、大小和节奏。每字填整数数组 [中心x,中心y,字号,延迟毫秒]，字框在 x=0至1080、y=68至455 内，字号62至252，最晚在片头结束前500毫秒入场。让画面左右呼应，按发顶实际留白排字。
+- 新企划请填 direction.composition，各项分别构思。series 是同月共享的创意说明（160字内）。opening 选 free 自排题字、paper 书笺或 none 无片头字（glyphs 填空数组）。navigation 固定填 overview，章节名称与起点依照当期口播。emphasis 选 ink 墨字、circle 朱圈、line 画线、halo 淡晕。
+- 手机端安全区以1080×1920为准。题字与人物介绍留在 x=102至978、y=216至1314 内。字幕居中 y=1404，主标题上方整排章节居中 y=134，连续进度线从 x=234 至 846，y=170，介绍在字幕上方避让人脸。下方允许延伸前景，不放必读信息。不要把播放器控件画进视频。
+- direction.glyphs 逐字决定题签的位置、大小和节奏。每字填整数数组 [中心x,中心y,字号,延迟毫秒]，字框在 x=102至978、y=216至444 内，使用月运印章时右缘留到910，字号62至252，最晚在片头结束前500毫秒入场。让画面左右呼应，按发顶实际留白排字。
 - 每个基础图层只含 kind、startMs、endMs、opacity（0 至 1，不含 0）。可独立选用 wash 淡色晕染、bamboo 竹影光线、petals 飘落、blossom 花枝、birds 飞鸟、sun 日、foil 金线、seal 印、hills 远景、water 水波、boat 船、ducks 鸳鸯、sprigs 前景花枝。每个图层单独定时，可重叠。
 - 自绘线条用 kind=curve，另加 color、width（1 至 90）、zone、points 四个三次贝塞尔控制点，随时间描画。自制透明 PNG 放在 {art}，文件名只用汉字、字母、数字、下划线或短横线加 .png。图层 kind 可直接填文件名，另加 width（1 至 1620）、zone、points 两个中心坐标表示起终点。坐标为 [x,y]，zone 可用 top（头顶 1080×至多450）或 bottom（下沿 1080×300）。
 - chapters 按实说分一至五章，每项含 startMs（首项为 0）和 label（一至三字）。keywords 按从 0 起的字幕编号映射到该句中最多六字的原词。
 - events 是随讲解出现的题字或配图。依次填 startMs、endMs、quote（对应连续原话）、label（八字内）、motif、side（left 或 right）、scale（0.55 至 1.2）。在题签后出现，每次至少 600 毫秒，互不重叠。motif 可填本期 PNG 文件名或 ink 纯字、jade 玉、plum 梅、balance 秤、contract 文书、pair 鸳鸯、boat 舟。
-- 每个 event 可另加 mode 与 box，motif 保持 ink。column 竖批、phrase 横向逐字、focus 首字放大，box 为 [左,上,宽,高]，在 x=20至1060、y=68至455 内。竖批至少223×250，横排每字至少52像素，首字放大至少205×198。也可用 caption，只强调原句中的 label，box 填空数组。无头顶讲解时可只用 keywords，events 留空。可另选图层 sunlight 窗光、twig 花枝、folio 书页，均非必需。
+- 每个 event 可另加 mode 与 box，motif 保持 ink。column 竖批、phrase 横向逐字、focus 首字放大，box 为 [左,上,宽,高]，在 x=102至978、y=216至444 内。竖批至少223×220，横排每字至少52像素，首字放大至少205×198。也可用 caption，只强调原句中的 label，box 填空数组。无头顶讲解时可只用 keywords，events 留空。可另选图层 sunlight 窗光、twig 花枝、folio 书页，均非必需。
+- 先通读完整口播。speechHints 只提供候选，核对前后句、否定、条件、建议与转折。direction.beats 必填，按表达任务分段，不受导航章数限制。每项仅 first（从0起的首句编号，首项为0）、role（开场/总览/展开/举例/提醒/收束/互动）、intent（听众应理解什么）。延续至下一段前，开场、总览、互动保留实拍，不演故事。
+- 具体变化有原话依据时，优先挑最有用的少数动作。把 event 的 motif 设为 ink，不填 mode 和 box，另填 story 对象。kind 选 actionLibrary，cue 为动作对应的字幕编号，quote 取该句连续原话并保留否定词，atMs 在该句中对应动词，finishMs 是达到结果的时间。前态至少500毫秒，动作至少850毫秒，结果至少750毫秒，均在同一阶段内。before、action、after 写可见的起因、动作和结果，silent 写遮掉字后要能回答的具体问题。核对动作反过来是否仍成立，无法讲清时保留真人，勿把比喻或可能性演成确定事实。
+- design.sound 仅含 tracks 与 foley。tracks 从 musicLibrary 按当期气质选一个文件名组成数组，或按 chapters 顺序每章一个（相同曲目连续播放），默认优先舒缓无主旋律。曲库为空或只要人声时用 []。foley 为是否在情景动作加轻音效的布尔值，纯人声时填 false。系统按15%上限自动避让人声。
+先给每段选视觉重心。可由实拍推近来表现语气，或让当期插画、人物侧边留白和下方前景共同讲清变化。避免一路在头顶换小图。没有合适的演示时让观众看老师。原话决定转折，勿按固定间隔运镜。
+- direction.camera 可填2至48个 [毫秒,倍率,焦点x,焦点y]，首项从0起，倍率1至1.18，按原片1080×1920等比缓动，介绍和字幕独立。复看推近最强处和归位点。留白不足时保持原机位。
+- direction.stage 可独立编排跨段的环境、前景。event.stage 则只作用于本段，设 motif 为 ink，不填 mode 和 box，替代默认标题与小动画。两处均填从后到前的图层数组，坐标开放至全幅1080×1920。真实人脸、字幕与介绍会柔和避让，题字切勿跨越遮挡区。
+- 每层 kind 用本期透明 PNG 文件名或 light 光晕、tide 水面、mist 雾、sun 日轮、ribbon 流光、ring 涟漪、hills 远山。frames 为2至48个 [原片毫秒,中心x,中心y,宽度,透明度,旋转角度]，时间递增且不超所属段，宽12至1800，透明度0至1。可选 ease 为 smooth 或 linear，color 为十六进制颜色。PNG 可配 mirror 水平镜像、reflect 水面倒影。event.stage 还可用 ink 题字，text 只能截取本段 label，宽度改指字号12至320，vertical 为可选竖排布尔值。图层首末帧控制出入，不要生硬闪切。
+- event.stage 搭配 story 时另填 event.region 为动作区域 [左,上,右,下]，覆盖动作前中后的主要变化。按本期内容创作透明插图，自行安排远近、停留、交错、缩放和光影。沿用既有动作语义时保留其 kind，超出动作库时可用 original 自编原话支持的动作，不自动加拟音。不能依赖大字或光效独自解释。无字分镜必须能看到变化。
 改稿优先继承 previousDesign，只按 changes 调整。指定 atMs 时只改该毫秒命中的一个 event，其他内容和配图保持原样。
 检查 dry-run 的 warnings，初稿有重复时重新考虑，保留确有依据的呼应需说明理由。
 """
@@ -461,7 +484,22 @@ def apply(job, state, manifest, dry):
     require(remote(job)[0] == task["row"], "飞书内容有变化，请重新 prepare")
     require(set(payload) == {"inputHash", "design"}, "提案只接受 inputHash 和 design")
     design = payload["design"]
-    check_design(design, task["subtitles"], task["binding"]["policy"]["durationMs"])
+    duration = task["binding"]["policy"]["durationMs"]
+    check_design(design, task["subtitles"], duration)
+    # Preserve archived layouts on scoped edits. Every new full design shows all chapters.
+    if task["atMs"] is None:
+        require(
+            design["direction"].get("composition", {}).get("navigation", "overview")
+            == "overview",
+            "请把 navigation 设为 overview，在主标题上方全程居中显示完整章节时间轴",
+        )
+    if duration > 7000 and task["atMs"] is None:
+        require(
+            design["direction"].get("beats") and "sound" in design,
+            "请完成本期语义分段和声音设计",
+        )
+    storyboard = story.board(design, task["subtitles"], duration)
+    music = sound.bind(design)
     files = artwork(dest, design)
     if task["atMs"] is not None:
         old = task["previousDesign"]
@@ -470,21 +508,40 @@ def apply(job, state, manifest, dry):
         require(len(expected) == len(design["events"]), "局部修订不能增删其他配图")
         expected[i] = design["events"][i]
         require(design == {**old, "events": expected}, "局部修订超出指定配图")
-        old_files = read_json(folder(job) / state["previous"] / "plan.json").get(
-            "artwork", {}
+        prior_plan = read_json(folder(job) / state["previous"] / "plan.json")
+        old_files = prior_plan.get("artwork", {})
+        require(
+            music == prior_plan.get("music", {}),
+            "局部修图不能替换配乐，请整版修订",
         )
         for name, digest in old_files.items():
             if name in files:
                 require(files[name] == digest, "局部改图请用新文件名，避免改变其他位置")
+    layout = camera_layout(
+        task["sceneHints"]["layout"], design["direction"].get("camera")
+    )
     plan = {
         **payload,
-        "layout": task["sceneHints"]["layout"],
+        "layout": layout,
         "artwork": files,
+        "music": music,
+        "storyboard": storyboard,
         "binding": task["binding"],
         "subtitles": task["subtitles"],
         "row": task["row"],
     }
-    warnings = review_direction(design, task["sceneHints"])
+    warnings = review_direction(design, {**task["sceneHints"], "layout": layout})
+    warnings += review_tracks(design, layout)
+    if any(e.get("story", {}).get("kind") == "original" for e in design["events"]):
+        warnings.append("自编动作需人工对照上下句核实主体、方向、否定和条件")
+    if (
+        storyboard
+        and not any(b["actions"] for b in storyboard)
+        and any(h["actions"] for h in task["speechHints"])
+    ):
+        warnings.append("有动作候选但本期全部留白，请确认实拍或题字足以表达变化")
+    if not music:
+        warnings.append("本版未混入背景音乐")
     if not task["previousDesign"]:
         warnings += repeats(plan, task["recentDesigns"])
         if not any("跨月" in warning for warning in warnings):
@@ -505,6 +562,8 @@ def apply(job, state, manifest, dry):
         "planHash": fingerprint(plan),
         "dryRun": dry,
         "structure": structure(design),
+        "storyboard": storyboard,
+        "music": list(music),
         "warnings": warnings,
     }
 
@@ -544,6 +603,7 @@ def checked_plan(job, state, manifest):
     require(
         fingerprint(plan) == state["planHash"]
         and artwork(version(job, state), plan["design"]) == plan["artwork"]
+        and sound.bind(plan["design"]) == plan.get("music", {})
         and binding(job, manifest) == plan["binding"]
         and sha(manifest["sourcePath"]) == plan["binding"]["source"],
         "源文件、视觉计划或渲染资源已变化，请重新出稿",
@@ -653,7 +713,11 @@ def publish_draft(job, state, manifest):
         flow = context(job)["orchestration"]
         flow.update(state="monthly_review", updatedAt=_now())
         update_manifest(job, orchestration=flow)
-    return {"revision": state["revision"], "phase": "review"}
+    return {
+        "revision": state["revision"],
+        "phase": "review",
+        "mediaChecks": receipt.get("qa", {}),
+    }
 
 
 def review_row(job, state, plan):
@@ -676,6 +740,13 @@ def approve(job, state, manifest):
     approved, report = compile_text(job, row, policy, human=True)
     subs = approved[0]["approvedSubtitles"]
     check_design(plan["design"], subs, policy["durationMs"], final=True)
+    for e in plan["design"]["events"]:
+        if "story" in e:
+            cue = e["story"]["cue"]
+            require(
+                subs[cue]["text"] == plan["subtitles"][cue]["text"],
+                "动作依据句已修改，请按人工稿复核方向并重出草稿",
+            )
     require(
         [(s["sourceStartMs"], s["sourceEndMs"]) for s in subs]
         == [(s["sourceStartMs"], s["sourceEndMs"]) for s in plan["subtitles"]],

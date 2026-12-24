@@ -299,7 +299,7 @@ def test_wood_keeps_green_across_red_costume_and_green_background(case):
 def test_keep_side_steady_and_smooth_larger_movements():
     slight = [[x, 760, 550, 550] for x in (290, 292, 289, 288, 293, 292)]
     steady = direction.placement(slight)
-    assert steady["side"] == "right" and len(set(steady["idY"])) == 1
+    assert steady["side"] == "left" and len(set(steady["idY"])) == 1
     assert direction.placement([[370, 770, 550, 550]] * 10)["side"] == "left"
     lean = direction.placement([[230, 760, 550, 550]] * 18 + [[330, 760, 550, 550]] * 3)
     assert lean["side"] == "right" and len(set(lean["idY"])) > 1
@@ -401,7 +401,7 @@ def test_caption_timings_and_removed_emphasis():
 def test_director_can_omit_all_scenery_or_time_each_layer():
     from pipeline.monthly_art import scene
 
-    plan = deepcopy(DESIGN)
+    plan = alternate("free", "none")
     plan.update(durationMs=5000, events=[])
     d = plan["direction"]
     d["layers"] = []
@@ -458,7 +458,7 @@ def test_director_proposal_requires_original_layout(case):
     assert "保留实景、常驻身份、字幕与山水" not in task
 
 
-def alternate(opening="free", nav="transition", emphasis="halo"):
+def alternate(opening="free", nav="overview", emphasis="halo"):
     p = deepcopy(DESIGN)
     p["direction"]["composition"] = {
         "series": "窗影随口播移动",
@@ -529,9 +529,9 @@ def test_reflow_does_not_move_captions_or_identity(mode, box):
     p["durationMs"] = 5000
     top, low = scene(3.7, p, ((0, "本月"),), media.captions(subs, {}))
     assert (top.getbbox() is None) == (mode == "caption")
-    assert low.crop((690, 84, 1070, 275)).getbbox()
-    assert low.crop((210, 310, 850, 423)).getbbox()
-    assert not low.crop((0, 455, 1080, 840)).getbbox()
+    assert low.crop((690, 35, 988, 160)).getbbox()
+    assert low.crop((210, 288, 850, 364)).getbbox()
+    assert not low.crop((0, 410, 1080, 840)).getbbox()
     p["events"][0]["box"] = [25, 280, 300, 340]
     with pytest.raises(w.WorkflowError, match="讲解框越界|字幕批注"):
         media.check_design(
@@ -539,16 +539,217 @@ def test_reflow_does_not_move_captions_or_identity(mode, box):
         )
 
 
-def test_transition_leaves_room_after_chapter_change():
+def test_legacy_transition_leaves_room_after_chapter_change():
     from pipeline.monthly_art import scene
 
-    p = alternate("none")
+    p = alternate("none", "transition")
     p.update(durationMs=5000, events=[])
 
     def pixels(t):
         top, low = scene(t, p, ((0, "本月"),), [])
-        assert not top.getbbox()
-        return low.crop((300, 438, 790, 530)).getbbox()
+        assert not low.crop((300, 290, 790, 365)).getbbox()
+        return top.crop((300, 90, 790, 180)).getbbox()
 
     assert pixels(1.5)
     assert not pixels(4.1)
+
+
+@pytest.mark.parametrize("staged", [False, True])
+def test_story_music_and_review_receipts(case, tmp_path, monkeypatch, staged):
+    job, fields = case
+    fields[m.fs.COL_CONTENT] = fields[m.fs.COL_CONTENT].replace(
+        "辛金的小伙伴", "辛金适合复盘"
+    )
+    proposal = deepcopy(DESIGN)
+    proposal["direction"]["beats"] = [
+        {"first": 0, "role": "开场", "intent": "认识老师"},
+        {"first": 2, "role": "展开", "intent": "回顾经验"},
+    ]
+    proposal["events"][0].update(
+        quote="复盘",
+        label="回顾经验",
+        motif="ink",
+        story={
+            "kind": "study",
+            "cue": 2,
+            "atMs": 3010,
+            "finishMs": 4030,
+            "before": "合起的卷轴",
+            "action": "展开旧卷",
+            "after": "圈注要点",
+            "silent": "哪一行被圈出？",
+        },
+    )
+    monkeypatch.setattr(m.sound, "LIBRARY", tmp_path)
+    track = tmp_path / "test.mp3"
+    if os.environ.get("LIVECLIP_MONTHLY_TEST_CLIP"):
+        import subprocess
+
+        subprocess.run(
+            [
+                config.FFMPEG_BIN,
+                "-v",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "sine=frequency=330:duration=2",
+                track,
+            ],
+            check=True,
+        )
+    else:
+        track.write_bytes(b"music")
+    proposal["sound"] = {"tracks": [track.name], "foley": True}
+    if staged:
+        proposal["direction"]["camera"] = [
+            [0, 1, 540, 960],
+            [2800, 1.09, 490, 900],
+            [5000, 1, 540, 960],
+        ]
+        proposal["events"][0].update(
+            region=[0, 1530, 1080, 1920],
+            stage=[
+                {
+                    "kind": "sun",
+                    "color": "#f5ae46",
+                    "frames": [
+                        [2450, 100, 1710, 560, 1, 0],
+                        [4900, 970, 1750, 720, 1, 0],
+                    ],
+                },
+                {
+                    "kind": "ink",
+                    "text": "回顾",
+                    "frames": [
+                        [2450, 550, 160, 149, 1, 0],
+                        [4900, 680, 200, 170, 1, 0],
+                    ],
+                },
+            ],
+        )
+    design(job, proposal)
+    receipt = jobs.job_dir(job) / "monthly" / "v001"
+    assert read_json(receipt / "plan.json")["storyboard"][1]["actions"] == ["study"]
+    upload(job)
+    if os.environ.get("LIVECLIP_MONTHLY_TEST_CLIP"):
+        qa = w.next_action(job)["mediaChecks"]
+        assert qa["motion"][0]["cue"] == 2 and Path(qa["silent"]).is_file()
+    fields[m.fs.COL_STATUS] = "老师通过"
+    text = fields[m.fs.COL_CONTENT]
+    fields[m.fs.COL_CONTENT] = text.replace("适合复盘", "不要复盘")
+    with pytest.raises(w.WorkflowError, match="否定"):
+        m.run(job, "approve", revision=1)
+    fields[m.fs.COL_CONTENT] = text
+    m.run(job, "approve", revision=1)
+    data = track.read_bytes()
+    track.write_bytes(b"changed")
+    with pytest.raises(w.WorkflowError, match="渲染资源"):
+        m.run(job, "final", revision=1)
+    track.write_bytes(data)
+    m.run(job, "final", revision=1)
+    draft = read_json(receipt / "draft-render.json")
+    final = read_json(receipt / "final-render.json")
+    assert draft["planHash"] == final["planHash"]
+    if os.environ.get("LIVECLIP_MONTHLY_TEST_CLIP"):
+        assert draft["mix"] == final["mix"]
+        assert final["width"] == 1080 and final["qa"]["motion"]
+
+
+@pytest.mark.parametrize("mode", ["transition", "none", "index", "current"])
+def test_new_monthly_design_requires_full_timeline(case, mode):
+    job, _ = case
+    with pytest.raises(w.WorkflowError, match="完整章节时间轴"):
+        design(job, alternate("none", mode))
+
+
+def test_timeline_survives_pauses_changes_and_last_frame():
+    from PIL import Image, ImageDraw
+
+    from pipeline.monthly_art import scene
+    from pipeline.monthly_qa import inspect_frame
+
+    p = alternate("none", "overview")
+    p.update(durationMs=5000, events=[], _layout={"side": "right", "idY": [1196]})
+    chapters = tuple((c["startMs"] / 1000, c["label"]) for c in p["chapters"])
+    for i in [0, 36, 94, 95, 149]:
+        t = i / 30
+        top, low = scene(t, p, chapters, [])
+        assert top.crop((234, 105, 540, 160)).getbbox()
+        assert top.crop((540, 105, 846, 160)).getbbox()
+        assert low.crop((0, 260, 1080, 500)).getbbox() is None
+        x = round(234 + 612 * t / 5)
+        assert top.getpixel((x, 170))[:3] == tuple(bytes.fromhex(p["accent"][1:]))
+        assert top.crop((234, 170, 847, 171)).getchannel("A").getextrema()[0] >= 190
+        frame = Image.new("RGBA", (1080, 1920), "#d9d7d2")
+        frame.alpha_composite(top)
+        frame.alpha_composite(low, (0, 1080))
+        preview = frame.convert("RGB").resize((360, 640))
+        inspect_frame(preview, i, p, None)
+        ImageDraw.Draw(preview).rectangle((78, 31, 179, 53), fill="white")
+        with pytest.raises(w.WorkflowError, match="章节时间轴"):
+            inspect_frame(preview, i, p, None)
+
+
+def test_one_global_playhead_for_unequal_chapters():
+    from pipeline.monthly_art import scene
+
+    p = alternate("none", "overview")
+    p.update(durationMs=84100, events=[])
+    chapters = (
+        (0, "本月"),
+        (19.65, "工作"),
+        (29.2, "收入"),
+        (36.67, "感情"),
+        (50.88, "寄语"),
+    )
+    for t in (0, 19.64, 19.65, 29.19, 29.2, 36.66, 36.67, 42.05, 50.87, 50.88, 84.07):
+        top, _ = scene(t, p, chapters, [])
+        single, _ = scene(t, p, ((0, "本月"),), [])
+        # The line must be identical even when the same clip is re-chaptered.
+        box = (234, 167, 847, 174)
+        assert top.crop(box).tobytes() == single.crop(box).tobytes()
+        pixels = top.crop((234, 170, 847, 171))
+        assert pixels.getchannel("A").getextrema()[0] >= 190
+        end = round(612 * t / 84.1)
+        played = tuple(bytes.fromhex(p["accent"][1:]))
+        for i in range(613):
+            if i < end - 7 or i == end:
+                assert pixels.getpixel((i, 0))[:3] == played
+            elif i > end + 7:
+                assert pixels.getpixel((i, 0))[:3] != played
+
+
+@pytest.mark.parametrize("entry", ["rise", "sweep", "unfold", "fade"])
+@pytest.mark.parametrize("side", ["left", "right"])
+def test_phone_controls_clear_readable_text(entry, side):
+    from pipeline import monthly_art as art
+
+    p = alternate("free", "overview", "line")
+    p.update(durationMs=5000, events=[], _layout={"side": side, "idY": [1256]})
+    p["direction"]["entry"] = entry
+    p["direction"]["layers"] = [
+        {"kind": "seal", "startMs": 0, "endMs": 2000, "opacity": 1}
+    ]
+    chapters = tuple(
+        (i, word) for i, word in enumerate(("本月", "工作", "收入", "感情", "寄语"))
+    )
+    lines = [(0, 5, "复盘总结自身过往经验重点", "过往经验重点")]
+    for t in (0.25, 0.55, 1.3):
+        top, low = art.scene(t, p, chapters, lines)
+        rail = (
+            top.crop((0, 0, 1080, 200))
+            .getchannel("A")
+            .point(lambda a: 255 if a > 180 else 0)
+        )
+        left, first, right, last = rail.getbbox()
+        assert 225 <= left < right <= 855 and 99 <= first < last <= 180
+        for layer, offset in ((top.crop((0, 200, 1080, top.height)), 200), (low, 1080)):
+            # Ignore the diffuse glow. Check against the phone viewport, independently of renderer constants.
+            x, y, r, b = (
+                layer.getchannel("A").point(lambda v: 255 if v > 180 else 0).getbbox()
+            )
+            assert x >= 94 and r <= 986
+            assert y + offset >= 204 and b + offset <= 1465
+        assert top.crop((234, 170, 847, 171)).getchannel("A").getextrema()[0] >= 190
+        assert low.crop((200, 310, 880, 340)).getchannel("A").getextrema()[1] > 230

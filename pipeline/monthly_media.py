@@ -8,8 +8,10 @@ import json
 import math
 import re
 import subprocess
+import tempfile
 from pathlib import Path
 
+from . import monthly_sound, monthly_stage, monthly_story
 from .config import FFMPEG_BIN, FFPROBE_BIN
 from .monthly_composition import check_composition, check_note
 from .monthly_direction import ELEMENTS, matches
@@ -55,6 +57,10 @@ def resources():
         Path(__file__).with_name("monthly_composition.py"),
         Path(__file__).with_name("monthly_lettering.py"),
         Path(__file__).with_name("monthly_direction.py"),
+        *(
+            Path(__file__).with_name(f"monthly_{n}.py")
+            for n in ("story", "moves", "sound", "qa", "stage")
+        ),
         *(
             ASSETS / name
             for name in ("配图.png", "青绿山水.png", "MaShanZheng-Regular.ttf")
@@ -163,7 +169,7 @@ def png_name(value):
 def check_direction(direction, duration):
     require(
         isinstance(direction, dict)
-        and set(direction) - {"composition"}
+        and set(direction) - {"composition", "beats", "camera", "stage"}
         == {"concept", "titleFont", "captionFont", "entry", "layers", "glyphs"},
         "请为本期单独设计构图、字形、入场和动效图层",
     )
@@ -178,6 +184,10 @@ def check_direction(direction, duration):
     )
     if "composition" in direction:
         check_composition(direction["composition"])
+    if "camera" in direction:
+        monthly_stage.check_camera(direction["camera"], duration)
+    if "stage" in direction:
+        monthly_stage.check_tracks(direction["stage"], 0, duration)
     for layer in direction["layers"]:
         keys = {"kind", "startMs", "endMs", "opacity"}
         kind = layer["kind"]
@@ -221,7 +231,7 @@ def check_direction(direction, duration):
 
 def check_design(plan, subs, duration, *, final=False):
     require(
-        set(plan)
+        set(plan) - {"sound"}
         == {
             "title",
             "topY",
@@ -274,6 +284,9 @@ def check_design(plan, subs, duration, *, final=False):
         f"{plan['title'][:2]}需用{element}的色系，例如{ELEMENTS[element][1]}。衣服和道具可用其他颜色。",
     )
     check_direction(plan["direction"], duration)
+    beats = plan["direction"].get("beats")
+    if beats is not None:
+        monthly_story.check_beats(beats, subs)
     comp = plan["direction"].get("composition", {})
     glyphs = plan["direction"]["glyphs"]
     require(
@@ -308,6 +321,8 @@ def check_design(plan, subs, duration, *, final=False):
         )
         last = ch["startMs"]
     require(chapters[0]["startMs"] == 0, "第一章从零开始")
+    if "sound" in plan:
+        monthly_sound.check(plan["sound"], chapters)
     last = plan["introMs"]
     require(
         plan["events"] or duration <= 7000 or (comp and plan["keywords"]),
@@ -319,7 +334,7 @@ def check_design(plan, subs, duration, *, final=False):
         custom = "mode" in e or "box" in e
         require(
             (not custom or (comp and {"mode", "box"} <= set(e)))
-            and set(e) - {"mode", "box"}
+            and set(e) - {"mode", "box", "story", "stage", "region"}
             == {"startMs", "endMs", "label", "motif", "side", "scale", "quote"}
             and ms(e["startMs"], last, duration - 600)
             and ms(e["endMs"], e["startMs"] + 600, duration)
@@ -332,6 +347,17 @@ def check_design(plan, subs, duration, *, final=False):
         )
         if custom:
             check_note(e)
+        if "stage" in e:
+            require(not custom and e["motif"] == "ink", "自由分镜不可叠加固定题图")
+            monthly_stage.check_tracks(e["stage"], e["startMs"], e["endMs"], e["label"])
+            if "story" in e:
+                monthly_stage.check_region(e)
+        require(
+            "region" not in e or ("stage" in e and "story" in e),
+            "仅自由情景需要验收区域",
+        )
+        if "story" in e:
+            monthly_story.check_story(e, beats, subs)
         speech = "".join(
             s["text"]
             for s in subs
@@ -397,22 +423,41 @@ def captions(subs, keywords):
 
 
 def render(source, output, design, subs, duration, *, draft):
+    with tempfile.TemporaryDirectory(prefix="monthly-") as work:
+        return _render(source, output, design, subs, duration, draft, Path(work))
+
+
+def _render(source, output, design, subs, duration, draft, work):
+    from . import monthly_qa
     from .monthly_art import scene
 
     lines = captions(subs, design["keywords"])
     chapters = tuple((c["startMs"] / 1000, c["label"]) for c in design["chapters"])
     plan = {**design, "durationMs": duration}
+    plan.setdefault("_layout", {"side": "right", "idY": [1196]})
+    sound = plan.get("sound", {})
+    mixed = bool(
+        sound.get("tracks")
+        or (sound.get("foley") and any("story" in e for e in plan["events"]))
+    )
+    track = work / "mix.f32"
+    audio = monthly_sound.mix(source, plan, track) if mixed else {"mode": "voice"}
     w, h = (720, 1280) if draft else (1080, 1920)
     # Overlay once on the same full-resolution canvas. Downsample only the review copy.
+    camera = monthly_stage.camera_filter(design["direction"].get("camera"), FPS)
+    staged = any(monthly_stage.all_tracks(design))
+    split = 1080 if staged else 960
     graph = (
-        f"[0:v]fps={FPS},scale=1080:1920,setsar=1[cam];"
+        f"[0:v]fps={FPS},scale=1080:1920,setsar=1{camera}[cam];"
         "[1:v]scale=out_color_matrix=bt709:out_range=tv,format=yuva420p,split[tt][bb];"
-        "[tt]crop=1080:960:0:0[title];[bb]crop=1080:840:0:960[low];"
+        f"[tt]crop=1080:{split}:0:0[title];[bb]crop=1080:840:0:{split}[low];"
         "[cam][title]overlay=0:0:shortest=1[tmp];"
         f"[tmp][low]overlay=0:1080:shortest=1,scale={w}:{h}[out]"
     )
     output.parent.mkdir(parents=True, exist_ok=True)
     tmp = output.with_suffix(".encoding.mp4")
+    script = work / "layers.ffgraph"
+    script.write_text(graph, encoding="ascii")
     cmd = [
         FFMPEG_BIN,
         "-hide_banner",
@@ -426,17 +471,18 @@ def render(source, output, design, subs, duration, *, draft):
         "-pix_fmt",
         "rgba",
         "-s",
-        "1080x1800",
+        f"1080x{split + 840}",
         "-r",
         str(FPS),
         "-i",
         "pipe:0",
-        "-filter_complex",
-        graph,
+        *([*monthly_sound.RAW, "-i", track] if mixed else []),
+        "-filter_complex_script",
+        script,
         "-map",
         "[out]",
         "-map",
-        "0:a:0",
+        "2:a:0" if mixed else "0:a:0",
         "-pix_fmt",
         "yuv420p",
         "-c:v",
@@ -454,10 +500,15 @@ def render(source, output, design, subs, duration, *, draft):
         tmp,
     ]
     count = math.ceil(duration * FPS / 1000)
+    points = monthly_qa.samples(plan, lines, count)
+    refs = {}
     with subprocess.Popen(cmd, stdin=subprocess.PIPE, bufsize=4194304) as process:
         try:
             for i in range(count):
-                for layer in scene(i / FPS, plan, chapters, lines):
+                layers = scene(i / FPS, plan, chapters, lines)
+                if i in points:
+                    refs[i] = monthly_qa.reference(*layers)
+                for layer in layers:
                     process.stdin.write(layer.tobytes())
             process.stdin.close()
         except BaseException:
@@ -470,5 +521,7 @@ def render(source, output, design, subs, duration, *, draft):
         and abs(info["durationMs"] - duration) <= 85,
         "成片尺寸或时长偏差过大，未发布",
     )
+    info["mix"] = audio
+    info["qa"] = monthly_qa.verify(tmp, plan, refs, output, mixed)
     tmp.replace(output)
     return info

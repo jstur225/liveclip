@@ -12,6 +12,49 @@ import numpy as np
 
 from .config import FFMPEG_BIN, ROOT
 
+# 1080 × 1920 master. The phone reference shows a 930 × 1821 viewport
+# with back controls to y=180 and the first playback controls at y≈1395.
+# Centre-fill trims about 50 master pixels per side. Leave additional room.
+TEXT_LEFT, TEXT_RIGHT = 102, 978
+TITLE_TOP, TITLE_BOTTOM = 216, 444
+CAPTION_Y, CHAPTER_Y, LINE_Y = 1404, 134, 170
+# Center between the phone status row and the title, clear of the back/mini-player buttons.
+LINE_LEFT, LINE_RIGHT = 234, 846
+ID_MIN, ID_MAX = 1104, 1146
+
+
+def identity_x(side):
+    # Identity artwork includes 55px of transparent outer padding.
+    return 48 if side == "left" else 654
+
+
+def title_glyphs(direction):
+    """Fit the whole composition once, preserving spacing throughout entry."""
+    glyphs = direction["glyphs"]
+    if not glyphs:
+        return []
+    left = min(x - s / 2 for x, _, s, _ in glyphs)
+    right = max(x + s / 2 for x, _, s, _ in glyphs)
+    top = min(y - s / 2 for _, y, s, _ in glyphs)
+    bottom = max(y + s / 2 for _, y, s, _ in glyphs)
+    edge = TEXT_RIGHT - (
+        68 if any(l["kind"] == "seal" for l in direction["layers"]) else 0
+    )
+    scale = min(
+        1,
+        (edge - TEXT_LEFT) / (right - left),
+        (TITLE_BOTTOM - TITLE_TOP) / (bottom - top),
+    )
+    cx, cy = (left + right) / 2, (top + bottom) / 2
+    w, h = (right - left) * scale / 2, (bottom - top) * scale / 2
+    tx = max(TEXT_LEFT + w, min(cx, edge - w))
+    ty = max(TITLE_TOP + h, min(cy, TITLE_BOTTOM - h))
+    return [
+        (tx + (x - cx) * scale, ty + (y - cy) * scale, round(s * scale), delay)
+        for x, y, s, delay in glyphs
+    ]
+
+
 # The ranges concern hue families, never a prescribed swatch, costume or motif.
 ELEMENTS = {
     "木": ("甲乙", "松绿、青绿、竹青", (78, 175)),
@@ -151,13 +194,13 @@ def clearance(box, side, y):
     x, top, w, h = box
     cx = x + w / 2
     gaps = []
-    for offset, width in ((0, 211), (54, 163), (89, 268)):
+    for offset, width in ((0, 195), (54, 146), (89, 240)):
         dy = max(0, (y + offset - top - 0.51 * h) / (0.51 * h))
         if dy >= 1:
             continue
         radius = 0.48 * w * (1 - dy * dy) ** 0.5
         room = cx - radius if side == "left" else 1080 - cx - radius
-        gaps.append(room - width - 70)
+        gaps.append(room - width - TEXT_LEFT)
     return min(gaps, default=1080)
 
 
@@ -167,7 +210,7 @@ def placement(track):
         return {
             "coverage": 0,
             "side": "right",
-            "idY": [1248],
+            "idY": [ID_MAX],
             "safeTop": 455,
             "warnings": ["未可靠定位人脸，导演需逐帧核查发顶、下巴和人物介绍"],
         }
@@ -184,7 +227,14 @@ def placement(track):
     # One side per shot. Prefer the right unless the name would encroach on the jaw.
     def fit(side):
         return [
-            next((y for y in range(1196, 1257, 6) if clearance(b, side, y) >= 15), None)
+            next(
+                (
+                    y
+                    for y in range(ID_MIN, ID_MAX + 1, 6)
+                    if clearance(b, side, y) >= 15
+                ),
+                None,
+            )
             for b in boxes
         ]
 
@@ -192,7 +242,7 @@ def placement(track):
     side = min(options, key=lambda key: options[key].count(None))
     if None in options[side]:
         warnings.append("两侧空间不足，请检查草稿中的人物介绍，必要时先调整原片构图")
-    levels = [v or 1256 for v in options[side]]
+    levels = [v or ID_MAX for v in options[side]]
     stable = int(np.percentile(levels, 85))
     if max(levels) - stable <= 18:
         levels = [max(levels)] * len(levels)
@@ -210,6 +260,7 @@ def placement(track):
         warnings.append("头顶留白较少，请缩小题字或移至侧方")
     return {
         "coverage": round(coverage, 3),
+        "faceBoxes": boxes,
         "side": side,
         "idY": levels,
         "safeTop": min(455, safe_top),
@@ -229,9 +280,12 @@ def identity_top(scene, t):
     pos = min(len(levels) - 1, max(0, t * 2 - 0.5))
     i = int(pos)
     u = pos - i
-    return round(
-        levels[i]
-        + (levels[min(i + 1, len(levels) - 1)] - levels[i]) * u * u * (3 - 2 * u)
+    return min(
+        ID_MAX,
+        round(
+            levels[i]
+            + (levels[min(i + 1, len(levels) - 1)] - levels[i]) * u * u * (3 - 2 * u)
+        ),
     )
 
 
@@ -246,7 +300,8 @@ def review(design, hints):
     warnings = layout["warnings"] + hints["palette"][element]["notes"]
     if (
         max(
-            (y + size / 2 for _, y, size, _ in design["direction"]["glyphs"]), default=0
+            (y + size / 2 for _, y, size, _ in title_glyphs(design["direction"])),
+            default=0,
         )
         > layout["safeTop"]
     ):

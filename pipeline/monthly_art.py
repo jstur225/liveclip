@@ -8,7 +8,21 @@ from pathlib import Path
 import numpy as np
 from PIL import Image, ImageChops, ImageDraw, ImageFilter, ImageFont, ImageOps
 
-from .monthly_direction import identity_top, outline
+from .monthly_direction import (
+    CAPTION_Y,
+    CHAPTER_Y,
+    LINE_LEFT,
+    LINE_RIGHT,
+    LINE_Y,
+    TEXT_LEFT,
+    TEXT_RIGHT,
+    TITLE_BOTTOM,
+    TITLE_TOP,
+    identity_top,
+    identity_x,
+    outline,
+    title_glyphs,
+)
 
 P = Path(__file__).resolve().parents[1] / "assets" / "feiyi-monthly"
 
@@ -146,16 +160,16 @@ def identity(typeface, side):
     glow(g, 187, 99, 376, 183, "#130e07", 138)
     center(
         g,
-        typ("菲一老师", typeface, 46, ivory, 1.2, "#332313", 0.94, 4, "#0e0b08", 225),
-        146 if left else 206,
+        typ("菲一老师", typeface, 42, ivory, 1.2, "#332313", 0.94, 4, "#0e0b08", 225),
+        139 if left else 212,
         47,
     )
-    center(g, seal("四柱", 23), 252 if left else 312, 47)
+    center(g, seal("四柱", 23), 240 if left else 312, 47)
     for text, y in (("十年教学经验", 94), ("星图深处四柱签约老师", 129)):
-        half = font(sans, 26).getlength(text) / (2 * S)
+        half = font(sans, 24).getlength(text) / (2 * S)
         center(
             g,
-            typ(text, sans, 26, ivory, 0.15, "#23180f", 1, 4, "#120b05", 230),
+            typ(text, sans, 24, ivory, 0.15, "#23180f", 1, 4, "#120b05", 230),
             55 + half if left else 323 - half,
             y,
         )
@@ -172,7 +186,7 @@ def caption(s, key, red, face, emphasis="ink", phase=1):
         if cut < 0
         else [(s[:cut], False), (key, True), (s[cut + len(key) :], False)]
     )
-    sz = min(88, round(868 / (len(s) + 0.3)))
+    sz = min(86, int((TEXT_RIGHT - TEXT_LEFT - 24) / (len(s) + 0.12 * len(key) + 0.2)))
     parts = []
     total = 0
     for st, hi in runs:
@@ -224,7 +238,7 @@ def caption(s, key, red, face, emphasis="ink", phase=1):
         parts.append((b, advance, hi))
         total += advance
     total += 5 * (len(parts) - 1)
-    x = 532 - total / 2
+    x = 540 - total / 2
     glow(g, 530, 79, min(1080, round(total + 240)), 154, ivory, 86)
     for b, w, hi in parts:
         if hi and emphasis != "ink":
@@ -238,59 +252,68 @@ def caption(s, key, red, face, emphasis="ink", phase=1):
 
 @lru_cache(8)
 def nav(index, chapters, red):
-    g = blank(855, 97)
-    glow(g, 407, 45, 840, 96, "#fffdf6", 72)
+    width = LINE_RIGHT - LINE_LEFT
+    g = blank(width + 48, 96)
+    glow(g, g.width // 2, 43, g.width, 96, "#fffdf6", 82)
+    step = width / len(chapters)
     for n, (_, label) in enumerate(chapters):
-        x = (n + 0.5) * 855 / len(chapters)
+        x = 24 + (n + 0.5) * step
         on = n == index
         center(
             g,
             typ(
                 label,
                 kai,
-                46 if on else 40,
+                min(47 if on else 41, int((step - 14) / len(label))),
                 red if on else "#27302b",
-                1.5 if on else 1,
+                1.6 if on else 1,
                 outline(red) if on else ivory,
-                1.65,
+                1.8,
                 3,
                 ivory,
-                220,
+                218,
                 0,
             ),
             x,
-            39,
+            41,
         )
-        stroke(g, x - 57, 73, x + 57, 73, "#fffcf1b6", 4)
-        stroke(g, x - 57, 74, x + 57, 74, red if n < index else "#7f736a9a", 2)
     return g
 
 
-def lower(g, t, chapters, duration, lines, red, direction, layout, note=None):
+def timeline(g, t, duration, accent):
+    """A single time scale for the entire video, independent of chapter boundaries."""
+    left, right, y = LINE_LEFT, LINE_RIGHT, LINE_Y
+    x = left + (right - left) * min(1, max(0, t / duration))
+    stroke(g, left, y, right, y, "#fffbedde", 7)
+    stroke(g, left, y, right, y, "#675f56bf", 3)
+    stroke(g, left, y, x, y, accent, 4)
+    dot(g, x, y, 7, ivory)
+    dot(g, x, y, 5, accent)
+
+
+def navigation_layer(top, t, chapters, duration, red, kind):
     idx = max(i for i, (st, _) in enumerate(chapters) if t >= st)
-    a = chapters[idx][0]
-    b = chapters[idx + 1][0] if idx + 1 < len(chapters) else duration
-    k = min(1, (t - a) / max(0.01, b - a))
+    if kind == "overview":
+        put(top, nav(idx, chapters, red), LINE_LEFT - 24, CHAPTER_Y - 41)
+        timeline(top, t, duration, red)
+    elif kind != "none":
+        from .monthly_lettering import navigation
+
+        a = chapters[idx][0]
+        b = chapters[idx + 1][0] if idx + 1 < len(chapters) else duration
+        k = min(1, (t - a) / max(0.01, b - a))
+        navigation(top, kind, chapters, idx, t - a, b - a, red, k)
+
+
+def lower(g, t, lines, red, direction, layout, note=None):
     side = layout["side"]
     put(
         g,
         identity(FONTS[direction["titleFont"]], side),
-        15 if side == "left" else 687,
+        identity_x(side),
         identity_top(layout, t) - 24 - 1080,
     )
     comp = direction.get("composition", {})
-    kind = comp.get("navigation", "overview")
-    if kind == "overview":
-        put(g, nav(idx, chapters, red), 107, 1511 - 1080)
-        x = 107 + (idx + 0.5) * 855 / len(chapters) - 57
-        y = 1584 - 1080
-        stroke(g, x, y, x + 114 * k, y, red, 3)
-        dot(g, x + 114 * k, y, 6, ivory)
-        dot(g, x + 114 * k, y, 4, red)
-    elif kind != "none":
-        from .monthly_lettering import navigation
-
-        navigation(g, kind, chapters, idx, t - a, b - a, red, k)
     for a, b, s, key in lines:
         if a <= t < b:
             q = ease((t - a + 0.026) / 0.098) if a > 0 else 1
@@ -307,7 +330,7 @@ def lower(g, t, chapters, duration, lines, red, direction, layout, note=None):
                 g,
                 image,
                 0,
-                1454 - 78 - 1080 + round(5 * (1 - q)),
+                CAPTION_Y - 78 - 1080 + round(5 * (1 - q)),
                 0.56 + 0.44 * q,
             )
             break
@@ -826,14 +849,14 @@ def hero(g, t, plan):
     direction = plan["direction"]
     mode = direction["entry"]
     face = FONTS[direction["titleFont"]]
-    for i, c in enumerate(title):
-        x, y, size, delay = direction["glyphs"][i]
+    for i, (c, glyph) in enumerate(zip(title, title_glyphs(direction))):
+        x, y, size, delay = glyph
         delay /= 1000
         v = ease((t + 0.19 - delay) / min(0.46, end * 0.38))
         if mode == "unfold":
             x = 540 + (x - 540) * (0.72 + 0.28 * v)
         elif mode == "sweep":
-            x -= 56 * (1 - v)
+            x = max(TEXT_LEFT + size / 2, x - 56 * (1 - v))
         b = typ(
             c,
             face,
@@ -851,7 +874,7 @@ def hero(g, t, plan):
             g,
             b,
             x,
-            y + (40 * (1 - v) if mode == "rise" else 0),
+            min(TITLE_BOTTOM - size / 2, y + (40 * (1 - v) if mode == "rise" else 0)),
             k * v,
         )
 
@@ -936,7 +959,9 @@ def paint_layers(top, base, t, plan, chapters):
         elif kind == "foil":
             stream(g, plan["topY"] + 120, local, 1, True)
         elif kind == "seal":
-            center(g, seal("月运", 50), 1013, plan["topY"])
+            center(
+                g, seal("月运", 50), TEXT_RIGHT - 26, max(TITLE_TOP + 56, plan["topY"])
+            )
         elif kind == "hills":
             mountains(g, local)
         elif kind == "water":
@@ -958,9 +983,21 @@ def paint_layers(top, base, t, plan, chapters):
 
 
 def scene(t, plan, chapters, lines):
-    top = blank(1080, 960)
+    from .monthly_stage import all_tracks, compose
+
+    staged = any(all_tracks(plan))
+    top = blank(1080, 1080 if staged else 960)
     base = blank(1080, 840)
     paint_layers(top, base, t, plan, chapters)
+    if staged:
+        active = list(plan["direction"].get("stage", []))
+        for e in plan["events"]:
+            if e["startMs"] <= t * 1000 < e["endMs"]:
+                active.extend(e.get("stage", []))
+        if active:
+            frame = compose(plan, t, active)
+            top.alpha_composite(frame.crop((0, 0, 1080, 1080)))
+            base.alpha_composite(frame.crop((0, 1080, 1080, 1920)))
     comp = plan["direction"].get("composition", {})
     if comp.get("opening") == "paper":
         from .monthly_lettering import title_paper
@@ -971,9 +1008,14 @@ def scene(t, plan, chapters, lines):
     note = None
     for event in plan["events"]:
         a, b = event["startMs"] / 1000, event["endMs"] / 1000
-        if not a <= t < b:
+        if not a <= t < b or "stage" in event:
             continue
         k = fade(t, a, b, min(0.37, (b - a) / 3))
+        if "story" in event:
+            from .monthly_moves import draw
+
+            draw(top, event, t, plan["topY"], k, plan["accent"])
+            continue
         if event.get("mode") == "caption":
             note = event["label"]
             continue
@@ -982,7 +1024,7 @@ def scene(t, plan, chapters, lines):
 
             annotation(top, t - a, k, event, plan["accent"])
             continue
-        y = plan["topY"]
+        y = max(TITLE_TOP + 64, plan["topY"])
         kind = event["motif"]
         right = event["side"] == "right"
         if kind.endswith(".png"):
@@ -998,7 +1040,7 @@ def scene(t, plan, chapters, lines):
                 y - 15 * (1 - k) + 5 * sin(2 * t),
                 k,
             )
-        x = 531 if kind == "ink" else (402 if right else 674)
+        x = 540 if kind == "ink" else (410 if right else 670)
         label = event["label"]
         width = min(600 if kind != "ink" else 835, 112 * len(label))
         topcall(top, label, x, y, width // len(label), k, True, plan["accent"])
@@ -1010,11 +1052,17 @@ def scene(t, plan, chapters, lines):
             k,
             plan["accent"],
         )
-    lower(
-        base,
+    navigation_layer(
+        top,
         t,
         chapters,
         plan["durationMs"] / 1000,
+        plan["accent"],
+        comp.get("navigation", "overview"),
+    )
+    lower(
+        base,
+        t,
         lines,
         plan["accent"],
         plan["direction"],

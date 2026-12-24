@@ -7,6 +7,14 @@ import numpy as np
 from PIL import Image, ImageDraw
 
 from . import monthly_art as a
+from .monthly_direction import (
+    CHAPTER_Y,
+    TEXT_LEFT,
+    TEXT_RIGHT,
+    TITLE_BOTTOM,
+    TITLE_TOP,
+    title_glyphs,
+)
 
 vermillion = "#a83621"
 
@@ -75,11 +83,11 @@ def title_paper(g, t, p):
     end = p["introMs"] / 1000
     if t > end:
         return
-    glyphs = p["direction"]["glyphs"]
+    glyphs = title_glyphs(p["direction"])
     l = max(6, int(min(x - z / 2 for x, y, z, _ in glyphs)) - 55)
     r = min(1073, int(max(x + z / 2 for x, y, z, _ in glyphs)) + 55)
-    sheet = leaf(r - l, 420).copy()
-    a.center(sheet, a.seal("月运", 35), 34, 356)
+    sheet = leaf(r - l, 430).copy()
+    a.center(sheet, a.seal("月运", 35), max(34, TEXT_LEFT + 18 - l), 356)
     alpha = a.fade(t + 0.23, 0, end + 0.23, 0.44)
     offset = 1 if (l + r) / 2 < 540 else -1
     shade = a.blank(1080, 454)
@@ -98,18 +106,19 @@ def title_paper(g, t, p):
 
 
 def navigation(g, kind, chapters, idx, age, span, accent, progress):
+    row = CHAPTER_Y
     if kind == "index":
         # A running folio number and chapter, with a short vermilion reading mark.
         word = chapters[idx][1]
         x = 540 - len(word) * 24
-        a.center(g, a.seal("卷" + "一二三四五"[idx], 35), x - 28, 477)
+        a.center(g, a.seal("卷" + "一二三四五"[idx], 35), x - 28, row)
         a.center(
             g,
             a.typ(word, a.kai, 49, accent, 1.5, a.ivory, 2.3, 3, a.ivory, 190),
             565,
-            477,
+            row,
         )
-        a.brushline(g, x + 24, 508, len(word) * 48 * progress, 0.91, vermillion)
+        a.brushline(g, x + 24, row + 31, len(word) * 48 * progress, 0.91, vermillion)
         return
     alpha = (
         1 if kind == "current" else a.fade(age + 0.08, 0, min(3.3, span) + 0.08, 0.46)
@@ -121,16 +130,20 @@ def navigation(g, kind, chapters, idx, age, span, accent, progress):
         g,
         a.typ(label, a.kai, 48, accent, 1.3, a.ivory, 2, 4, a.ivory, 212),
         540,
-        476,
+        row,
         alpha,
     )
     for s in (-1, 1):
         x = 540 + s * (len(label) * 24 + 25)
-        a.brushline(g, x if s > 0 else x - 84, 479, 84, alpha * 0.64, accent)
+        a.brushline(g, x if s > 0 else x - 84, row + 2, 84, alpha * 0.64, accent)
 
 
 def annotation(g, t, alpha, e, accent):
     x, y, w, h = e["box"]
+    w = min(w, TEXT_RIGHT - TEXT_LEFT)
+    h = min(h, TITLE_BOTTOM - TITLE_TOP)
+    x = max(TEXT_LEFT, min(x, TEXT_RIGHT - w))
+    y = max(TITLE_TOP, min(y, TITLE_BOTTOM - h))
     label = e["label"]
     mode = e["mode"]
     if mode == "column":

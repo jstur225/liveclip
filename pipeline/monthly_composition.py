@@ -44,7 +44,7 @@ def check_note(e):
         x >= 20 and y >= 68 and x + w <= 1060 and y + h <= 455 and w >= 120 and h >= 92
     ):
         raise WorkflowError("讲解框越界，请使用头顶安全区")
-    if e["mode"] == "column" and (w < 223 or h < 250):
+    if e["mode"] == "column" and (w < 223 or h < 220):
         raise WorkflowError("竖批需要足够的书写空间")
     if (
         e["mode"] == "phrase"
@@ -102,7 +102,17 @@ def structure(d):
             opening += "竖笺"
     cues = set()
     for e in d["events"]:
-        mode = e.get("mode", "横题")
+        mode = "情景" if "story" in e else e.get("mode", "横题")
+        if "stage" in e:
+            mode = "自由分镜"
+            if "region" in e:
+                mode += (
+                    "前景"
+                    if e["region"][1] >= 1350
+                    else "上景"
+                    if e["region"][3] <= 540
+                    else "侧景"
+                )
         if e.get("box"):
             x, _, w, _ = e["box"]
             mode += "左" if x + w / 2 < 425 else "右" if x + w / 2 > 655 else "中"
@@ -112,6 +122,13 @@ def structure(d):
         or l["kind"] in {"folio", "boat", "ducks", "water", "hills", "sprigs"}
         for l in direction["layers"]
     )
+    from .monthly_stage import all_tracks
+
+    bottom = bottom or any(
+        any(f[2] >= 1500 for f in layer["frames"]) for layer in all_tracks(d)
+    )
+    if direction.get("camera"):
+        cues.add("运镜")
     return {
         "opening": opening,
         "cues": sorted(cues),
