@@ -463,8 +463,13 @@ def _merge_time_ranges(ranges: list[dict], *, max_gap_ms: int = 25) -> list[dict
     merged = []
     for item in sorted(ranges, key=lambda value: value["startMs"]):
         previous = merged[-1] if merged else None
-        if previous and item["startMs"] <= previous["endMs"] + max_gap_ms:
+        key = "globalSourceCharRange" if "globalSourceCharRange" in item else "sourceCharRange"
+        consecutive = (not previous or key not in item or key not in previous
+                       or item[key][0] <= previous[key][1] + 1)
+        if previous and consecutive and item["startMs"] <= previous["endMs"] + max_gap_ms:
             previous["endMs"] = max(previous["endMs"], item["endMs"])
+            if key in item and key in previous:
+                previous[key] = [previous[key][0], max(previous[key][1], item[key][1])]
             previous["sourceText"] += item.get("sourceText", "")
         else:
             merged.append(dict(item))

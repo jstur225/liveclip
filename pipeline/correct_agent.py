@@ -599,24 +599,10 @@ def validate_proposal(proposal: dict, utterances: list, *, batch_id: str,
 
 
 def apply_text(utterance: dict, corrected: str) -> str:
-    """应用句子文本；能 1:1 映射时保留字时间，否则在原句区间内重建。"""
-    old_chars = _content_chars(utterance["text"])
-    new_chars = _content_chars(corrected)
-    words = utterance.get("words") or []
-    if len(old_chars) == len(new_chars) == len(words):
-        for word, char in zip(words, new_chars):
-            word["text"] = char
-        mode = "preserved"
-    else:
-        start = int(utterance["start_time"])
-        end = int(utterance["end_time"])
-        duration = max(0, end - start)
-        utterance["words"] = [{
-            "text": char,
-            "start_time": int(start + duration * index / len(new_chars)),
-            "end_time": int(start + duration * (index + 1) / len(new_chars)),
-        } for index, char in enumerate(new_chars)]
-        mode = "rebuilt"
+    """Apply corrections without redistributing unrelated word timestamps."""
+    from .core.chinese import remap_word_times
+
+    mode = remap_word_times(utterance, corrected)
     utterance["text"] = corrected
     return mode
 

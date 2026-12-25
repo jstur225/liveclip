@@ -903,23 +903,37 @@ export function buildFilterGraph(editPlan, clip, video, assPath, teacherSticker 
         "asetpts=PTS-STARTPTS",
         `aformat=sample_fmts=fltp:sample_rates=${video.sampleRate}:channel_layouts=${video.channelLayout}`,
       ];
-      if (segment === hookLast) {
-        videoEffects.push(`fade=t=out:st=${Math.max(0, duration - fadeDuration).toFixed(3)}:d=${fadeDuration}`);
-        audioEffects.push(`afade=t=out:st=${Math.max(0, duration - fadeDuration).toFixed(3)}:d=${fadeDuration}`);
-      }
-      if (segment === bodyFirst && hookSegments.length) {
-        videoEffects.push(`fade=t=in:st=0:d=${fadeDuration}`);
-        audioEffects.push(`afade=t=in:st=0:d=${fadeDuration}`);
-      }
-      if (segment.kind === "body" && seamFadeDuration > 0) {
-        const safeSeamFade = Math.min(seamFadeDuration, duration / 2);
-        if (segment !== bodyFirst) {
-          audioEffects.push(`afade=t=in:st=0:d=${safeSeamFade.toFixed(3)}`);
+      // A visual dip can span 120 ms. Applying that envelope to speech
+      // made the last syllable of a hook disappear before the body began.
+      if (clip.cleanup?.autoSplice) {
+        if (segment === hookLast) {
+          videoEffects.push(`fade=t=out:st=${Math.max(0, duration - fadeDuration).toFixed(3)}:d=${fadeDuration}`);
         }
-        if (segment !== bodyLast) {
-          audioEffects.push(
-            `afade=t=out:st=${Math.max(0, duration - safeSeamFade).toFixed(3)}:d=${safeSeamFade.toFixed(3)}`,
-          );
+        if (segment === bodyFirst && hookSegments.length) {
+          videoEffects.push(`fade=t=in:st=0:d=${fadeDuration}`);
+        }
+        const ramp = Math.min(duration / 2, seamFadeDuration);
+        audioEffects.push(`afade=t=in:st=0:d=${ramp.toFixed(4)}`,
+          `afade=t=out:st=${(duration - ramp).toFixed(4)}:d=${ramp.toFixed(4)}`);
+      } else {
+        if (segment === hookLast) {
+          videoEffects.push(`fade=t=out:st=${Math.max(0, duration - fadeDuration).toFixed(3)}:d=${fadeDuration}`);
+          audioEffects.push(`afade=t=out:st=${Math.max(0, duration - fadeDuration).toFixed(3)}:d=${fadeDuration}`);
+        }
+        if (segment === bodyFirst && hookSegments.length) {
+          videoEffects.push(`fade=t=in:st=0:d=${fadeDuration}`);
+          audioEffects.push(`afade=t=in:st=0:d=${fadeDuration}`);
+        }
+        if (segment.kind === "body" && seamFadeDuration > 0) {
+          const safeSeamFade = Math.min(seamFadeDuration, duration / 2);
+          if (segment !== bodyFirst) {
+            audioEffects.push(`afade=t=in:st=0:d=${safeSeamFade.toFixed(3)}`);
+          }
+          if (segment !== bodyLast) {
+            audioEffects.push(
+              `afade=t=out:st=${Math.max(0, duration - safeSeamFade).toFixed(3)}:d=${safeSeamFade.toFixed(3)}`,
+            );
+          }
         }
       }
       videoEffects.push('settb=AVTB',`setpts=PTS+${(plannedStartMs / 1000).toFixed(6)}/TB`);
@@ -1071,14 +1085,31 @@ async function renderPlan(temporaryAssDir) {
       }];
     }
     if (clip.strictHumanBoundaries) {
+      const original = [Math.round(clip.start * 1000), Math.round(clip.end * 1000)];
+      const splice = clip.cleanup?.autoSplice;
+      const [startMs, endMs] = splice?.bodyMs ?? original;
+      if (splice) {
+        const mediaEnd = concatSegments.length ? concatSegments.at(-1).timelineEndMs : Math.round(video.duration * 1000);
+        const invalid = [startMs, endMs].some((value, i) => value !== original[i] && (
+          !Number.isInteger(value) || Math.abs(value - original[i]) > 340 ||
+          !splice.edges?.some(e => e.part === "body" && e.edge === (i ? "end" : "start")
+            && e.wasMs === original[i] && e.nowMs === value)
+        ));
+        if (invalid || startMs < 0 || startMs > original[0] || endMs < original[1]
+          || (endMs !== original[1] && endMs > mediaEnd)) {
+          throw new Error(`切片 ${clip.index} 缺少有效的原音字界复核`);
+        }
+      }
       return [{
         ...clip,
         semanticStart: clip.start,
         semanticEnd: clip.end,
-        startMs: Math.round(clip.start * 1000),
-        endMs: Math.round(clip.end * 1000),
-        duration: Math.round((clip.end - clip.start) * 1000) / 1000,
-        boundaryPadding: { beforeMs: 0, afterMs: 0 },
+        start: startMs / 1000,
+        end: endMs / 1000,
+        startMs,
+        endMs,
+        duration: (endMs - startMs) / 1000,
+        boundaryPadding: { beforeMs: original[0] - startMs, afterMs: endMs - original[1] },
       }];
     }
     const mediaDuration = concatSegments.length
@@ -1103,6 +1134,7 @@ async function renderPlan(temporaryAssDir) {
       bodyRange,
       hookRange,
       removals: cleanup.removals,
+      minKeptSpanMs: cleanupConfig.minKeptSpanMs,
       transitionDurationMs: Number(clip.transition?.durationMs ?? 0),
     });
     validateEditTimeline(editPlan);

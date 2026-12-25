@@ -1,5 +1,6 @@
 # -*- coding: utf-8 -*-
 """中文文本标准化。"""
+from difflib import SequenceMatcher
 from functools import lru_cache
 
 from .utils import is_punct
@@ -68,12 +69,65 @@ def contains_emoji(text: str) -> bool:
     return False
 
 
+def remap_word_times(row: dict, text: str) -> str:
+    """Keep ASR token boundaries. Only replacements spanning tokens need a new group."""
+    target = "".join(c for c in text if not is_punct(c))
+    words = row.get("words") or []
+    tokens = []
+    owners = []
+    for word in words:
+        value = "".join(c for c in word["text"] if not is_punct(c))
+        if value:
+            owners.extend([len(tokens)] * len(value))
+            tokens.append({**word, "text": value})
+    original = "".join(t["text"] for t in tokens)
+    if len(original) == len(target):
+        offset = 0
+        for token in tokens:
+            size = len(token["text"])
+            token["text"] = target[offset:offset + size]
+            offset += size
+        if tokens != words:
+            row.setdefault("originalAsrWords", words)
+        row["words"] = tokens
+        return "preserved"
+
+    row.setdefault("originalAsrWords", words)
+    if not tokens:
+        row["words"] = [{"text": target, "start_time": row["start_time"],
+                         "end_time": row["end_time"], "timing": "estimated"}] if target else []
+        return "rebuilt"
+
+    # Map corrected characters to the original token(s). An insertion with no
+    # time of its own shares an anchor rather than shifting every later word.
+    groups = []
+    for kind, i, j, a, b in SequenceMatcher(None, original, target, autojunk=False).get_opcodes():
+        for pos in range(a, b):
+            if kind == "equal":
+                left = right = owners[i + pos - a]
+            elif i == j:
+                left = right = owners[max(0, i - 1)]
+            else:
+                left, right = owners[i], owners[j - 1]
+            if groups and left <= groups[-1][1]:
+                groups[-1][1] = max(right, groups[-1][1])
+                groups[-1][2] += target[pos]
+            else:
+                groups.append([left, right, target[pos]])
+    mapped = []
+    for left, right, value in groups:
+        token = dict(tokens[left])
+        if right != left or token["text"] != value:
+            token.update(text=value, end_time=tokens[right]["end_time"], timing="estimated")
+        mapped.append(token)
+    row["words"] = mapped
+    return "rebuilt"
+
+
 def normalize_utterances_simplified(utterances: list) -> dict:
     """原地统一 utterance 的 text/words 为简体，保留现有时间轴。
 
-    正常情况下 OpenCC t2s 不改变字符数量，因此逐字复用原时间戳。
-    如果转换后非标点字符数发生变化，则在该句原始起止时间内重建逐字时间戳，
-    保证 text 与 words 始终一致。
+    字数变化只重绑局部，原始时间保存在 originalAsrWords。
     """
     changed_utterances = 0
     rebuilt_words = 0
@@ -89,24 +143,8 @@ def normalize_utterances_simplified(utterances: list) -> dict:
         if not isinstance(words, list) or not words:
             continue
 
-        content = [ch for ch in simplified if not is_punct(ch)]
-        if len(content) == len(words):
-            for word, ch in zip(words, content):
-                word["text"] = ch
-            continue
-
-        rebuilt_words += 1
-        start_ms = int(utterance.get("start_time", words[0].get("start_time", 0)))
-        end_ms = int(utterance.get("end_time", words[-1].get("end_time", start_ms)))
-        duration = max(0, end_ms - start_ms)
-        utterance["words"] = [
-            {
-                "text": ch,
-                "start_time": int(start_ms + duration * index / len(content)),
-                "end_time": int(start_ms + duration * (index + 1) / len(content)),
-            }
-            for index, ch in enumerate(content)
-        ] if content else []
+        if remap_word_times(utterance, simplified) == "rebuilt":
+            rebuilt_words += 1
 
     return {
         "changedUtterances": changed_utterances,

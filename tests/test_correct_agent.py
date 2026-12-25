@@ -136,11 +136,12 @@ def test_correction_rejects_shorter_replacement_for_human_review():
             batch_id="b1", fingerprint="abc")
 
 
-def test_length_change_rebuilds_inside_sentence_range():
+def test_length_change_preserves_last_spoken_word_before_trailing_silence():
     row = utterance("这是新盘")
     assert apply_text(row, "这是完整星盘") == "rebuilt"
     assert row["words"][0]["start_time"] == row["start_time"]
-    assert row["words"][-1]["end_time"] == row["end_time"]
+    assert row["words"][-1] == row["originalAsrWords"][-1]
+    assert row["words"][-1]["end_time"] == 2600 < row["end_time"]
 
 
 def test_stale_original_is_rejected():

@@ -1927,6 +1927,7 @@ def preflight() -> dict:
     dependency_checks = []
     for module_name, distribution_name in (
         ("funasr", "funasr"),
+        ("pypinyin", "pypinyin"),
         ("modelscope", "modelscope"),
     ):
         installed = importlib.util.find_spec(module_name) is not None

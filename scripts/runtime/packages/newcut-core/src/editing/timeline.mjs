@@ -20,12 +20,13 @@ export function buildEditTimeline({
   hookRange = null,
   removals = [],
   transitionDurationMs = 300,
+  minKeptSpanMs = 40,
 }) {
   const timeline = [];
   const cursor = { value: 0 };
 
   if (hookRange) {
-    const hookSpans = subtractRemovalRanges(hookRange, removals);
+    const hookSpans = subtractRemovalRanges(hookRange, removals, minKeptSpanMs);
     appendSourceSpans(timeline, hookSpans, "hook", cursor);
     // 钩子 → 正文之间默认插 300ms 纯黑转场，但肉眼会读作"卡顿/停顿"。
     // 当 transitionDurationMs <= 0 时彻底跳过这段黑场，让 hook 淡出接 body 淡入，
@@ -41,7 +42,7 @@ export function buildEditTimeline({
     }
   }
 
-  const bodySpans = subtractRemovalRanges(bodyRange, removals);
+  const bodySpans = subtractRemovalRanges(bodyRange, removals, minKeptSpanMs);
   appendSourceSpans(timeline, bodySpans, "body", cursor);
 
   return {

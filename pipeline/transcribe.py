@@ -831,7 +831,7 @@ def main() -> int:
         print(f"[简体] 转换 {simplified['changedUtterances']} 句"
               f"，重建时间轴 {simplified['rebuiltWordTimelines']} 句")
         if simplified["rebuiltWordTimelines"]:
-            timestamp_provenance = "normalized-linear-rebuilt"
+            timestamp_provenance = "normalized-local-remap"
         utterances, surface_report = normalize_utterance_surface(utterances)
         print(
             f"[标点] 规范 {surface_report['changedUtterances']} 句，"

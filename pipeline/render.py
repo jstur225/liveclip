@@ -23,6 +23,7 @@ import tempfile
 import time
 from pathlib import Path
 
+from . import cut_audio
 from .approved_audio import (
     MIN_NO_SPEECH_MS,
     VERIFIED_SPEECH_GUARD_MS,
@@ -46,7 +47,7 @@ class RenderGateError(RuntimeError):
 
 
 RENDER_POLICY_VERSION = (
-    "verified-speech-islands-over-asr-span-natural-lead-in-sub85-v12"
+    "auto-splice-audition-and-recheck-sub85-v14"
 )
 HIGHLIGHT_SELECTION_JSON = "highlight-selection.json"
 RENDER_RECEIPT_SCHEMA_VERSION = 1
@@ -102,7 +103,11 @@ def render_workflow_items(video: str, source: Path, plan: list[dict],
         receipt_path = receipt_dir / f"D{index}.json"
         reusable, reason = _validated_receipt_output(
             receipt_path, out_dir, index, item, context)
-        if reusable is None and index in trusted_outputs:
+        acoustic = "acousticAudit" in (item.get("cleanup") or {})
+        if reusable is not None and acoustic:
+            if not read_json(receipt_path).get("media", {}).get("cutTiming"):
+                reusable, reason = None, "缺少实际气口时间轴"
+        if reusable is None and index in trusted_outputs and not acoustic:
             reusable, reason = _adopt_trusted_output(
                 receipt_path, out_dir, index, item, context,
                 trusted_outputs[index])
@@ -128,6 +133,9 @@ def render_workflow_items(video: str, source: Path, plan: list[dict],
             if candidate is None:
                 raise RuntimeError(f"D{index} 渲染命令成功但临时目录没有成片")
             media = _probe_rendered_output(candidate)
+            if acoustic:
+                resolved = read_json(temp_dir / "edit-plans.json")[0]
+                media["cutTiming"] = cut_audio.output_timing(resolved)
             final_output = out_dir / candidate.name
             os.replace(candidate, final_output)
             _write_render_receipt(
@@ -512,7 +520,8 @@ def apply_teacher_sticker_layout(plan: list[dict], layouts: dict[int, dict],
 def apply_render_policy(plan: list[dict],
                         highlights: dict[int, dict | None] | None = None,
                         speech_activity: dict | None = None,
-                        speech_activity_fp: str | None = None) -> list[dict]:
+                        speech_activity_fp: str | None = None, *,
+                        acoustic: bool = False) -> list[dict]:
     """给人工批准内容附加确定性的录制策略，不改写批准计划本体。
 
     字幕层只提供人工删除。自动层不再根据字幕或字词间隔猜测气口，
@@ -549,8 +558,9 @@ def apply_render_policy(plan: list[dict],
             dict(value) for value in cleanup.get("removeSourceRangesMs") or []
             if not str(value.get("reason") or "").startswith("FSMN-VAD")
         ]
-        existing_ranges = _refine_human_partial_ranges(
-            item, existing_ranges, speech_activity)
+        if not acoustic or whole_source:
+            existing_ranges = _refine_human_partial_ranges(
+                item, existing_ranges, speech_activity)
         speech_ranges, speech_conflict_audit = (
             resolve_verified_speech_no_speech_ranges(
                 (speech_activity or {}).get("noSpeechRanges") or [],
@@ -558,6 +568,8 @@ def apply_render_policy(plan: list[dict],
                 (speech_activity or {}).get("speechSegments") or [],
             ) if speech_activity and not whole_source else ([], [])
         )
+        if acoustic and not whole_source:
+            speech_ranges = [dict(r, detector="FSMN-VAD") for r in speech_ranges]
         accounting = [value["accounting"] for value in speech_conflict_audit]
         unexplained_ms = sum(int(value["unexplainedMs"]) for value in accounting)
         if unexplained_ms:
@@ -693,6 +705,8 @@ def _renderer_fingerprint() -> str:
     """渲染实现变化后自动让旧凭证失效。"""
     files = [
         ROOT / "pipeline" / "render.py",
+        ROOT / "pipeline" / "cut_audio.py",
+        ROOT / "pipeline" / "auto_splice.py",
         ROOT / "pipeline" / "teacher_sticker.py",
         ROOT / "pipeline" / "sticker_visible_fit.py",
         ROOT / "scripts" / "newcut.mjs",
@@ -955,7 +969,7 @@ def _rendered_files(out_dir: Path) -> dict[int, Path]:
     result = {}
     for file_name in sorted(glob.glob(str(out_dir / "*.mp4"))):
         path = Path(file_name)
-        match = re.match(r"^(\d+)_", path.name)
+        match = re.match(r"^(-?\d+)_", path.name)
         if match:
             result[int(match.group(1))] = path
     return result
@@ -1080,6 +1094,109 @@ def _merge_render_failures(plan: list[dict], missing_indexes: list[int],
             "error": str(item.get("error") or "未生成成片文件"),
         }
     return [failures[index] for index in sorted(failures)]
+
+
+def _retry_encoded_audio(item, output, timing, check, video, source, out_dir, receipt_dir):
+    """Keep the first render intact until a replacement passes all gates."""
+    from .auto_splice import retry_cut
+
+    candidate = retry_cut(item, timing, check, video)
+    if candidate is None:
+        return check
+    index = int(item["index"])
+    print(f"[气口自修] D{index} 已从原片重选切点，正在独立重编码和复核…", flush=True)
+    with tempfile.TemporaryDirectory(prefix=f".repair-D{index}-", dir=out_dir) as temp:
+        work = Path(temp)
+        plan_path = work / "candidate.json"
+        write_json(plan_path, [candidate])
+        render_clip(str(video), str(source), str(plan_path), str(work))
+        replacement = _rendered_files(work).get(index)
+        if not replacement:
+            raise RenderGateError(f"D{index} 自动修复未生成候选视频")
+        media = _probe_rendered_output(replacement)
+        resolved = read_json(work / "edit-plans.json")[0]
+        if resolved["subtitleIntegrityAudit"]["status"] != "passed":
+            raise RenderGateError("重剪候选未能完整保留批准字幕")
+        actual = cut_audio.output_timing(resolved)
+        new_check = cut_audio.check_output(candidate, replacement, actual, video=video)
+        if new_check["blocking"]:
+            check["retry"] = {"accepted": False, "issues": new_check["issues"]}
+            return check
+        new_check["retry"] = {"accepted": True, "previousIssues": check["issues"],
+                              "edits": candidate["cleanup"]["autoSplice"]["encodedRetry"]}
+        media["cutTiming"] = actual
+        media["autoRepair"] = new_check["retry"]
+        if receipt_dir is not None:
+            receipt_path = receipt_dir / f"D{index}.json"
+            receipt = read_json(receipt_path)
+            receipt.update(sizeBytes=replacement.stat().st_size, sha256=_file_sha256(replacement),
+                           media=media, completedAt=time.strftime("%Y-%m-%d %H:%M:%S"))
+        else:
+            plans = read_json(out_dir / "edit-plans.json")
+            previous = next(p for p in plans if int(p["index"]) == index)
+            generated_ass = Path(resolved.get("subtitleFile") or "")
+            if generated_ass.is_file() and generated_ass.resolve().is_relative_to(work.resolve()):
+                final_ass = out_dir / "subtitles" / generated_ass.name
+                final_ass.parent.mkdir(exist_ok=True)
+                os.replace(generated_ass, final_ass)
+                resolved["subtitleFile"] = str(final_ass)
+            else:
+                resolved["subtitleFile"] = None
+            resolved.update(videoFile=str(output))
+            previous.update(resolved)
+            clips_path = out_dir / "resolved-clips.json"
+            if clips_path.is_file() and (work / "resolved-clips.json").is_file():
+                clips = read_json(clips_path)
+                updated = read_json(work / "resolved-clips.json")[0]
+                write_json(clips_path, [updated if int(c["index"]) == index else c for c in clips])
+        write_json(out_dir / f"cut-audio-final-D{index}.json", candidate)
+        os.replace(replacement, output)
+        if receipt_dir is not None:
+            write_json(receipt_path, receipt)
+        else:
+            write_json(out_dir / "edit-plans.json", plans)
+        return new_check
+
+
+def audit_render_audio(plan, rendered, out_dir, receipt_dir, report, *, video=None, source=None):
+    """Check the actual encoded media before either sample approval or publication."""
+    ordinary = [item for item in plan if "acousticAudit" in item["cleanup"]]
+    if not ordinary:
+        return
+    timings = {}
+    if receipt_dir is None:
+        timings = {int(row["index"]): cut_audio.output_timing(row)
+                   for row in read_json(out_dir / "edit-plans.json")}
+    reviews = []
+    for item in ordinary:
+        index = int(item["index"])
+        print(f"[气口] D{index} 剪后识别中…", flush=True)
+        try:
+            timing = (read_json(receipt_dir / f"D{index}.json")["media"]["cutTiming"]
+                      if receipt_dir is not None else timings[index])
+            check = cut_audio.check_output(item, rendered[index], timing, video=video)
+            if check["blocking"] and video and source:
+                check = _retry_encoded_audio(item, rendered[index], timing, check,
+                                             video, source, out_dir, receipt_dir)
+                for entry in report.get("rendered", []):
+                    if int(entry["index"]) == index:
+                        entry["sizeBytes"] = rendered[index].stat().st_size
+        except (RuntimeError, OSError, ImportError, KeyError, ValueError) as exc:
+            check = {"index": index, "blocking": True, "error": str(exc), "issues": []}
+        reviews.append(check)
+        if check["blocking"]:
+            report["missing"].append({
+                "index": index, "title": item["title"],
+                "error": check.get("error") or "自动修复后仍有未通过的接缝，成片已隔离，见 cut-audio-review.json"})
+        print(f"      D{index} 自动复核 {check.get('resolvedAutomatically', 0)} 处，"
+              f"未通过 {len(check['issues'])} 处，阻断={check['blocking']}")
+    audit_path = out_dir / "cut-audio-review.json"
+    write_json(audit_path, reviews)
+    report["cutAudioReview"] = {"path": str(audit_path), "checked": len(reviews),
+                                "issues": sum(len(r["issues"]) for r in reviews),
+                                "automaticChecks": sum(r.get("resolvedAutomatically", 0) for r in reviews),
+                                "verifiedRetries": sum(bool(r.get("retry", {}).get("accepted")) for r in reviews),
+                                "blocking": any(r["blocking"] for r in reviews)}
 
 
 def _approve_samples(batch_id: str, directory: Path, plan_fp: str,
@@ -1261,7 +1378,13 @@ def _main() -> int:
     plan_name = "sample-render-plan.json" if mode == "sample" else "render-plan.json"
     plan_path = directory / plan_name
     plan = apply_render_policy(
-        plan, highlights, speech_activity, speech_activity_fp)
+        plan, highlights, speech_activity, speech_activity_fp, acoustic=True)
+    if any("wholeSourceRange" not in item for item in plan):
+        print("[气口] 正在用本地 Paraformer 和原声波形核对人工删字、删行…", flush=True)
+        try:
+            cut_audio.refine_plan(plan, read_json(source), manifest["sourcePath"])
+        except (RuntimeError, OSError, ImportError) as exc:
+            raise RenderGateError(f"气口原声复核失败，已停止录制：{exc}") from exc
     plan = apply_reviewed_title_size(plan, manifest.get("titleSizeReview"))
     plan = apply_teacher_sticker_layout(
         plan, teacher_stickers, teacher_sticker_fp)
@@ -1318,6 +1441,17 @@ def _main() -> int:
             print(f"      [诊断] 录制 {item['index']} {item['title']} …")
             try:
                 render_clip(video, str(source), str(sub_plan), str(sub_dir))
+                if "acousticAudit" in item["cleanup"]:
+                    timing = cut_audio.output_timing(read_json(sub_dir / "edit-plans.json")[0])
+                    check = cut_audio.check_output(
+                        item, _rendered_files(sub_dir)[int(item["index"])], timing, video=video)
+                    if check["blocking"]:
+                        check = _retry_encoded_audio(
+                            item, _rendered_files(sub_dir)[int(item["index"])], timing,
+                            check, video, source, sub_dir, None)
+                    write_json(sub_dir / "cut-audio-review.json", check)
+                    if check["blocking"]:
+                        raise RenderGateError("剪后语音检查未通过")
                 print(f"      ✅ {item['index']} 成功")
             except RuntimeError as error:
                 print(f"      ❌ {item['index']} 失败：{error}")
@@ -1349,10 +1483,12 @@ def _main() -> int:
         "reused": sum(item.get("action") == "reused" for item in report["resume"]),
         "rendered": sum(item.get("action") == "rendered" for item in report["resume"]),
     }
+    if not report["missing"]:
+        audit_render_audio(plan, rendered, out_dir, receipt_dir, report, video=video, source=source)
     report["durationSec"] = round(time.time() - started)
     write_json(report_file, report)
     if report["missing"]:
-        print(f"❌ 缺少 {len(report['missing'])} 条成片：{report['missing']}")
+        print(f"❌ {len(report['missing'])} 条成片未通过交付检查：{report['missing']}")
         return 1
 
     if args.workflow_full:

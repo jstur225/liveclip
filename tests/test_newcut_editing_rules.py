@@ -164,6 +164,18 @@ def test_cleanup_does_not_bridge_across_verified_speech_island():
     assert all("residualIslandCleanup" not in item for item in payload["removals"])
 
 
+def test_refined_timeline_preserves_subframe_protected_audio_in_hook_and_body():
+    result = run_node(r"""
+      import { buildEditTimeline } from './scripts/runtime/packages/newcut-core/src/index.mjs';
+      const range = { startMs: 0, endMs: 1000 };
+      const removals = [{ startMs: 200, endMs: 450 }, { startMs: 485, endMs: 700 }];
+      console.log(JSON.stringify(buildEditTimeline({
+        bodyRange: range, hookRange: range, removals, minKeptSpanMs: 1, transitionDurationMs: 0,
+      })));
+    """)
+    assert [s["kind"] for s in result["timeline"] if s["durationMs"] == 35] == ["hook", "body"]
+
+
 def test_approved_caption_crossing_media_cut_keeps_every_character():
     payload = run_node(r"""
       import {

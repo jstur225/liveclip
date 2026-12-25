@@ -159,7 +159,13 @@ export function validateSemanticPlan(plan) {
   if (!Array.isArray(plan) || !plan.length) throw new Error("语义计划必须是非空数组");
   const indexes = new Set();
   for (const item of plan) {
-    assertInteger(item.index, "index");
+    // Historical Feishu rows can have a signed record number. It is a label,
+    // never an offset into the source utterances or the approved captions.
+    const signedRecord = Number.isSafeInteger(item.index) && item.index < 0
+      && !item.reviewDraft && /^rec[a-zA-Z0-9]+$/.test(item.recordId ?? "")
+      && item.strictHumanBoundaries === true && Array.isArray(item.approvedSubtitles)
+      && item.approvedSubtitles.length > 0;
+    if (!signedRecord) assertInteger(item.index, "index");
     if (item.teacherSticker === null && (item.teacherStickerLayoutFingerprint !== undefined
       || item.reviewDraft?.stickerRequired !== undefined)) {
       validateStickerDisableAuthorization(item);

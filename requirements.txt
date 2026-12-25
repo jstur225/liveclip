@@ -1,5 +1,6 @@
 # Core transcription and workflow runtime. Models are supplied from local cache.
 funasr==1.4.3
+pypinyin==0.55.0
 modelscope==1.39.1
 opencc-python-reimplemented==0.1.7
 requests>=2.32,<3
