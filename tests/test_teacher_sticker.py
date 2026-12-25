@@ -43,13 +43,13 @@ def test_account_maps_directly_to_the_approved_assets():
     assert business["assetId"] == "business"
     assert business["assetPath"] == sticker.UNIVERSAL_ASSET_PATH
     assert business["assetSha256"] == sticker.UNIVERSAL_ASSET_SHA256
-    assert business["nativeWidth"] == 404
-    assert business["nativeHeight"] == 370
+    assert business["nativeWidth"] == 298
+    assert business["nativeHeight"] == 272
     assert astrology["assetId"] == "astrology"
     assert astrology["assetPath"] == business["assetPath"]
     assert astrology["assetSha256"] == business["assetSha256"]
-    assert astrology["nativeWidth"] == 404
-    assert astrology["nativeHeight"] == 370
+    assert astrology["nativeWidth"] == 298
+    assert astrology["nativeHeight"] == 272
     assert honglian["assetId"] == "honglian"
     assert honglian["assetPath"] == "assets/teacher-stickers/honglian.png"
     assert honglian["nativeWidth"] == 430
@@ -158,18 +158,18 @@ def test_portrait_placements_accept_either_side_independent_of_account():
     assert business == {
         "placementMode": "per-clip-static",
         "positionChanges": 0,
-        "x": 700, "y": 977, "width": 380, "height": 348,
+        "x": 782, "y": 1053, "width": 298, "height": 272,
         "anchor": "right-middle", "placementZone": "right-middle",
         "faceBand": "unknown", "verticalPlacement": "lower",
-        "widthRatioOfShortEdge": 0.3519,
+        "widthRatioOfShortEdge": 0.2759,
     }
     assert astrology == {
         "placementMode": "per-clip-static",
         "positionChanges": 0,
-        "x": 0, "y": 968, "width": 390, "height": 357,
+        "x": 0, "y": 1053, "width": 298, "height": 272,
         "anchor": "left-middle", "placementZone": "left-middle",
         "faceBand": "unknown", "verticalPlacement": "lower",
-        "widthRatioOfShortEdge": 0.3611,
+        "widthRatioOfShortEdge": 0.2759,
     }
 
 
@@ -296,7 +296,7 @@ def test_prepare_and_apply_write_adaptive_static_layout(isolated_jobs, monkeypat
         "positionChanges": 0}
     assert [item["anchor"] for item in payload["items"]] == [
         "right-middle", "left-middle"]
-    assert [item["width"] for item in payload["items"]] == [380, round(390 * scale / 100)]
+    assert [item["width"] for item in payload["items"]] == [298, round(298 * scale / 100)]
     assert payload['items'][1]['scalePercent'] == scale
     assert all(item["placementMode"] == "per-clip-static"
                and item["positionChanges"] == 0 for item in payload["items"])

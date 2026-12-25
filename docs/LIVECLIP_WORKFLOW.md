@@ -341,7 +341,7 @@ AI淘汰统一规则（2026-11-26）：选题审核淘汰，以及去口水后�
 
 贴片在视频缩放后、ASS 标题和字幕之前合成，因此正式标题和字幕始终位于贴片上层。缺少贴片、透明通道、唯一账号或当前 `teacher-sticker-layout.json` 时禁止渲染。
 
-商学院商业号、研究院星座号默认共用 `assets/teacher-stickers/universal-8c656b732d76fa54.png`，原文件为 `素材/陈安逸老师素材/介绍贴片/通用贴片.png`，404×370 RGBA，SHA256=`8c656b732d76fa5441248ee3a1662f11425e7ccd467d0ded88f4f56b6e45d6ed`。assetId保留business/astrology显示尺寸家族。位置和比例仅以共享v15配置及上文统一规则为准，不按账号或历史记录另设位置。红莲、菲一老师保留各自专属素材。
+商学院商业号、研究院星座号默认共用 `assets/teacher-stickers/universal-acf03ea5f3221bee.png`，原文件为 `素材/陈安逸老师素材/介绍贴片/20261225贴片.jpg`，转为 298×272 RGBA PNG，保留原图不透明底色，SHA256=`acf03ea5f3221beecf40fb5a7ecc9483f4f73e58e043b4620cf35d8a7c38f356`。assetId保留business/astrology显示尺寸家族。位置和比例仅以共享v15配置及上文统一规则为准，不按账号或历史记录另设位置。红莲、菲一老师保留各自专属素材。
 
 用户只为指定记录更换贴片时，在制作子任务的 `renderTask.teacherStickerAsset` 绑定用户原话、IP、准确 `recordIds`、受控 `assets/teacher-stickers/` PNG路径、SHA256及原生尺寸。新绘图用 `variantId` 区分，编码器的 `assetId` 仍保留账号原显示尺寸家族；该单次更换不改变尺寸基准和其他批次默认素材。避脸缩放按共享当前v15候选逐档审核，不能在素材绑定里任意改比例。必须重新准备、查看并应用本条布局。
 

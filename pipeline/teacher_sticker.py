@@ -98,8 +98,8 @@ def approved_position_shift(manifest: dict) -> int:
 
 # The account decides the artwork and approved display size only.
 # Horizontal placement is deliberately absent from this mapping.
-UNIVERSAL_ASSET_PATH = "assets/teacher-stickers/universal-8c656b732d76fa54.png"
-UNIVERSAL_ASSET_SHA256 = "8c656b732d76fa5441248ee3a1662f11425e7ccd467d0ded88f4f56b6e45d6ed"
+UNIVERSAL_ASSET_PATH = "assets/teacher-stickers/universal-acf03ea5f3221bee.png"
+UNIVERSAL_ASSET_SHA256 = "acf03ea5f3221beecf40fb5a7ecc9483f4f73e58e043b4620cf35d8a7c38f356"
 ASSET_BY_ACCOUNT = {
     "商学院商业号": {
         "assetId": "business", "rootRelativePath": (

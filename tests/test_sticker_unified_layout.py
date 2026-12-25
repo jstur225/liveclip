@@ -128,7 +128,7 @@ def test_draft_prepare_apply_load_has_both_sides_and_keeps_right_clearance_evide
     candidates = task["items"][0]["candidatePlacements"]
     assert [(c["scalePercent"], c["placementZone"]) for c in candidates] == [
         (s, z) for s in t.STICKER_SCALE_PERCENTS for z in ["left-middle", "right-middle"]]
-    assert candidates[0]["x"] == 0 and candidates[1]["x"] == 467
+    assert candidates[0]["x"] == 0 and candidates[1]["x"] == 521
     proposal = read_json(tmp_path / draft.PROPOSALS)
     assert proposal["items"] == []
     selected = next(c for c in candidates if c['scalePercent'] == scale and c['placementZone'] == 'right-middle')
