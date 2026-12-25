@@ -10,6 +10,7 @@ from itertools import pairwise
 import numpy as np
 
 from . import cut_audio as ca
+from . import short_pauses
 
 MAX_EDGE_MS = 340
 FADE_MS = 6
@@ -395,7 +396,7 @@ def _preview(item, body, wave, offset):
     return output, seams, _monitor(target, output, seams, cuts)
 
 
-def optimize(item, rows, video):
+def optimize(item, rows, video, *, get_window=None):
     """Bounded audio-only feedback loop, before any full resolution encode."""
     cleanup = item["cleanup"]
     first = rows[item["startUtteranceIndex"]]["start_time"]
@@ -434,6 +435,20 @@ def optimize(item, rows, video):
         audit["rounds"].append(events)
         if not any(e.get("accepted") for e in events):
             break
+    if cleanup.get("shortPauseEnabled") and get_window is not None:
+        short_pauses.propose(item, body, wave, offset, get_window)
+        pauses = cleanup["shortPauseAudit"]
+        if pauses["count"]:
+            audio, joins, issues = _preview(item, body, wave, offset)
+            proposed = {tuple(e["cutMs"]) for e in pauses["events"] if e["decision"] == "cut"}
+            for issue in issues:
+                t = issue["outputMs"]
+                bounds = joins.get(t)
+                if bounds in proposed and _classify(issue, audio, t)[0] not in (
+                        "same-sound", "context-confirmed"):
+                    short_pauses.restore(cleanup, bounds, "preview-reverted")
+        print(f"[短停顿] D{item['index']} 压缩 {pauses['count']} 处，"
+              f"共 {pauses['removedMs']}ms", flush=True)
     if original_text != [r["text"] for r in item["approvedSubtitles"]]:
         raise ca.CutAudioError("气口修复不得修改终稿文字")
     audit["removedMs"] = sum(c["endMs"] - c["startMs"] for c in cleanup["removeSourceRangesMs"])
@@ -497,6 +512,63 @@ def _smooth(item, body, wave, offset):
     return audit
 
 
+def _compact_proof(issue, spans, wave, video, audit):
+    """Prove a substitution at a pure DBS gap from uncut, independent source audio."""
+    if (not audit or not issue["expected"] or not issue["heard"]
+            or issue["kind"] not in ("possible-truncation", "possible-residual")):
+        return None
+    t = issue["outputMs"]
+    deleted = 0
+    for first, last in audit["cuts"]:
+        if round((first - deleted) * 1000 / audit["fps"]) == t:
+            break
+        deleted += last - first
+    else:
+        return None
+    pair = next(((l, r) for l, r in pairwise(spans) if r["outputStartMs"] == t), None)
+    if not pair or min(s["durationMs"] for s in pair) < 550:
+        return None
+    a, b = pair[0]["sourceEndMs"], pair[1]["sourceStartMs"]
+    if a < 3200 or b <= a or abs((b - a) - (last - first) * 1000 / audit["fps"]) > 1:
+        return None
+    start = a - 3200
+    original = ca.pcm(video, start, b - a + 6400)
+    gap = original[(a - start) * 16:(b - start) * 16]
+    if len(gap) != (b - a) * 16 or np.max(np.abs(gap)) > 10 ** (-30 / 20):
+        return None
+    scores = []
+    for edge, lo, hi in ((a, -550, -15), (b, 15, 550)):
+        raw = original[(edge + lo - start) * 16:(edge + hi - start) * 16]
+        encoded = wave[(t + lo - 10) * 16:(t + hi + 10) * 16]
+        scores.append(_correlation(raw, encoded))
+    if min(scores) < 0.95:
+        return None
+    # Both windows must hear the same neighbouring syllables in the source.
+    # A missing or extra word never qualifies for this substitution check.
+    readings = []
+    for before, after in WINDOWS:
+        lo = a - before
+        words = ca.recognize(original[(lo - start) * 16:(b + after - start) * 16], lo)
+        # Token timestamps run into trailing silence. Allow 50 ms of alignment
+        # jitter at the edges only; the waveform gate covers the entire gap.
+        if any(a + 50 < (x + y) / 2 < b - 50 for _, x, y in words):
+            return None
+        left = "".join(c for c, x, y in words if a - 850 <= (x + y) / 2 <= a + 50)
+        right = "".join(c for c, x, y in words if b - 50 <= (x + y) / 2 <= b + 850)
+        if not left or not right:
+            return None
+        match = next((label for label in (issue["expected"], issue["heard"])
+                      if phones(left)[-len(label):] == phones(label)
+                      or phones(right)[:len(label)] == phones(label)), None)
+        if not match:
+            return None
+        readings.append((match, left[-1], right[0]))
+    if readings[0] != readings[1]:
+        return None
+    return {"sourceMs": [a, b], "flankCorrelations": scores, "sourceReadings": readings,
+            "peakDb": round(float(20 * np.log10(np.max(np.abs(gap)) + 1e-9)), 2)}
+
+
 def verify(check, wave, timing, video=None):
     """Re-listen to discrepancies in independent windows on the encoded audio."""
     checks = []
@@ -508,7 +580,8 @@ def verify(check, wave, timing, video=None):
         if state == "persistent" and video is not None:
             from pathlib import Path
             if Path(video).is_file():
-                proof = original_proof(issue, spans, wave, video)
+                proof = original_proof(issue, spans, wave, video) or _compact_proof(
+                    issue, spans, wave, video, timing.get("dbsCompactAudit"))
                 if proof:
                     state = "verified-original-audio"
                     issue["sourceProof"] = proof
@@ -556,6 +629,10 @@ def retry_cut(item, timing, check, video):
         cut = next((c for c in candidate["cleanup"]["removeSourceRangesMs"]
                     if (c["startMs"], c["endMs"]) == seams[t]), None)
         if not cut or ca._vad(cut):
+            continue
+        if cut.get("detector") == short_pauses.DETECTOR:
+            short_pauses.restore(candidate["cleanup"], seams[t], "encoded-reverted")
+            retry.append({"outputMs": t, "accepted": True, "restoredMs": list(seams[t])})
             continue
         attempt = _audition(candidate, body, wave, offset, cut, issue, issue["evidence"], True)
         retry.append({"outputMs": t, **attempt})

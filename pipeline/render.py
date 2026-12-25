@@ -47,7 +47,7 @@ class RenderGateError(RuntimeError):
 
 
 RENDER_POLICY_VERSION = (
-    "auto-splice-audition-and-recheck-sub85-v14"
+    "dbs-compact-single-encode-sub85-v16"
 )
 HIGHLIGHT_SELECTION_JSON = "highlight-selection.json"
 RENDER_RECEIPT_SCHEMA_VERSION = 1
@@ -525,7 +525,7 @@ def apply_render_policy(plan: list[dict],
     """给人工批准内容附加确定性的录制策略，不改写批准计划本体。
 
     字幕层只提供人工删除。自动层不再根据字幕或字词间隔猜测气口，
-    只消费独立 FSMN-VAD 审计确认的无语音区间。
+    长停顿使用独立 FSMN-VAD 审计。DBS 在精剪后的音频预演上计算整帧剪点。
     """
     result = copy.deepcopy(plan)
     for item in result:
@@ -557,6 +557,7 @@ def apply_render_policy(plan: list[dict],
         existing_ranges = [
             dict(value) for value in cleanup.get("removeSourceRangesMs") or []
             if not str(value.get("reason") or "").startswith("FSMN-VAD")
+            and value.get("detector") != "short-pause"
         ]
         if not acoustic or whole_source:
             existing_ranges = _refine_human_partial_ranges(
@@ -570,6 +571,19 @@ def apply_render_policy(plan: list[dict],
         )
         if acoustic and not whole_source:
             speech_ranges = [dict(r, detector="FSMN-VAD") for r in speech_ranges]
+        ordinary = acoustic and not whole_source and bool(speech_activity and speech_activity.get("speechSegments"))
+        cleanup["shortPauseEnabled"] = ordinary and cleanup.get("pauseMode") == "natural"
+        cleanup["dbsCompact"] = ordinary and not cleanup["shortPauseEnabled"]
+        if cleanup["shortPauseEnabled"] and item.get("approvedSubtitles"):
+            # Keep brief voiced interjections distinct even when the 150 ms
+            # guards merge them with adjacent speech in protectedSpeechIslands.
+            lo = min(r["sourceStartMs"] for r in item["approvedSubtitles"])
+            hi = max(r["sourceEndMs"] for r in item["approvedSubtitles"])
+            cleanup["briefSpeechSegments"] = [
+                [s["startMs"], s["endMs"]] for s in speech_activity["speechSegments"]
+                if s["startMs"] < hi and s["endMs"] > lo
+                and s["endMs"] - s["startMs"] <= MIN_NO_SPEECH_MS
+            ]
         accounting = [value["accounting"] for value in speech_conflict_audit]
         unexplained_ms = sum(int(value["unexplainedMs"]) for value in accounting)
         if unexplained_ms:
@@ -707,10 +721,12 @@ def _renderer_fingerprint() -> str:
         ROOT / "pipeline" / "render.py",
         ROOT / "pipeline" / "cut_audio.py",
         ROOT / "pipeline" / "auto_splice.py",
+        ROOT / "pipeline" / "short_pauses.py",
         ROOT / "pipeline" / "teacher_sticker.py",
         ROOT / "pipeline" / "sticker_visible_fit.py",
         ROOT / "scripts" / "newcut.mjs",
         ROOT / "scripts" / "runtime" / "cli" / "render-semantic-plan.mjs",
+        ROOT / "scripts" / "runtime" / "cli" / "dbs-compact.mjs",
         ROOT / "scripts" / "runtime" / "packages" / "newcut-core"
         / "src" / "editing" / "subtitles.mjs",
         ROOT / "scripts" / "runtime" / "packages" / "newcut-core"

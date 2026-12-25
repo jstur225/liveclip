@@ -7,6 +7,30 @@ from PIL import Image
 from pipeline.config import FFMPEG_BIN, NODE_EXE, ROOT
 
 
+def test_short_pause_fills_only_the_final_video_tail():
+    graph = run_node("""
+      import {buildFilterGraph} from './scripts/runtime/cli/render-semantic-plan.mjs';
+      const timeline = [{kind:'body',durationMs:1000}, {kind:'body',durationMs:1000}];
+      const video = {width:128,height:224,fps:30,sampleRate:48000,channelLayout:'mono',
+                     reviewDraftShortSide:720};
+      const clip = {cleanup:{shortPauseAudit:{count:1}}};
+      console.log(JSON.stringify(buildFilterGraph({timeline},clip,video,null)));
+    """)
+    assert graph.count('tpad=') == 1
+    assert 'fps=30.000,tpad=stop_mode=clone:stop=3,trim=end_frame=60' in graph
+    # Simulate a decoder that supplies two fewer pictures at the tail.
+    args = [str(FFMPEG_BIN), '-v', 'error', '-filter_complex_threads', '1']
+    for frames in (30, 28):
+        args += ['-f', 'lavfi', '-i',
+                 f'color=s=128x224:r=30,trim=end_frame={frames}[out0];'
+                 'sine=sample_rate=48000:duration=1[out1]']
+    result = subprocess.check_output(args + [
+        '-filter_complex', graph, '-map', '[vout]', '-map', '[aout]',
+        '-threads', '1', '-f', 'framemd5', '-'], text=True)
+    frames = [line for line in result.splitlines() if line.startswith('0,')]
+    assert len(frames) == 60
+
+
 def test_static_sticker_reuses_one_png_and_remains_visible_at_video_end(tmp_path):
     """PNG EOF must neither truncate the movie nor allocate a cloned-frame queue."""
     import io

@@ -354,14 +354,18 @@ def refine_plan(plan, source, video):
                 from .auto_splice import optimize
 
                 refine_item(item, source["result"]["utterances"], get_window)
-                optimize(item, source["result"]["utterances"], video)
+                optimize(item, source["result"]["utterances"], video, get_window=get_window)
             except CutAudioError as exc:
                 raise CutAudioError(f"D{item['index']} {exc}") from exc
 
 
 def output_timing(resolved):
-    return {"timeline": resolved["editPlan"]["timeline"],
-            "hookText": "".join(c["text"] for c in resolved["captions"] if c.get("part") == "hook")}
+    timing = {"timeline": resolved["editPlan"]["timeline"],
+              "hookText": "".join(c["text"] for c in resolved["captions"] if c.get("part") == "hook")}
+    audit = resolved.get("cleanup", {}).get("dbsCompactAudit")
+    if audit:
+        timing["dbsCompactAudit"] = audit
+    return timing
 
 
 def _recognize_part(wave, first, last):

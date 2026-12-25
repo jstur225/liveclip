@@ -7,6 +7,7 @@ import { basename, dirname, extname, isAbsolute, join, relative, resolve } from 
 import { tmpdir } from "node:os";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
+import { analyzeCompact, compactFilters, compactTimeline } from "./dbs-compact.mjs";
 import { verifyBriefOcclusionFile } from "../packages/newcut-core/src/sticker-brief-occlusion.mjs";
 import { isEditorDraft } from "../packages/newcut-core/src/contracts.mjs";
 import {
@@ -852,9 +853,10 @@ function videoSafeTitleBottom(clip, titleLayout) {
   );
 }
 
-export function buildFilterGraph(editPlan, clip, video, assPath, teacherSticker = null) {
+export function buildFilterGraph(editPlan, clip, video, assPath, teacherSticker = null,
+                                 { audioOnly = false, compact = null } = {}) {
   const filters = [];
-  const concatInputs = [];
+  const audioFilters = [];
   const deliveryCanvas = deliveryCanvasForVideo(video);
   const draftInputs = new Map();
   {
@@ -882,7 +884,7 @@ export function buildFilterGraph(editPlan, clip, video, assPath, teacherSticker 
       filters.push(
         `color=c=black:s=${deliveryCanvas.width}x${deliveryCanvas.height}:r=${video.fps.toFixed(3)}:d=${duration},format=yuv420p,setsar=1,settb=AVTB,setpts=PTS+${(plannedStartMs / 1000).toFixed(6)}/TB[${videoLabel}]`,
       );
-      filters.push(
+      audioFilters.push(
         `anullsrc=r=${video.sampleRate}:cl=${video.channelLayout},atrim=duration=${duration},aformat=sample_fmts=fltp:sample_rates=${video.sampleRate}:channel_layouts=${video.channelLayout}[${audioLabel}]`,
       );
     } else {
@@ -938,9 +940,8 @@ export function buildFilterGraph(editPlan, clip, video, assPath, teacherSticker 
       }
       videoEffects.push('settb=AVTB',`setpts=PTS+${(plannedStartMs / 1000).toFixed(6)}/TB`);
       filters.push(`[${draftInputs.get(index)}:v]${videoEffects.join(",")}[${videoLabel}]`);
-      filters.push(`[${draftInputs.get(index)}:a]${audioEffects.join(",")}[${audioLabel}]`);
+      audioFilters.push(`[${draftInputs.get(index)}:a]${audioEffects.join(",")}[${audioLabel}]`);
     }
-    concatInputs.push(`[${videoLabel}][${audioLabel}]`);
     plannedStartMs += segment.durationMs;
   });
 
@@ -948,11 +949,21 @@ export function buildFilterGraph(editPlan, clip, video, assPath, teacherSticker 
   // exact planned timestamps, and concatenate sample-trimmed audio separately.
   filters.push(editPlan.timeline.map((_,i)=>`[v${i}]`).join('')
     + `interleave=nb_inputs=${editPlan.timeline.length}:duration=longest[vcat]`);
-  filters.push(editPlan.timeline.map((_,i)=>`[a${i}]`).join('')
-    + `concat=n=${editPlan.timeline.length}:v=0:a=1[aout]`);
+  const mask = compact?.cuts.length ? compactFilters(compact) : null;
+  audioFilters.push(editPlan.timeline.map((_,i)=>`[a${i}]`).join('')
+    + `concat=n=${editPlan.timeline.length}:v=0:a=1` + (mask ? "," + mask.audio : "") + "[aout]");
+  if (audioOnly) return audioFilters.join(";");
+  filters.push(...audioFilters);
   // concat 之后：scale 到 1080p 降低内存占用（4K 源每帧 12MB，1080p 仅 3MB），再转 CFR
   const scaleFilter = `scale=${deliveryCanvas.width}:${deliveryCanvas.height}`;
-  filters.push(`[vcat]${clip.reviewDraft ? "" : scaleFilter + ","}fps=${video.fps.toFixed(3)}[vscaled]`);
+  // A seek can leave the final decoded frame slightly short. Pad only the
+  // combined CFR picture, never each cut or the sticker, and keep audio intact.
+  const fps = video.fps.toFixed(3);
+  const endFrames = Math.max(1, Math.round(plannedStartMs * Number(fps) / 1000));
+  const tail = clip.cleanup?.shortPauseAudit?.count > 0
+    ? `,tpad=stop_mode=clone:stop=3,trim=end_frame=${endFrames}` : "";
+  const cadence = mask ? mask.video : `fps=${fps}${tail}`;
+  filters.push(`[vcat]${clip.reviewDraft ? "" : scaleFilter + ","}${cadence}[vscaled]`);
   let videoLabel = "vscaled";
   if (teacherSticker) {
     // Decode one PNG frame and let overlay retain it. Expanding the still into
@@ -984,10 +995,21 @@ export function buildDraftInputArguments(editPlan, clip, videoPath, inputSeekSec
   ]);
 }
 
+export async function previewDbs(clipMedia, clip, editPlan, tempDir) {
+  const audio = join(tempDir, "dbs-preview.m4a");
+  const graph = buildFilterGraph(editPlan, clip, clipMedia.video, null, null, {audioOnly:true});
+  await execFileAsync(process.env.FFMPEG_BIN || "ffmpeg", [
+    "-nostdin", "-y", "-loglevel", "error", "-filter_complex_threads", "1",
+    ...buildDraftInputArguments(editPlan, clip, clipMedia.path, clipMedia.inputSeekSeconds),
+    "-filter_complex", graph, "-map", "[aout]", "-c:a", "aac", "-b:a", "128k", audio,
+  ], {timeout: 600000, maxBuffer: MAX_BUFFER});
+  return analyzeCompact(audio, clipMedia.video.fps, editPlan.outputDurationMs);
+}
+
 async function render(videoPath, outputPath, clip, editPlan, video, assPath,
-                      teacherSticker = null, inputSeekSeconds = clip.start) {
+                      teacherSticker = null, inputSeekSeconds = clip.start, compact = null) {
   const filterGraph = buildFilterGraph(
-    editPlan, clip, video, assPath, teacherSticker);
+    editPlan, clip, video, assPath, teacherSticker, {compact});
   // 长片段渲染很慢（HEVC 4K 源实测约 12x 实时，305s 成片需 ~60min）：
   // 固定 30 分钟硬超时会杀掉仍在编码的 ffmpeg，留下 moov 缺失的残文件。
   // 按成片总时长动态估算：下限 30 分钟，超出部分 20x 实时 + 10 分钟余量。
@@ -1002,11 +1024,19 @@ async function render(videoPath, outputPath, clip, editPlan, video, assPath,
     // framesync 的次输入队列无限堆积（out_0_1 buffers queued）。
     inputArgs.push("-i", teacherSticker.resolvedPath);
   }
+  let graphArgs = ["-filter_complex", filterGraph];
+  if (compact && process.platform === "win32" && process.env.FFMPEG_BIN) {
+    // The bundled Windows FFmpeg accepts file-based graphs. Repeating the
+    // mask inline for both streams can exceed the Windows command-line limit.
+    const script = join(dirname(assPath || outputPath), "dbs-" + clip.index + ".ffgraph");
+    await writeFile(script, filterGraph, "utf8");
+    graphArgs = ["-filter_complex_script", script];
+  }
   await execFileAsync(process.env.FFMPEG_BIN || "ffmpeg", [
     "-y", "-loglevel", "warning",
     "-filter_complex_threads", "1",
     ...inputArgs,
-    "-filter_complex", filterGraph,
+    ...graphArgs,
     "-map", "[vout]",
     "-map", "[aout]",
     "-c:v", "libx264",
@@ -1016,7 +1046,7 @@ async function render(videoPath, outputPath, clip, editPlan, video, assPath,
     "-b:v", clip.reviewDraft ? "1200k" : "2800k",
     "-pix_fmt", "yuv420p",
     "-c:a", "aac",
-    "-b:a", "128k",
+    "-b:a", compact?.cuts.length ? "192k" : "128k",
     "-movflags", "+faststart",
     outputPath,
   ], { timeout: renderTimeoutMs, maxBuffer: MAX_BUFFER });
@@ -1179,6 +1209,18 @@ async function renderPlan(temporaryAssDir) {
     const clipMedia = resolveClipMedia(clip, videoPath, video, concatSegments);
     if (!clipMedia.video) clipMedia.video = await probeVideo(clipMedia.path);
     const clipVideo = clipMedia.video;
+    const compact = !planOnly && clip.cleanup?.dbsCompact && clip.cleanup?.autoSplice
+        && !clip.reviewDraft && !clip.wholeSourceRange
+      ? await previewDbs(clipMedia, clip, editPlan, temporaryAssDir) : null;
+    let finalPlan = editPlan;
+    if (compact) {
+      const mapped = compactTimeline(editPlan, captions, compact);
+      finalPlan = mapped.plan;
+      captions = mapped.captions;
+      validateEditTimeline(finalPlan);
+      cleanup.dbsCompactAudit = compact;
+      console.log(`[DBS] D${clip.index} 压缩 ${compact.cuts.length} 处，共 ${compact.removedFrames} 帧`);
+    }
     if (options["review-draft"] === "720p") clipVideo.reviewDraftShortSide = 720;
     // ASS is applied after the scale filter, so its PlayRes and every ASS
     // coordinate must use the post-scale delivery canvas, never source media.
@@ -1195,7 +1237,7 @@ async function renderPlan(temporaryAssDir) {
       titleLines: clip.titleLines,
       titleLineLayouts: titleLayout?.lines,
       titleHighlightPhrase: clip.titleHighlightPhrase,
-      durationMs: editPlan.outputDurationMs,
+      durationMs: finalPlan.outputDurationMs,
       keywords: clip.keywords || [],
       highlightColor: clip.subtitles?.highlightColor,
     });
@@ -1214,7 +1256,7 @@ async function renderPlan(temporaryAssDir) {
     if (!planOnly) {
       await render(
         clipMedia.path, videoFile, clip, editPlan, clipVideo,
-        captions.length ? assPath : null, teacherSticker, clipMedia.inputSeekSeconds);
+        captions.length ? assPath : null, teacherSticker, clipMedia.inputSeekSeconds, compact);
     }
 
     resolvedPlans.push({
@@ -1222,7 +1264,7 @@ async function renderPlan(temporaryAssDir) {
       hook: hookRange,
       hookAudit: hookResolution.audit,
       cleanup,
-      editPlan,
+      editPlan: finalPlan,
       captions,
       titleLayout,
       layoutAudit,
