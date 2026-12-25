@@ -380,7 +380,7 @@ DBS 新剪点处如遇识别替换，额外核对被剪原声峰值、左右各 
 控制器在 `rendered` 后依次返回两个 Agent 任务：
 
 - `cover_planning`：执行 AI 完整读取 Skill、版式参考、最终飞书标题、批准正文、核心观点、账号和素材库，为全部选中记录填写主副标题、信息卡及原文证据、版式、场景、隐喻、照片 assetId 和完整生图提示词。
-- `cover_production`：以不可变 `cover-production-task.json` 为正式输入。生产脚本只做压缩去 EXIF、FluxPort 请求、task-id 持久化/恢复、下载、JPG/provenance 导出和技术校验；执行 AI 必须实际查看每次成图并记录视觉质检。
+- `cover_production` 以不可变 `cover-production-task.json` 为正式输入。新任务通过 `COVER_IMAGE_BACKEND` 选择 [Codex 内置图生图](CODEX_COVER.md) 或 FluxPort。按任务的 `runtimeScript` 运行，旧任务沿用原入口。生产脚本压缩参考图、移除 EXIF、生成或恢复图片、执行技术校验并导出 JPG 和来源记录。执行 AI 必须实际查看每次成图并记录视觉质检。
 
 十一种版式（含“四角大字”）使用 `%HERMES_HOME%\state\xingzuo-cover\layout-rotation.json` 跨正式批次轮换，以 `batchId + recordId` 幂等占号。月运等不兼容“巨字拆分”的内容跳到下一个合法版式并记录原因。并发由共享锁保护，恢复和重试不重复占号。
 
@@ -512,7 +512,7 @@ jobs/<batch-id>/incidents/<incident-id>/
 
 ## 11. 环境预检
 
-liveclip 自身路径以项目根目录为基准。Windows 人工操作统一从项目根运行 `.\liveclip.ps1`；脚本固定调用 `.venv-sensevoice\Scripts\python.exe`，不依赖 PATH 中的 `python`。运行环境需有项目 Python 依赖、Node.js、FFmpeg/FFprobe、SenseVoice 模型缓存、飞书 Base 配置、FluxPort 图片 API 凭据，以及可读的 `xingzuo-cover` 唯一 Skill 目录和可写的全局版式状态目录。
+liveclip 自身路径以项目根目录为基准。Windows 人工操作统一从项目根运行 `.\liveclip.ps1`，脚本固定调用 `.venv-sensevoice\Scripts\python.exe`，不依赖 PATH 中的 `python`。运行环境需有项目 Python 依赖、Node.js、FFmpeg/FFprobe、SenseVoice 模型缓存、飞书 Base 配置、可读的 `xingzuo-cover` 唯一 Skill 目录和可写的全局版式状态目录。自动生图按所选方案准备已用 ChatGPT 登录的 Codex CLI 或 FluxPort 图片 API 凭据。
 
 `requirements.txt` 是核心运行依赖，`requirements-dev.txt` 用于测试，`requirements-cover.txt` 用于独立封面抠图环境。Hermes可在既有专用环境补齐项目已声明的缺失依赖，保存安装及验证记录；不借排障批量升级或换环境。仍无法修复、需要新模型或外部授权时交总控/Codex。
 

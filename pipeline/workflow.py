@@ -1013,6 +1013,7 @@ def next_action(batch_id: str) -> dict:
                 "agent_task", batch_id, "generating_covers", "cover_generation",
                 f"批次 {batch_id} 正在自动生成并质检 {len(production['items'])} 张封面。",
                 taskKind="cover_production",
+                imageBackend=production.get("imageBackend", "fluxport"),
                 skill={"name": "xingzuo-cover", "contractVersion": 1,
                        "root": production["skill"]["root"],
                        "fingerprint": production["skill"]["fingerprint"]},
@@ -1912,6 +1913,23 @@ def reconcile(batch_id: str) -> dict:
                    f"批次 {batch_id} 已按 manifest 增量同步飞书状态。")
 
 
+def _cover_backend_check() -> dict:
+    backend = config.COVER_IMAGE_BACKEND
+    check = {"name": "cover-api", "required": config.AUTO_COVER_PIPELINE_ENABLED}
+    if backend == "fluxport":
+        return {**check, "ok": bool(config.FLUXPORT_API_KEY),
+                "detail": "configured" if config.FLUXPORT_API_KEY else "missing configuration"}
+    if backend == "codex":
+        from .codex_image import check_login
+        import subprocess
+        try:
+            check_login()
+        except (OSError, RuntimeError, subprocess.SubprocessError) as error:
+            return {**check, "ok": False, "detail": f"Codex CLI: {error}"}
+        return {**check, "ok": True, "detail": "Codex CLI / ChatGPT"}
+    return {**check, "ok": False, "detail": "COVER_IMAGE_BACKEND 仅支持 codex 或 fluxport"}
+
+
 def preflight() -> dict:
     """Read-only portability and runtime check; never prints secret values."""
     from . import config
@@ -2055,9 +2073,7 @@ def preflight() -> dict:
                     else "project Feishu OpenAPI fallback" if (
                         config.FEISHU_APP_ID and config.FEISHU_APP_SECRET)
                     else "no available transport")},
-        {"name": "cover-api", "ok": bool(config.FLUXPORT_API_KEY),
-         "required": config.AUTO_COVER_PIPELINE_ENABLED,
-         "detail": "configured" if config.FLUXPORT_API_KEY else "missing configuration"},
+        _cover_backend_check(),
         {"name": "cover-rotation-state", "ok": bool(config.XINGZUO_COVER_STATE_DIR),
          "required": config.AUTO_COVER_PIPELINE_ENABLED,
          "detail": (str(config.XINGZUO_COVER_STATE_DIR)

@@ -167,15 +167,18 @@ def test_layout_rotation_refuses_a_live_concurrent_lock(tmp_path, monkeypatch):
         }])
 
 
-def _review_receipt(directory, kind, index, subject, *, passed):
+def _review_receipt(directory, kind, index, subject, *, passed, pilot=False):
     input_fp = layout_review.fingerprint([kind, index, subject])
     task_id = f"cover-{kind}-d{index}-{input_fp[:20]}"
     evidence = {"taskId": task_id, "sessionId": f"isolated-{task_id}", "inputFingerprint": input_fp,
                 "subject": subject, "passed": passed, "reason": "实际几何审核结论"}
+    extra = {"designEvidence": {"finish": "标题", "detail": "字距", "coherence": "服装配色",
+                                "variation": "无对照"}} if pilot else {}
+    evidence.update(extra)
     write_json(directory / "isolated-tasks" / f"{task_id}.json", {
         "sessionId": evidence["sessionId"], "inputFingerprint": input_fp,
         "executionPolicy": "fresh-hermes-no-tools-v1", "reviewSubject": subject,
-        "result": {"passed": passed, "reason": evidence["reason"]},
+        "result": {"passed": passed, "reason": evidence["reason"], **extra},
     })
     return evidence
 
@@ -217,6 +220,10 @@ def test_manual_batch_uses_shared_rotation_and_records_fixed_title_skip(tmp_path
 
 @pytest.mark.parametrize("layout,scoped", [("大字压顶", False), ("四角大字", False), ("大字压顶", True)])
 def test_planning_apply_and_technical_finalize_contract(tmp_path, monkeypatch, layout, scoped):
+    monkeypatch.setenv("LIVECLIP_COVER_DESIGN_REVIEW", "1" if scoped else "0")
+    monkeypatch.setattr(config, "JOBS_DIR", tmp_path / "jobs")
+    backend = "codex" if scoped else "fluxport"
+    monkeypatch.setattr(config, "COVER_IMAGE_BACKEND", backend)
     batch_id, directory = _rendered_job(tmp_path, monkeypatch)
     if scoped:
         manifest = job_state.read_manifest(batch_id)
@@ -248,6 +255,8 @@ def test_planning_apply_and_technical_finalize_contract(tmp_path, monkeypatch, l
             "reservations": {},
         })
     task = cover.prepare_task(batch_id)
+    assert ("designBrief" in task["instructions"]) is scoped
+    monkeypatch.delenv("LIVECLIP_COVER_DESIGN_REVIEW")
     assert task["provider"] == "xingzuo-cover"
     assert [item["recordId"] for item in task["items"]] == ["rec-1"]
     assert task["items"][0]["layoutReservation"]["layout"] == layout
@@ -281,14 +290,21 @@ def test_planning_apply_and_technical_finalize_contract(tmp_path, monkeypatch, l
     applied = cover.apply_proposals(batch_id)
     assert dry_run["items"] == applied["items"] == 1
     production = read_json(directory / cover.PRODUCTION_TASK_JSON)
+    assert production["imageBackend"] == backend
+    assert Path(production["runtimeScript"]).name == (
+        "codex_cover.py" if scoped else "liveclip_cover_runtime.py")
+    monkeypatch.setattr(config, "COVER_IMAGE_BACKEND", "fluxport" if scoped else "codex")
     state = read_json(directory / cover.PRODUCTION_STATE_JSON)
     state["resumeSentinel"] = "must-survive-repeated-apply"
     write_json(directory / cover.PRODUCTION_STATE_JSON, state)
     reapplied = cover.apply_proposals(batch_id)
     state = read_json(directory / cover.PRODUCTION_STATE_JSON)
     assert reapplied["reused"] is True
+    assert reapplied["imageBackend"] == backend
     assert state["resumeSentinel"] == "must-survive-repeated-apply"
     item = production["items"][0]
+    assert ("designReviewVersion" in item) is scoped
+    assert ("recentCovers" in item) is scoped
     assert item["layout"] == layout
     assert item["layoutSpec"]["geometry"] in item["prompt"]
     assert item["informationCards"] == proposals["items"][0]["informationCards"]
@@ -335,10 +351,12 @@ def test_planning_apply_and_technical_finalize_contract(tmp_path, monkeypatch, l
         ],
     })
     for attempt in progress["attempts"]:
+        if scoped:
+            attempt["imageBackend"] = backend
         attempt["planningReview"] = _review_receipt(
             directory, "plan", 1, attempt["promptSha256"], passed=True)
         attempt["visualQa"]["layoutReview"] = _review_receipt(
-            directory, "visual", 1, attempt["outputSha256"], passed=False)
+            directory, "visual", 1, attempt["outputSha256"], passed=False, pilot=scoped)
     qa["layoutReview"] = progress["attempts"][-1]["visualQa"]["layoutReview"]
     write_json(qa_path, qa)
     write_json(directory / cover.PRODUCTION_STATE_JSON, state)
@@ -350,7 +368,7 @@ def test_planning_apply_and_technical_finalize_contract(tmp_path, monkeypatch, l
 
     last = progress["attempts"][-1]
     qa["layoutReview"] = last["visualQa"]["layoutReview"] = _review_receipt(
-        directory, "visual", 1, last["outputSha256"], passed=True)
+        directory, "visual", 1, last["outputSha256"], passed=True, pilot=scoped)
     write_json(qa_path, qa)
     write_json(directory / cover.PRODUCTION_STATE_JSON, state)
 

@@ -18,9 +18,10 @@ description: 长视频本地处理流水线。SenseVoice、本地纠错、选题
 ```
 
 - `AUTO_COVER_PIPELINE_ENABLED=true`，带有效 `xingzuo-cover` v1 批次契约的批次会自动完成封面流程。
+- 新封面任务按 `COVER_IMAGE_BACKEND` 选择 Codex 内置图生图或 FluxPort。按任务冻结的 `runtimeScript` 执行，不能自行改用其他接口。需要直接在 Codex 对话生图时，按[封面生图说明](docs/CODEX_COVER.md)使用 `prepare` 和 `import`。
 - 新素材默认正式V2，ingest不传版本参数即可，显式 `--workflow-version v2-test` 也可：现有选题前半程后自动生成并上传720P草稿，停等老师与剪辑看视频、修改“内容”；人工选题与字幕确认后接回原正式后半程。旧V1通过 `--workflow-version v1` 保留；已有批次按原版本、无版本字段按V1兼容，V1草稿旁路保留；详见 `docs/FORMAL_V2_TEST.md`。
 - 没有有效封面契约的历史批次仍停在 `cover_pipeline_paused`；不改写旧 manifest，也不补跑已完成批次。
-- 封面创意和视觉判断由当前执行 AI 完整读取外部唯一 `xingzuo-cover` Skill 后完成；确定性脚本只负责 API、恢复、文件与技术校验。
+- 封面创意和视觉判断由当前执行 AI 完整读取外部唯一 `xingzuo-cover` Skill 和对应老师档案后完成。新任务默认按 `designBrief` 独立设计标题和信息层级，明确本期可见细节。视觉审核检查完成度、精致度、协调性与差异性。往期图只用于查重，不能当作固定母版。
 - 前两次视觉失败修改提示词后重试；第3次独立版式审核仍失败则等待人工处理。版式通过后其他视觉告警按当前程序规则处理；技术完整性失败不得上传。
 
 - 用户要求处理明确视频：先核对就绪媒体、交接元数据和是否已有批次，再按统一ingest/next入口执行；不要把登记返回的待执行动作当作进程已启动。

@@ -21,6 +21,7 @@ from pathlib import Path
 from PIL import Image
 
 from . import config
+from . import cover_design
 from . import cover_layout_review as layout_review
 from .core.job import advance_stage, job_dir, read_manifest, update_manifest
 from .core.utils import atomic_write, read_json, write_json
@@ -247,6 +248,17 @@ def reserve_layouts(batch_id: str, items: list[dict]) -> dict[int, dict]:
     return result
 
 
+def _image_runtime(skill: dict) -> dict:
+    backend = config.COVER_IMAGE_BACKEND
+    if backend == "codex":
+        script = Path(__file__).with_name("codex_cover.py").resolve()
+    elif backend == "fluxport":
+        script = Path(skill["root"]) / "scripts" / "liveclip_cover_runtime.py"
+    else:
+        raise XingzuoCoverError("COVER_IMAGE_BACKEND 仅支持 codex 或 fluxport")
+    return {"imageBackend": backend, "runtimeScript": str(script)}
+
+
 def prepare_manual(draft_path: Path, *, apply: bool = False) -> dict:
     """Use the same persistent rotation and validation for batches outside a job."""
     draft_path = draft_path.resolve()
@@ -276,13 +288,17 @@ def prepare_manual(draft_path: Path, *, apply: bool = False) -> dict:
     } for index, record in zip(indexes, records)]
     _check_adjacency(assignments)
     if not apply:
-        return {"batchId": batch_id, "items": assignments}
+        preview = {"batchId": batch_id, "items": assignments}
+        if cover_design.enabled():
+            preview["designBrief"] = cover_design.BRIEF
+        return preview
     production_items = []
     for ordinal, (draft, assignment) in enumerate(zip(items, assignments), 1):
         layout = assignment["layoutReservation"]["layout"]
         if draft.get("layout") != layout:
             raise XingzuoCoverError(f"D{draft['index']} 手工草案须使用已分配版式 {layout}")
         item = {**draft, **assignment, **_production_paths(draft, ordinal)}
+        item.update(cover_design.context(directory, item))
         cards = draft.get("informationCards")
         if not isinstance(cards, list) or any(
                 not isinstance(card, dict) or not str(card.get("text") or "").strip() for card in cards):
@@ -292,13 +308,15 @@ def prepare_manual(draft_path: Path, *, apply: bool = False) -> dict:
     _review_plans(directory, production_items)
     production = {"schemaVersion": 1, "batchId": batch_id, "provider": PROVIDER,
                   "contractVersion": CONTRACT_VERSION, "layoutReviewVersion": layout_review.VERSION,
-                  "mode": "standalone-manual", "skill": skill, "items": production_items}
+                  "mode": "standalone-manual", "skill": skill, "items": production_items,
+                  **_image_runtime(skill)}
     state = {"schemaVersion": 1, "productionFingerprint": _fingerprint(production),
              "items": [{"index": item["index"], "status": "pending", "attempts": []}
                        for item in production_items]}
     write_json(production_path, production)
     write_json(state_path, state)
-    return {"batchId": batch_id, "task": str(production_path), "state": str(state_path)}
+    return {"batchId": batch_id, "task": str(production_path), "state": str(state_path),
+            "runtimeScript": production["runtimeScript"], "imageBackend": production["imageBackend"]}
 
 
 def _check_adjacency(items: list[dict]) -> None:
@@ -456,6 +474,8 @@ def prepare_task(batch_id: str) -> dict:
             task_items[-1]["fixedMainTitle"] = str(item["fixedMainTitle"]).strip()
     reservations = reserve_layouts(batch_id, task_items)
     for item in task_items:
+        if cover_design.enabled():
+            item["designReviewVersion"] = cover_design.VERSION
         item["layoutReservation"] = reservations[item["index"]]
         item["layoutSpec"] = layout_review.layout_spec(
             Path(skill["root"]) / "references" / "style-templates.md",
@@ -500,6 +520,8 @@ def prepare_task(batch_id: str) -> dict:
         "items": task_items,
         "generatedAt": _now(),
     }
+    if cover_design.enabled():
+        task["instructions"]["designBrief"] = cover_design.BRIEF
     existing_by_index: dict[int, dict] = {}
     existing_path = directory / PLANNING_PROPOSALS_JSON
     if existing_path.is_file():
@@ -547,6 +569,8 @@ def prepare_task(batch_id: str) -> dict:
         "逐条按 JSON 的 layoutSpec 填写文案和创意提示词；程序追加固定骨架。"
         "角部版式另填四字角部主题词及引文。", "",
     ]
+    if "designBrief" in task["instructions"]:
+        lines += ["## 本轮设计要求", "", task["instructions"]["designBrief"], ""]
     for item in task_items:
         lines += [
             f"## D{item['index']}｜{item['title']}", "",
@@ -665,6 +689,8 @@ def _validate_proposals(task: dict, payload: dict) -> list[dict]:
         }
         if task.get("layoutReviewVersion") == layout_review.VERSION:
             item["layoutSpec"] = base["layoutSpec"]
+            if base.get("designReviewVersion") == cover_design.VERSION:
+                item["designReviewVersion"] = cover_design.VERSION
             if base.get("fixedMainTitle"):
                 item["fixedMainTitle"] = base["fixedMainTitle"]
             if corner:
@@ -754,7 +780,10 @@ def apply_proposals(batch_id: str, *, dry_run: bool = False) -> dict:
                 "creativePlanFingerprint", _fingerprint(existing_plan)),
             "dryRun": dry_run,
             "reused": True,
+            "imageBackend": existing_production.get("imageBackend", "fluxport"),
         }
+    runtime = _image_runtime(task["skill"])
+    summary.update(runtime)
     if dry_run:
         return summary
     strict = task.get("layoutReviewVersion") == layout_review.VERSION
@@ -764,7 +793,11 @@ def apply_proposals(batch_id: str, *, dry_run: bool = False) -> dict:
     state_items = []
     for ordinal, item in enumerate(items, 1):
         paths = _production_paths(item, ordinal)
-        production_items.append({**copy.deepcopy(item), **paths})
+        production_item = {**copy.deepcopy(item), **paths}
+        if item.get("designReviewVersion") == cover_design.VERSION:
+            production_item["recentCovers"] = cover_design.history(
+                directory, item["account"], item["recordId"])
+        production_items.append(production_item)
         state_items.append({
             "index": item["index"], "recordId": item["recordId"],
             "status": "pending", "attempts": [], "finalDecision": "", **paths,
@@ -777,12 +810,13 @@ def apply_proposals(batch_id: str, *, dry_run: bool = False) -> dict:
         "creativePlanFingerprint": plan_fp,
         "publishLexiconFingerprint": publish_lexicon.fingerprint,
         "skill": task["skill"],
-        "runtimeScript": str(Path(task["skill"]["root"]) / "scripts" /
-                             "liveclip_cover_runtime.py"),
+        **runtime,
         "requestPolicy": {
             "maximumSubmissionsPerItem": MAX_ATTEMPTS,
-            "persistTaskIdBeforePolling": True,
-            "timeoutAction": "recover existing task-id; never resubmit",
+            **({"timeoutAction": "recover existing Codex output; never resubmit"}
+               if runtime["imageBackend"] == "codex" else
+               {"persistTaskIdBeforePolling": True,
+                "timeoutAction": "recover existing task-id; never resubmit"}),
             "thirdVisualFailure": "accepted_after_max_attempts",
             "thirdLayoutFailure": LAYOUT_REVIEW_REQUIRED,
             "technicalFailure": "stop without upload",
@@ -810,6 +844,7 @@ def apply_proposals(batch_id: str, *, dry_run: bool = False) -> dict:
     lines = [
         f"# 自动封面生产任务｜{batch_id}", "",
         f"- Skill：`{task['skill']['root']}`",
+        f"- 生图方式为 `{production['imageBackend']}`。只用本任务运行器 `{production['runtimeScript']}`，禁止切换接口。",
         f"- 生产任务：`{directory / PRODUCTION_TASK_JSON}`",
         f"- 运行状态：`{directory / PRODUCTION_STATE_JSON}`", "",
         "完整读取 Skill。逐条使用 runtimeScript 生成或恢复结果，并查看每张成图。",
@@ -915,12 +950,16 @@ def finalize(batch_id: str) -> dict:
                 raise XingzuoCoverError(f"D{index} 第{number}次尝试序号不连续")
             if not attempt.get("promptSha256") or not attempt.get("outputSha256"):
                 raise XingzuoCoverError(f"D{index} 第{number}次尝试缺少提示词或输出哈希")
+            if task.get("imageBackend") == "codex" and attempt.get("imageBackend") != "codex":
+                raise XingzuoCoverError(f"D{index} 第{number}次尝试缺少 Codex 生图记录")
             visual = attempt.get("visualQa") or {}
             if task.get("layoutReviewVersion") == layout_review.VERSION:
                 planning_review = attempt.get("planningReview") or {}
                 visual_review = visual.get("layoutReview") or {}
                 layout_review.verify_receipt(directory, planning_review, "plan", index, attempt["promptSha256"])
                 layout_review.verify_receipt(directory, visual_review, "visual", index, attempt["outputSha256"])
+                if item.get("designReviewVersion") == cover_design.VERSION:
+                    cover_design.validate_evidence(visual_review)
                 if (not planning_review.get("passed")
                         or planning_review.get("sessionId") == visual_review.get("sessionId")
                         or (visual.get("decision") == "passed" and not visual_review.get("passed"))):
@@ -970,6 +1009,7 @@ def finalize(batch_id: str) -> dict:
             "index": index,
             "recordId": item["recordId"],
             "provider": PROVIDER,
+            "imageBackend": task.get("imageBackend", "fluxport"),
             "layout": item["layout"],
             "photoAssetId": item["photoAssetId"],
             "masterPath": _relative_job_path(directory, master),

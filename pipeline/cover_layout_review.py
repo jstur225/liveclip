@@ -9,7 +9,7 @@ import re
 
 from PIL import Image, ImageDraw
 
-from . import config
+from . import config, cover_design
 from .core.utils import read_json
 from .isolated_agent import fingerprint, run_task
 
@@ -124,8 +124,10 @@ def _review(directory: Path, kind: str, item: dict, instructions: str,
         request_material["reviewImages"] = image_inputs
     input_fp = fingerprint({"instructions": instructions, "material": request_material})
     task_id = f"cover-{kind}-d{item['index']}-{input_fp[:20]}"
+    check_design = item.get("designReviewVersion") == cover_design.VERSION and kind == "visual"
+    options = {"validate_result": cover_design.validate_evidence} if check_design else {}
     receipt = run_task(directory, task_id, instructions, request_material,
-                       max_input_bytes=4_000_000 if image_inputs else 24_000)
+                       max_input_bytes=4_000_000 if image_inputs else 24_000, **options)
     result = receipt.get("result") or {}
     if (receipt.get("inputFingerprint") != input_fp
             or receipt.get("executionPolicy") != "fresh-hermes-no-tools-v1"
@@ -133,12 +135,18 @@ def _review(directory: Path, kind: str, item: dict, instructions: str,
             or not receipt.get("sessionId") or type(result.get("passed")) is not bool
             or not isinstance(result.get("reason"), str) or not result["reason"].strip()):
         raise CoverLayoutError(f"D{item['index']} {kind} 独立审核收据或结论无效")
+    if check_design:
+        cover_design.validate_evidence(result)
     return {"taskId": task_id, "sessionId": receipt["sessionId"], "inputFingerprint": input_fp,
+            **({"designEvidence": result["designEvidence"]} if check_design else {}),
             "subject": subject, "passed": result["passed"], "reason": result["reason"].strip()}
 
 
 def review_prompt(directory: Path, item: dict, prompt: str) -> dict:
-    return _review(directory, "plan", item, PLAN_INSTRUCTIONS,
+    instructions = PLAN_INSTRUCTIONS
+    if item.get("designReviewVersion") == cover_design.VERSION:
+        instructions += "\n" + cover_design.PLAN
+    return _review(directory, "plan", item, instructions,
                    {**review_material(item), "prompt": prompt}, hashlib.sha256(prompt.encode()).hexdigest())
 
 
@@ -166,7 +174,29 @@ def review_image(directory: Path, item: dict, path: Path, image_hash: str,
                 sheet.paste(thumb, (x, y + 22))
             draw.text((x + 2, y + 3), f"D{peer['index']}", fill="white")
         images.append(_image_data(sheet))
-    receipt = _review(directory, "visual", item, VISUAL_INSTRUCTIONS, {
+    instructions = VISUAL_INSTRUCTIONS
+    extra = {}
+    if item.get("designReviewVersion") == cover_design.VERSION:
+        instructions += "\n" + cover_design.VISUAL
+        instructions += "\n同批对照图之后依次是本图的手机缩略图、recentCovers 中的往期图。"
+        image.thumbnail((225, 300))
+        images.append(_image_data(image))
+        recent = []
+        root = config.JOBS_DIR.resolve()
+        for ref in item.get("recentCovers", []):
+            master = (root / ref["path"]).resolve()
+            if not master.is_relative_to(root) or not master.is_file():
+                continue
+            content = master.read_bytes()
+            if hashlib.sha256(content).hexdigest() != ref["sha256"]:
+                continue
+            with Image.open(BytesIO(content)) as past:
+                past.thumbnail((225, 300))
+                images.append(_image_data(past.convert("RGB")))
+            recent.append({"layout": ref["layout"], "sha256": ref["sha256"]})
+        extra = {"recentCovers": recent}
+    receipt = _review(directory, "visual", item, instructions, {
+        **extra,
         **review_material(item), "imageSha256": image_hash,
         "otherCovers": [{"index": peer["index"], "layout": peer["layoutSpec"]["name"],
                          "imageSha256": digest} for peer, _, digest in peers],
@@ -192,5 +222,6 @@ def verify_receipt(directory: Path, review: dict, kind: str, index: int, subject
             or receipt.get("inputFingerprint") != input_fp
             or receipt.get("reviewSubject") != subject or review.get("subject") != subject
             or type(result.get("passed")) is not bool or result["passed"] is not review.get("passed")
+            or ("designEvidence" in review and result.get("designEvidence") != review["designEvidence"])
             or str(result.get("reason") or "").strip() != review.get("reason")):
         raise CoverLayoutError(f"D{index} {kind} 独立审核收据与运行记录不一致")

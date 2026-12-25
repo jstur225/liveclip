@@ -36,6 +36,7 @@ LARK_CLI = "lark-cli"
 FLUXPORT_API_KEY = ""
 FLUXPORT_BASE_URL = "https://api.uselg.top/v1"
 FLUXPORT_MODEL = "gpt-image-2"
+COVER_IMAGE_BACKEND = "fluxport"
 AUTO_COVER_PIPELINE_ENABLED = False
 XINGZUO_COVER_SKILL_DIR: Path | None = None
 XINGZUO_COVER_STATE_DIR: Path | None = None
@@ -144,7 +145,7 @@ def load_dotenv() -> None:
     global CORRECTION_LEXICON_CONTEXT_FIELD
     global LARK_CLI
     global FLUXPORT_API_KEY, FLUXPORT_BASE_URL, FLUXPORT_MODEL
-    global AUTO_COVER_PIPELINE_ENABLED
+    global AUTO_COVER_PIPELINE_ENABLED, COVER_IMAGE_BACKEND
     global XINGZUO_COVER_SKILL_DIR, XINGZUO_COVER_STATE_DIR
     project_values = read_env_file(ROOT / ".env")
     project_values.update(read_env_file(ROOT / ".env.local"))
@@ -176,6 +177,8 @@ def load_dotenv() -> None:
     FLUXPORT_API_KEY = os.environ.get("FLUXPORT_API_KEY", "")
     FLUXPORT_BASE_URL = os.environ.get("FLUXPORT_BASE_URL", "https://api.uselg.top/v1")
     FLUXPORT_MODEL = os.environ.get("FLUXPORT_MODEL", "gpt-image-2")
+    COVER_IMAGE_BACKEND = liveclip_setting(
+        "COVER_IMAGE_BACKEND", project_values, "fluxport").strip().lower()
     AUTO_COVER_PIPELINE_ENABLED = liveclip_setting(
         "AUTO_COVER_PIPELINE_ENABLED", project_values, "false").strip().lower() in {
             "1", "true", "yes", "on",
